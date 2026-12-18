@@ -675,23 +675,29 @@ export class SyncClient {
       this.configVersion !== runConfigVersion ||
       runAbortController.signal.aborted;
 
+    const setRunState = (patch: Partial<SyncState>): boolean => {
+      if (isSuperseded()) {
+        return false;
+      }
+      this.setState(patch);
+      return true;
+    };
+
     const initialOutbox = await this.storage.readOutbox();
     const initialMeta = await this.storage.readMeta();
 
     const configured =
       frozenConfig.apiBaseUrl.length > 0 && frozenConfig.token.length > 0;
     if (!configured) {
-      if (!isSuperseded()) {
-        this.setState({
-          status: "idle",
-          cursor: initialMeta.sync_cursor,
-          lastServerSeq: initialMeta.last_server_seq,
-          pendingCount: initialOutbox.length,
-          configured: false,
-          lastError: null,
-          lastErrorCode: null,
-        });
-      }
+      setRunState({
+        status: "idle",
+        cursor: initialMeta.sync_cursor,
+        lastServerSeq: initialMeta.last_server_seq,
+        pendingCount: initialOutbox.length,
+        configured: false,
+        lastError: null,
+        lastErrorCode: null,
+      });
       return {
         ok: false,
         status: "idle",
@@ -706,17 +712,15 @@ export class SyncClient {
     }
 
     if (!this.networkClient.isOnline()) {
-      if (!isSuperseded()) {
-        this.setState({
-          status: "offline",
-          cursor: initialMeta.sync_cursor,
-          lastServerSeq: initialMeta.last_server_seq,
-          pendingCount: initialOutbox.length,
-          configured: true,
-          lastError: null,
-          lastErrorCode: null,
-        });
-      }
+      setRunState({
+        status: "offline",
+        cursor: initialMeta.sync_cursor,
+        lastServerSeq: initialMeta.last_server_seq,
+        pendingCount: initialOutbox.length,
+        configured: true,
+        lastError: null,
+        lastErrorCode: null,
+      });
       return {
         ok: false,
         status: "offline",
@@ -741,14 +745,12 @@ export class SyncClient {
       const code = err instanceof NetworkError ? err.kind : "disallowed_host";
       const message =
         err instanceof Error ? err.message : "Invalid sync endpoint";
-      if (!isSuperseded()) {
-        this.setState({
-          status: "error",
-          lastError: message,
-          lastErrorCode: code,
-          pendingCount: initialOutbox.length,
-        });
-      }
+      setRunState({
+        status: "error",
+        lastError: message,
+        lastErrorCode: code,
+        pendingCount: initialOutbox.length,
+      });
       return {
         ok: false,
         status: "error",
@@ -764,15 +766,28 @@ export class SyncClient {
     }
 
     const deviceResult = await getOrCreateDeviceId(this.storage);
+    if (isSuperseded()) {
+      const latestOutbox = await this.storage.readOutbox();
+      return {
+        ok: false,
+        status: this.stateValue.status,
+        batchesSent: 0,
+        acceptedCount: 0,
+        appliedSnapshots: 0,
+        skippedStaleSnapshots: 0,
+        pendingCount: latestOutbox.length,
+        cursor: initialMeta.sync_cursor,
+        reason: "config_changed",
+        errorCode: "CONFIG_CHANGED",
+      };
+    }
     if (!deviceResult.persisted && deviceResult.quotaError) {
-      if (!isSuperseded()) {
-        this.setState({
-          status: "error",
-          lastError: deviceResult.quotaError.message,
-          lastErrorCode: deviceResult.quotaError.code,
-          pendingCount: initialOutbox.length,
-        });
-      }
+      setRunState({
+        status: "error",
+        lastError: deviceResult.quotaError.message,
+        lastErrorCode: deviceResult.quotaError.code,
+        pendingCount: initialOutbox.length,
+      });
       return {
         ok: false,
         status: "error",
@@ -795,39 +810,49 @@ export class SyncClient {
     let appliedSnapshots = 0;
     let skippedStaleSnapshots = 0;
 
-    if (!isSuperseded()) {
-      this.setState({
-        status: "syncing",
+    const makeSupersededResult = async (
+      knownPendingCount?: number,
+    ): Promise<SyncRunResult> => {
+      const pendingCount =
+        knownPendingCount ?? (await this.storage.readOutbox()).length;
+      return {
+        ok: false,
+        status: this.stateValue.status,
+        batchesSent,
+        acceptedCount,
+        appliedSnapshots,
+        skippedStaleSnapshots,
+        pendingCount,
         cursor: currentCursor,
-        lastServerSeq: currentServerSeq,
-        pendingCount: initialOutbox.length,
-        lastError: null,
-        lastErrorCode: null,
-        configured: true,
-      });
+        reason: "config_changed",
+        errorCode: "CONFIG_CHANGED",
+      };
+    };
+
+    if (!setRunState({
+      status: "syncing",
+      cursor: currentCursor,
+      lastServerSeq: currentServerSeq,
+      pendingCount: initialOutbox.length,
+      lastError: null,
+      lastErrorCode: null,
+      configured: true,
+    })) {
+      return makeSupersededResult();
     }
 
     while (true) {
       if (isSuperseded()) {
-        const latestOutbox = await this.storage.readOutbox();
-        return {
-          ok: false,
-          status: "idle",
-          batchesSent,
-          acceptedCount,
-          appliedSnapshots,
-          skippedStaleSnapshots,
-          pendingCount: latestOutbox.length,
-          cursor: currentCursor,
-          reason: "config_changed",
-          errorCode: "CONFIG_CHANGED",
-        };
+        return makeSupersededResult();
       }
 
       const batch = await this.storage.withOutboxLock(async () => {
         const currentOutbox = await this.storage.readOutbox();
         return currentOutbox.slice(0, this.maxBatchSize);
       });
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
       const batchIdSet = new Set<string>(batch.map((e) => e.event_id));
 
       const requestBody: SyncRequest = {
@@ -850,19 +875,7 @@ export class SyncClient {
         response = parseSyncResponse(raw, syncUrl);
       } catch (err) {
         if (isSuperseded()) {
-          const latestOutbox = await this.storage.readOutbox();
-          return {
-            ok: false,
-            status: "idle",
-            batchesSent,
-            acceptedCount,
-            appliedSnapshots,
-            skippedStaleSnapshots,
-            pendingCount: latestOutbox.length,
-            cursor: currentCursor,
-            reason: "config_changed",
-            errorCode: "CONFIG_CHANGED",
-          };
+          return makeSupersededResult();
         }
         const isOffline =
           err instanceof NetworkError && err.kind === "offline";
@@ -871,14 +884,16 @@ export class SyncClient {
         const message =
           err instanceof Error ? err.message : "Sync request failed";
         const latestOutbox = await this.storage.readOutbox();
-        this.setState({
+        if (!setRunState({
           status: isOffline ? "offline" : "error",
           cursor: currentCursor,
           lastServerSeq: currentServerSeq,
           pendingCount: latestOutbox.length,
           lastError: isOffline ? null : message,
           lastErrorCode: isOffline ? null : errorCode,
-        });
+        })) {
+          return makeSupersededResult(latestOutbox.length);
+        }
         return {
           ok: false,
           status: isOffline ? "offline" : "error",
@@ -894,19 +909,7 @@ export class SyncClient {
       }
 
       if (isSuperseded()) {
-        const latestOutbox = await this.storage.readOutbox();
-        return {
-          ok: false,
-          status: "idle",
-          batchesSent,
-          acceptedCount,
-          appliedSnapshots,
-          skippedStaleSnapshots,
-          pendingCount: latestOutbox.length,
-          cursor: currentCursor,
-          reason: "config_changed",
-          errorCode: "CONFIG_CHANGED",
-        };
+        return makeSupersededResult();
       }
 
       batchesSent += 1;
@@ -924,14 +927,16 @@ export class SyncClient {
       if (unexpectedAcceptedIds.length > 0) {
         const reason = `Sync server returned accepted_event_ids outside submitted batch: ${unexpectedAcceptedIds[0]}`;
         const latestOutbox = await this.storage.readOutbox();
-        this.setState({
+        if (!setRunState({
           status: "error",
           cursor: currentCursor,
           lastServerSeq: currentServerSeq,
           pendingCount: latestOutbox.length,
           lastError: reason,
           lastErrorCode: "PROTOCOL_UNEXPECTED_ACCEPTED_ID",
-        });
+        })) {
+          return makeSupersededResult(latestOutbox.length);
+        }
         return {
           ok: false,
           status: "error",
@@ -951,6 +956,9 @@ export class SyncClient {
       const snapshotsToWrite: EntitySnapshot[] = [];
 
       for (const candidate of collapsed) {
+        if (isSuperseded()) {
+          return makeSupersededResult();
+        }
         const existing = await this.storage.getSnapshot(candidate.entity_id);
         if (shouldApplySnapshot(existing?.last_seq, candidate.last_seq)) {
           snapshotsToWrite.push(candidate);
@@ -960,18 +968,27 @@ export class SyncClient {
       }
       skippedStaleSnapshots += response.snapshots.length - collapsed.length;
 
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
+
       if (snapshotsToWrite.length > 0) {
         const snapWrite = await this.storage.putSnapshots(snapshotsToWrite);
+        if (isSuperseded()) {
+          return makeSupersededResult();
+        }
         if (!snapWrite.ok) {
           const latestOutbox = await this.storage.readOutbox();
-          this.setState({
+          if (!setRunState({
             status: "error",
             cursor: currentCursor,
             lastServerSeq: currentServerSeq,
             pendingCount: latestOutbox.length,
             lastError: snapWrite.error.message,
             lastErrorCode: snapWrite.code,
-          });
+          })) {
+            return makeSupersededResult(latestOutbox.length);
+          }
           return {
             ok: false,
             status: "error",
@@ -988,9 +1005,20 @@ export class SyncClient {
         appliedSnapshots += snapWrite.writtenEntityIds.length;
       }
 
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
+
       // 2. Serialized Outbox cleanup (R1 + R2): remove ONLY intersection(batch, accepted_event_ids).
       const cleanupOutcome = await this.storage.withOutboxLock(async () => {
         const latestOutbox = await this.storage.readOutbox();
+        if (isSuperseded()) {
+          return {
+            ok: "superseded" as const,
+            remainingCount: latestOutbox.length,
+            removedInBatch: 0,
+          };
+        }
         let removedInBatch = 0;
         const remainingOutbox: ReviewEvent[] = [];
         for (const item of latestOutbox) {
@@ -1022,15 +1050,21 @@ export class SyncClient {
         };
       });
 
+      if (cleanupOutcome.ok === "superseded" || isSuperseded()) {
+        return makeSupersededResult(cleanupOutcome.remainingCount);
+      }
+
       if (!cleanupOutcome.ok) {
-        this.setState({
+        if (!setRunState({
           status: "error",
           cursor: currentCursor,
           lastServerSeq: currentServerSeq,
           pendingCount: cleanupOutcome.remainingCount,
           lastError: cleanupOutcome.error.message,
           lastErrorCode: cleanupOutcome.code,
-        });
+        })) {
+          return makeSupersededResult(cleanupOutcome.remainingCount);
+        }
         return {
           ok: false,
           status: "error",
@@ -1051,6 +1085,9 @@ export class SyncClient {
       const syncedAt = this.now();
       const metaUpdate = await this.storage.withMetaLock(async () => {
         const latestMeta = await this.storage.readMeta();
+        if (isSuperseded()) {
+          return { superseded: true as const, nextMeta: latestMeta };
+        }
         const nextCursor = advanceSyncCursor(
           Math.max(currentCursor, latestMeta.sync_cursor),
           response.cursor,
@@ -1067,18 +1104,34 @@ export class SyncClient {
           last_synced_at: syncedAt,
         };
         const write = await this.storage.writeMeta(nextMeta);
-        return { write, nextMeta };
+        return { superseded: false as const, write, nextMeta };
       });
 
+      if (metaUpdate.superseded || isSuperseded()) {
+        return makeSupersededResult();
+      }
+
       if (!metaUpdate.write.ok) {
-        this.setState({
-          status: "error",
-          cursor: currentCursor,
-          lastServerSeq: currentServerSeq,
-          pendingCount: cleanupOutcome.remainingCount,
-          lastError: metaUpdate.write.error.message,
-          lastErrorCode: metaUpdate.write.code,
+        const metaError = metaUpdate.write.error;
+        const metaCode = metaUpdate.write.code;
+        const errDecision = await this.storage.withOutboxLock(async () => {
+          const latestCount = (await this.storage.readOutbox()).length;
+          if (isSuperseded()) {
+            return { superseded: true as const, latestCount };
+          }
+          setRunState({
+            status: "error",
+            cursor: currentCursor,
+            lastServerSeq: currentServerSeq,
+            pendingCount: latestCount,
+            lastError: metaError.message,
+            lastErrorCode: metaCode,
+          });
+          return { superseded: false as const, latestCount };
         });
+        if (errDecision.superseded) {
+          return makeSupersededResult(errDecision.latestCount);
+        }
         return {
           ok: false,
           status: "error",
@@ -1086,10 +1139,10 @@ export class SyncClient {
           acceptedCount,
           appliedSnapshots,
           skippedStaleSnapshots,
-          pendingCount: cleanupOutcome.remainingCount,
+          pendingCount: errDecision.latestCount,
           cursor: currentCursor,
-          reason: metaUpdate.write.error.message,
-          errorCode: metaUpdate.write.code,
+          reason: metaError.message,
+          errorCode: metaCode,
         };
       }
 
@@ -1097,23 +1150,59 @@ export class SyncClient {
       currentCursor = meta.sync_cursor;
       currentServerSeq = meta.last_server_seq;
 
-      this.setState({
-        cursor: currentCursor,
-        lastServerSeq: currentServerSeq,
-        lastSyncedAt: syncedAt,
-        pendingCount: cleanupOutcome.remainingCount,
+      // 4. Re-check latest outbox and publish batch/final state atomically inside withOutboxLock (N1 + N2).
+      const postMetaDecision = await this.storage.withOutboxLock(async () => {
+        const latestPendingCount = (await this.storage.readOutbox()).length;
+        if (isSuperseded()) {
+          return { action: "superseded" as const, latestPendingCount };
+        }
+
+        // Guard against infinite loop if server accepted 0 events from a non-empty batch.
+        if (batch.length > 0 && cleanupOutcome.removedInBatch === 0) {
+          const reason =
+            "Sync server returned 0 accepted events for a non-empty batch";
+          setRunState({
+            status: "error",
+            cursor: currentCursor,
+            lastServerSeq: currentServerSeq,
+            lastSyncedAt: syncedAt,
+            lastError: reason,
+            lastErrorCode: "ZERO_ACCEPTED",
+            pendingCount: latestPendingCount,
+          });
+          return {
+            action: "zero_accepted" as const,
+            latestPendingCount,
+            reason,
+          };
+        }
+
+        if (latestPendingCount === 0) {
+          setRunState({
+            status: "synced",
+            cursor: currentCursor,
+            lastServerSeq: currentServerSeq,
+            lastSyncedAt: syncedAt,
+            pendingCount: 0,
+            lastError: null,
+            lastErrorCode: null,
+          });
+          return { action: "done" as const, latestPendingCount: 0 };
+        }
+
+        setRunState({
+          cursor: currentCursor,
+          lastServerSeq: currentServerSeq,
+          lastSyncedAt: syncedAt,
+          pendingCount: latestPendingCount,
+        });
+        return { action: "continue" as const, latestPendingCount };
       });
 
-      // Guard against infinite loop if server accepted 0 events from a non-empty batch.
-      if (batch.length > 0 && cleanupOutcome.removedInBatch === 0) {
-        const reason =
-          "Sync server returned 0 accepted events for a non-empty batch";
-        this.setState({
-          status: "error",
-          lastError: reason,
-          lastErrorCode: "ZERO_ACCEPTED",
-          pendingCount: cleanupOutcome.remainingCount,
-        });
+      if (postMetaDecision.action === "superseded") {
+        return makeSupersededResult(postMetaDecision.latestPendingCount);
+      }
+      if (postMetaDecision.action === "zero_accepted") {
         return {
           ok: false,
           status: "error",
@@ -1121,23 +1210,13 @@ export class SyncClient {
           acceptedCount,
           appliedSnapshots,
           skippedStaleSnapshots,
-          pendingCount: cleanupOutcome.remainingCount,
+          pendingCount: postMetaDecision.latestPendingCount,
           cursor: currentCursor,
-          reason,
+          reason: postMetaDecision.reason,
           errorCode: "ZERO_ACCEPTED",
         };
       }
-
-      if (cleanupOutcome.remainingCount === 0) {
-        this.setState({
-          status: "synced",
-          cursor: currentCursor,
-          lastServerSeq: currentServerSeq,
-          lastSyncedAt: syncedAt,
-          pendingCount: 0,
-          lastError: null,
-          lastErrorCode: null,
-        });
+      if (postMetaDecision.action === "done") {
         return {
           ok: true,
           status: "synced",

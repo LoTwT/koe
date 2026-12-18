@@ -116,6 +116,10 @@ export class VoicePlayer {
   private instanceGeneration = 0;
   /** Incremented on every play/pause/stop transition to invalidate stale async play() promises. */
   private playOpSeq = 0;
+  /** Play operation sequence currently owned by `activePlayer`. */
+  private activeInstancePlayOpSeq = 0;
+  /** Last `playOpSeq` for which failure handling and `onError` already ran (deduplicates dual paths). */
+  private reportedErrorOpSeq = -1;
 
   private currentSrc: string | null = null;
   private currentState: AudioPlayerState = "idle";
@@ -244,6 +248,7 @@ export class VoicePlayer {
       const player = this.activePlayer;
       const instanceGen = this.instanceGeneration;
       const opSeq = ++this.playOpSeq;
+      this.activeInstancePlayOpSeq = opSeq;
 
       player.rate = nextRate;
       player.volume = nextVolume;
@@ -269,6 +274,7 @@ export class VoicePlayer {
     this.disposeActivePlayer();
     const instanceGen = ++this.instanceGeneration;
     const opSeq = ++this.playOpSeq;
+    this.activeInstancePlayOpSeq = opSeq;
 
     const player = this.createPlayer(src, {
       rate: nextRate,
@@ -328,21 +334,53 @@ export class VoicePlayer {
       this.currentState = "playing";
       this.emitState();
     } catch (err) {
-      if (
-        this.playOpSeq !== opSeq ||
-        this.instanceGeneration !== instanceGen ||
-        this.activePlayer !== player
-      ) {
+      if (this.playOpSeq !== opSeq) {
         return;
       }
-      const info = toAudioErrorInfo(err);
-      this.lastErrorInfo = info;
-      this.isBuffering = false;
-      this.currentState = "idle";
-      this.emitState();
-      this.emitError(info, src);
+      this.handlePlaybackFailure(
+        player,
+        src,
+        instanceGen,
+        opSeq,
+        toAudioErrorInfo(err),
+      );
       throw err;
     }
+  }
+
+  /**
+   * Unified failure handler deduplicated by `playOpSeq` (N3):
+   * - Emits `onError` at most once when NSH both fires `error` and rejects `play()`.
+   * - Immediately isolates and disposes the failed instance so retries open a fresh
+   *   instance and late `error` callbacks from the failed player cannot regress state.
+   */
+  private handlePlaybackFailure(
+    player: AudioPlayerLike,
+    src: string,
+    instanceGen: number,
+    opSeq: number,
+    errorInfo: AudioErrorInfo,
+  ): boolean {
+    if (
+      this.instanceGeneration !== instanceGen ||
+      this.playOpSeq !== opSeq ||
+      this.activePlayer !== player
+    ) {
+      return false;
+    }
+    if (this.reportedErrorOpSeq === opSeq) {
+      return false;
+    }
+    this.reportedErrorOpSeq = opSeq;
+
+    this.instanceGeneration += 1;
+    this.disposeActivePlayer();
+    this.lastErrorInfo = errorInfo;
+    this.isBuffering = false;
+    this.currentState = "idle";
+    this.emitState();
+    this.emitError(errorInfo, src);
+    return true;
   }
 
   pause(): void {
@@ -469,14 +507,13 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("error", (error) => {
-        if (this.instanceGeneration !== instanceGen) {
-          return;
-        }
-        this.lastErrorInfo = error;
-        this.isBuffering = false;
-        this.currentState = "idle";
-        this.emitState();
-        this.emitError(error, src);
+        this.handlePlaybackFailure(
+          player,
+          src,
+          instanceGen,
+          this.activeInstancePlayOpSeq,
+          error,
+        );
       }),
     );
 

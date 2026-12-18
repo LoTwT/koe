@@ -410,6 +410,7 @@ test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup nev
 
   let callNum = 0;
   let clientRef: ReturnType<typeof createSyncClient> | null = null;
+  const serverAcceptedIds: string[] = [];
 
   const client = createSyncClient({
     storage,
@@ -419,6 +420,8 @@ test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup nev
       fetchFn: async (_url, init) => {
         callNum += 1;
         const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+        const batchIds = req.events.map((e) => e.event_id);
+        serverAcceptedIds.push(...batchIds);
         if (callNum === 1) {
           // Enqueue right as the response returns so cleanup & enqueue contend on the outbox lock.
           setTimeout(() => {
@@ -426,7 +429,7 @@ test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup nev
           }, 0);
         }
         return Response.json({
-          accepted_event_ids: req.events.map((e) => e.event_id),
+          accepted_event_ids: batchIds,
           snapshots: [],
           cursor: callNum * 10,
           server_seq: callNum * 10,
@@ -452,10 +455,19 @@ test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup nev
     evB.event_id,
   ]);
 
-  // Flush and wait for interleaved enqueue; all 3 events must be accounted for with zero loss.
+  // Flush and wait for interleaved enqueue; union of accepted + remaining MUST include all 3 events.
   await client.syncNow();
   await new Promise((r) => setTimeout(r, 30));
   const remaining = await client.getPendingEvents();
+  const observedUnion = new Set<string>([
+    ...serverAcceptedIds,
+    ...remaining.map((e) => e.event_id),
+  ]);
+  expect(observedUnion.size).toBe(3);
+  expect(observedUnion.has(evA.event_id)).toBe(true);
+  expect(observedUnion.has(evB.event_id)).toBe(true);
+  expect(observedUnion.has(evDuringCleanup.event_id)).toBe(true);
+
   if (remaining.length > 0) {
     expect(remaining.map((e) => e.event_id)).toEqual([evDuringCleanup.event_id]);
     const secondRun = await client.syncNow();
@@ -463,6 +475,9 @@ test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup nev
     expect(secondRun.acceptedCount).toBe(1);
   }
   expect(await client.getPendingEvents()).toHaveLength(0);
+  expect(new Set(serverAcceptedIds)).toEqual(
+    new Set([evA.event_id, evB.event_id, evDuringCleanup.event_id]),
+  );
 });
 
 test("Regression R2: unexpected accepted_event_ids outside submitted batch fail protocol check without deleting unsent events", async () => {
@@ -657,4 +672,183 @@ test("Regression R8: SyncClient rejects CDN sync URL, freezes config per run, an
   expect(secondRun.status).toBe("synced");
   expect(secondRun.cursor).toBe(77);
   expect(seenTokens).toEqual(["Bearer old-token", "Bearer new-token"]);
+});
+
+test("Regression N1: event enqueued during meta write is detected under outbox lock and never hidden as synced/0", async () => {
+  const base = createMemoryBackend();
+  let metaWriteCount = 0;
+  let releaseMetaWrite!: () => void;
+  let metaWriteEntered!: () => void;
+  const metaWriteEnteredPromise = new Promise<void>((resolve) => {
+    metaWriteEntered = resolve;
+  });
+
+  const hookedBackend: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      if (key === "meta") {
+        metaWriteCount += 1;
+        // Pause the first sync cursor meta write (after device_id init).
+        if (metaWriteCount === 2) {
+          metaWriteEntered();
+          await new Promise<void>((resolve) => {
+            releaseMetaWrite = resolve;
+          });
+        }
+      }
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: hookedBackend });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000008",
+    now: () => 1_700_000_000_000,
+  });
+  const ev1 = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:a",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+  const evDuringMeta = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:i",
+    kind: "ja_kana_listen",
+    payload: { source: "drill" },
+  });
+
+  const acceptedAcrossBatches: string[] = [];
+  let seq = 0;
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+        const ids = req.events.map((e) => e.event_id);
+        acceptedAcrossBatches.push(...ids);
+        seq += 10;
+        return Response.json({
+          accepted_event_ids: ids,
+          snapshots: [],
+          cursor: seq,
+          server_seq: seq,
+        } satisfies SyncResponse);
+      },
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+
+  await client.enqueueEvent(ev1);
+  const syncPromise = client.syncNow();
+
+  // Wait until outbox cleanup finished and meta write is blocked mid-flight.
+  await metaWriteEnteredPromise;
+  expect(await client.getPendingEvents()).toHaveLength(0);
+
+  // Enqueue a brand-new event while meta write is blocked.
+  const enqResult = await client.enqueueEvent(evDuringMeta);
+  expect(enqResult.ok).toBe(true);
+  expect(client.getState().pendingCount).toBe(1);
+
+  // Release meta write -> post-meta re-check under outbox lock MUST see evDuringMeta and flush batch 2!
+  releaseMetaWrite();
+  const run = await syncPromise;
+
+  expect(run.ok).toBe(true);
+  expect(run.status).toBe("synced");
+  expect(run.batchesSent).toBe(2);
+  expect(run.acceptedCount).toBe(2);
+  expect(run.pendingCount).toBe(0);
+  expect(acceptedAcrossBatches).toEqual([ev1.event_id, evDuringMeta.event_id]);
+  expect(await client.getPendingEvents()).toHaveLength(0);
+  expect(client.getState().status).toBe("synced");
+  expect(client.getState().pendingCount).toBe(0);
+});
+
+test("Regression N2: configure() during post-response persistence/meta write never lets superseded sync overwrite new state", async () => {
+  const base = createMemoryBackend();
+  let metaWriteCount = 0;
+  let releaseMetaWrite!: () => void;
+  let metaWriteEntered!: () => void;
+  const metaWriteEnteredPromise = new Promise<void>((resolve) => {
+    metaWriteEntered = resolve;
+  });
+
+  const hookedBackend: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      if (key === "meta") {
+        metaWriteCount += 1;
+        if (metaWriteCount === 2) {
+          metaWriteEntered();
+          await new Promise<void>((resolve) => {
+            releaseMetaWrite = resolve;
+          });
+        }
+      }
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: hookedBackend });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000009",
+    now: () => 1_700_000_000_000,
+  });
+  const ev = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:a",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+        return Response.json({
+          accepted_event_ids: req.events.map((e) => e.event_id),
+          snapshots: [],
+          cursor: 10,
+          server_seq: 10,
+        } satisfies SyncResponse);
+      },
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "active-token",
+  });
+
+  await client.enqueueEvent(ev);
+  const syncPromise = client.syncNow();
+
+  // Wait until response was received and sync is inside writeMeta.
+  await metaWriteEnteredPromise;
+
+  // Clear token while meta write is in flight -> sets configured: false, status: "idle".
+  client.configure({ token: "" });
+  expect(client.getState().configured).toBe(false);
+  expect(client.getState().status).toBe("idle");
+
+  // Unblock meta write -> old run MUST detect superseding config and NOT flip state to "synced".
+  releaseMetaWrite();
+  const run = await syncPromise;
+
+  expect(run.ok).toBe(false);
+  expect(run.errorCode).toBe("CONFIG_CHANGED");
+  expect(client.getState().configured).toBe(false);
+  expect(client.getState().status).toBe("idle");
 });

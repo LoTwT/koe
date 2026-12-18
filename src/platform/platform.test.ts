@@ -541,6 +541,114 @@ test("Regression R5: pause() invalidates in-flight async play() and reuse branch
   player.dispose();
 });
 
+test("Regression N3: dual error+reject fires onError once, disposes failed player, and ignores delayed error after retry", async () => {
+  interface ControlledPlayer {
+    readonly instance: AudioPlayerLike;
+    readonly id: number;
+    disposed: boolean;
+    fireError(info: AudioErrorInfo): void;
+  }
+
+  const instances: ControlledPlayer[] = [];
+
+  const createControlledPlayer = (
+    id: number,
+    shouldFailWithDualError: boolean,
+  ): ControlledPlayer => {
+    const errorListeners = new Set<(err: AudioErrorInfo) => void>();
+    const ctrl: ControlledPlayer = {
+      id,
+      disposed: false,
+      fireError(info: AudioErrorInfo) {
+        for (const fn of errorListeners) {
+          fn(info);
+        }
+      },
+      instance: {
+        on(event: string, listener: (...args: any[]) => void) {
+          if (event === "error") {
+            errorListeners.add(listener);
+            // Intentionally keep listener reference in test only when checking late callback immunity
+            // by simulating a native callback already queued before unsub ran.
+            return () => {
+              // No-op here only to prove generation/opSeq guard stops already-queued callbacks.
+            };
+          }
+          return () => {};
+        },
+        async play() {
+          if (shouldFailWithDualError) {
+            const info: AudioErrorInfo = {
+              code: "decode",
+              message: "Corrupted stream",
+            };
+            // Simulate NSH dispatching `error` event AND rejecting `play()` for the same failure.
+            ctrl.fireError(info);
+            const err = new Error(info.message) as Error & { code: string };
+            err.code = info.code;
+            throw err;
+          }
+        },
+        preload() {},
+        pause() {},
+        seek() {},
+        volume: 1,
+        rate: 1,
+        loop: false,
+        currentTime: 0,
+        duration: 5,
+        state: "idle",
+        dispose() {
+          ctrl.disposed = true;
+        },
+      },
+    };
+    instances.push(ctrl);
+    return ctrl;
+  };
+
+  let nextId = 0;
+  const player = createVoicePlayer({
+    createPlayer: () => {
+      nextId += 1;
+      return createControlledPlayer(nextId, nextId === 1).instance;
+    },
+  });
+
+  const emittedErrors: Array<{ code: string; src: string | null }> = [];
+  player.onError((err, src) => {
+    emittedErrors.push({ code: err.code, src });
+  });
+
+  // 1) First play fails via BOTH `error` event and `play()` rejection -> onError MUST fire only ONCE.
+  let rejected = false;
+  try {
+    await player.play("asset:/audio/ja/a.m4a");
+  } catch {
+    rejected = true;
+  }
+  expect(rejected).toBe(true);
+  expect(emittedErrors).toHaveLength(1);
+  expect(emittedErrors[0]).toEqual({
+    code: "decode",
+    src: "asset:/audio/ja/a.m4a",
+  });
+  expect(instances[0].disposed).toBe(true);
+  expect(player.state).toBe("idle");
+
+  // 2) Same-source retry MUST create a brand-new instance (#2) and enter "playing".
+  await player.play("asset:/audio/ja/a.m4a");
+  expect(instances).toHaveLength(2);
+  expect(player.state).toBe("playing");
+
+  // 3) Delayed `error` callback arriving from failed instance #1 MUST NOT regress state or emit again.
+  instances[0].fireError({ code: "decode", message: "Delayed native error" });
+  expect(player.state).toBe("playing");
+  expect(emittedErrors).toHaveLength(1);
+
+  player.dispose();
+});
+
 test("Network: host allowlist, Bearer token injection, and structured error classification", async () => {
   expect(assertAllowedUrl("https://koe-api.eruoo.dev/sync")).toBe(
     "https://koe-api.eruoo.dev/sync",
