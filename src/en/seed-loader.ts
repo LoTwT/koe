@@ -520,6 +520,103 @@ export class EnSeedLoader {
   }
 
   /**
+   * R10: Writes a remotely fetched segment asset (`waveform` / `breakdown` /
+   * `word_timings`) ONLY if the currently persisted `en:seed_manifest` inside
+   * `withEnStorageLock` still strictly matches `manifestVersion` and the
+   * segment's expected asset path. Prevents late v1 responses from overwriting
+   * newer v2 offline caches.
+   */
+  private writeSegmentAssetWithManifestGuard<T>(
+    key: string,
+    segmentId: string,
+    pathField: "waveformPath" | "breakdownPath" | "timingsPath",
+    identity: {
+      readonly assetPath: string;
+      readonly manifestVersion: string | null;
+    },
+    payload: T,
+  ): Promise<
+    EnCacheWriteResult | { readonly ok: false; readonly reason: "stale_manifest" }
+  > {
+    return withEnStorageLock(this.storage, async () => {
+      if (
+        !isNonEmptyString(identity.manifestVersion) ||
+        !isNonEmptyString(identity.assetPath)
+      ) {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      const rawManifest = await this.storage.getRaw(
+        EN_SEED_STORAGE_KEYS.MANIFEST,
+      );
+      if (rawManifest === null) {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      let parsedManifest: unknown;
+      try {
+        parsedManifest = JSON.parse(rawManifest);
+      } catch {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      const validatedManifest = validateSeedPackManifest(parsedManifest);
+      if (!validatedManifest.ok) {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      if (validatedManifest.value.version !== identity.manifestVersion) {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      const currentSeg = validatedManifest.value.segments.find(
+        (s) => s.id === segmentId,
+      );
+      if (!currentSeg || currentSeg[pathField] !== identity.assetPath) {
+        return { ok: false, reason: "stale_manifest" };
+      }
+
+      const envelope = createCachedAssetEnvelope(payload, identity);
+      const serialized = JSON.stringify(envelope);
+      const incomingBytes =
+        estimateUtf8Bytes(key) + estimateUtf8Bytes(serialized);
+
+      const [usage, existingRaw] = await Promise.all([
+        this.storage.estimateUsage(),
+        this.storage.getRaw(key),
+      ]);
+      const existingBytes =
+        existingRaw !== null
+          ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
+          : 0;
+      const projectedBytes =
+        Math.max(0, usage.totalBytes - existingBytes) + incomingBytes;
+
+      if (projectedBytes >= this.budgetBytes) {
+        return {
+          ok: false,
+          reason: "budget_exceeded",
+          projectedBytes,
+          budgetBytes: this.budgetBytes,
+        };
+      }
+
+      const result = await this.storage.writeJsonSafe(key, envelope);
+      if (!result.ok) {
+        return {
+          ok: false,
+          reason: "quota_exceeded",
+          code: result.code,
+          error: result.error,
+          previousPreserved: true,
+        };
+      }
+
+      return { ok: true, bytesWritten: result.bytesWritten };
+    });
+  }
+
+  /**
    * Compare-and-delete guard (R8): removes a corrupt cache key ONLY if the
    * stored raw string inside `withEnStorageLock` still strictly equals the
    * corrupt value observed on read, preventing concurrent `save*` writes from
@@ -923,12 +1020,15 @@ export class EnSeedLoader {
           });
           const validated = validateWaveformFile(payload, segment.id);
           if (validated.ok) {
-            await this.writeJsonWithBudget(
+            await this.writeSegmentAssetWithManifestGuard(
               waveformCacheKey(segment.id),
-              createCachedAssetEnvelope(validated.value, {
+              segment.id,
+              "waveformPath",
+              {
                 assetPath: segment.waveformPath,
                 manifestVersion: segment.manifestVersion,
-              }),
+              },
+              validated.value,
             );
             return validated.value.bars;
           }
@@ -972,12 +1072,15 @@ export class EnSeedLoader {
           });
           const validated = validateBreakdownFile(payload, segment.id);
           if (validated.ok) {
-            await this.writeJsonWithBudget(
+            await this.writeSegmentAssetWithManifestGuard(
               breakdownCacheKey(segment.id),
-              createCachedAssetEnvelope(validated.value, {
+              segment.id,
+              "breakdownPath",
+              {
                 assetPath: segment.breakdownPath,
                 manifestVersion: segment.manifestVersion,
-              }),
+              },
+              validated.value,
             );
             return validated.value;
           }
@@ -1034,12 +1137,15 @@ export class EnSeedLoader {
         });
         const validated = validateWordTimings(payload, validationOpts);
         if (validated.ok) {
-          await this.writeJsonWithBudget(
+          await this.writeSegmentAssetWithManifestGuard(
             timingsCacheKey(segment.id),
-            createCachedAssetEnvelope(validated.value, {
+            segment.id,
+            "timingsPath",
+            {
               assetPath: segment.timingsPath,
               manifestVersion: segment.manifestVersion,
-            }),
+            },
+            validated.value,
           );
           return validated.value;
         }

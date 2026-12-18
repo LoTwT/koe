@@ -1648,23 +1648,30 @@ test("Regression R4.1 & R4.2: overlapping same-URL play() never kills newer sess
   expect(sharedPlayer.rate).toBe(1.0);
   expect(mockAudioRate.records.at(-1)?.options?.rate).toBe(1.0);
 
-  // Case C: JA takes over shared player while EN is alive -> EN setPlaybackRate / dispose MUST NOT disturb JA
+  // Case C: JA takes over shared player WITHOUT passing explicit `rate` while EN is playing at 0.85x ->
+  // PR-C1 VoicePlayer resets cross-source rate to default 1.0x, and EN setPlaybackRate / dispose MUST NOT disturb JA
   const storeBg = createEnStore({ storage: storage2, voicePlayer: sharedPlayer });
   await storeBg.hydrate();
   storeBg.selectSegment(seg0.id, { enterBlind: true });
   await storeBg.togglePlayPause();
   storeBg.setPlaybackRate(0.85);
+  expect(sharedPlayer.getSnapshot().rate).toBe(0.85);
 
-  // JA takes over with its own playback
-  await sharedPlayer.play("asset:/ja/i.m4a", { rate: 1.0 });
+  // JA takes over directly with no explicit `rate` argument (relies on VoicePlayer defaultRate 1.0x)
+  await sharedPlayer.play("asset:/ja/i.m4a");
+  const jaPlayerRecord = mockAudioRate.records.at(-1)!;
   expect(sharedPlayer.src).toBe("asset:/ja/i.m4a");
-  expect(sharedPlayer.rate).toBe(1.0);
+  expect(sharedPlayer.getSnapshot().rate).toBe(1.0);
+  expect(jaPlayerRecord.options?.rate).toBe(1.0);
+  expect(jaPlayerRecord.player.rate).toBe(1.0);
 
   storeBg.setPlaybackRate(0.85);
   storeBg.dispose();
   expect(sharedPlayer.state).toBe("playing");
   expect(sharedPlayer.src).toBe("asset:/ja/i.m4a");
-  expect(sharedPlayer.rate).toBe(1.0);
+  expect(sharedPlayer.getSnapshot().rate).toBe(1.0);
+  expect(jaPlayerRecord.player.rate).toBe(1.0);
+  expect(jaPlayerRecord.disposed).toBe(false);
   sharedPlayer.dispose();
 });
 
@@ -1933,4 +1940,364 @@ test("Regression R8: corrupt cache compare-and-delete never deletes concurrently
       expectedManifestVersion: wfIdentity.manifestVersion,
     }),
   ).toEqual(validWf);
+});
+
+test("Regression R9: stale v1 hydrate() delayed on waveform read never rolls back newer v2 catalog or clears active v2 blind session", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(1, {
+    version: "1.0.0",
+    hashPrefix: "v1h",
+  });
+  const manifestV2 = buildValidManifest(1, {
+    version: "2.0.0",
+    hashPrefix: "v2h",
+  });
+
+  const gateV1WaveformRead = createDeferred<void>();
+  const waveformReadStarted = createDeferred<void>();
+  let delayedFirstWaveformRead = false;
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  backend.beforeGet = async (key) => {
+    if (key === waveformCacheKey(seg0.id) && !delayedFirstWaveformRead) {
+      delayedFirstWaveformRead = true;
+      waveformReadStarted.resolve();
+      await gateV1WaveformRead.promise;
+    }
+  };
+  const storage = createKoeStorage({ backend });
+  const player = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const net = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const store = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: net,
+  });
+
+  // 1. Start v1 hydrate() -> reads v1 manifest then stalls on waveform read
+  const staleHydratePromise = store.hydrate();
+  await waveformReadStarted.promise;
+  expect(delayedFirstWaveformRead).toBe(true);
+
+  // 2. syncSeedPackFromCdn() loads & applies v2 cleanly
+  const syncRes = await store.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  expect(syncRes.ok).toBe(true);
+  expect(store.getState().manifestVersion).toBe("2.0.0");
+
+  // 3. Enter v2 blind listening and select self-rating
+  store.selectSegment(seg0.id, { enterBlind: true });
+  await store.setSelfRating("understood");
+  expect(store.getState().currentSelfRating).toBe("understood");
+
+  // 4. Release stale v1 hydrate() -> MUST NOT roll back manifestVersion to 1.0.0 or clear v2 self-rating!
+  gateV1WaveformRead.resolve();
+  await staleHydratePromise;
+
+  expect(store.getState().hydrated).toBe(true);
+  expect(store.getState().manifestVersion).toBe("2.0.0");
+  expect(store.getState().stage).toBe("blind");
+  expect(store.getState().currentSelfRating).toBe("understood");
+  expect(store.getState().loadingSeedPack).toBe(false);
+  store.dispose();
+  player.dispose();
+});
+
+test("Regression R10: late v1 remote breakdown/waveform/word_timings responses never overwrite newer v2 offline caches", async () => {
+  const newId = "en-99-edge-streaming";
+  const remoteManifestV1 = buildRemoteNewSegmentManifest(newId);
+  const remoteManifestV2: EnSeedPackManifest = {
+    ...remoteManifestV1,
+    version: "2.0.0",
+    segments: [
+      {
+        ...remoteManifestV1.segments[0],
+        audioPath: "en/newseg02/audio.m4a",
+        breakdownPath: "en/newseg02/breakdown.json",
+        waveformPath: "en/newseg02/waveform.json",
+        timingsPath: "en/newseg02/word_timings.json",
+      },
+    ],
+  };
+
+  const v1Breakdown: EnBreakdownFile = {
+    ...buildRemoteNewSegmentBreakdown(newId),
+    keywordCheck: {
+      questionZh: "V1 旧题（禁止覆盖 V2 缓存）",
+      options: ["V1-A", "V1-B", "V1-C"],
+      correctIndex: 0,
+    },
+  };
+  const v2Breakdown: EnBreakdownFile = {
+    ...buildRemoteNewSegmentBreakdown(newId),
+    keywordCheck: {
+      questionZh: "V2 离线保留题目",
+      options: ["V2-A", "V2-B", "V2-C"],
+      correctIndex: 2,
+    },
+  };
+
+  const gateV1Breakdown = createDeferred<void>();
+  const gateV1Waveform = createDeferred<void>();
+  const gateV1Timings = createDeferred<void>();
+
+  const v1Bars = Array.from({ length: 24 }, () => 0.25);
+  const v2Bars = Array.from({ length: 24 }, () => 0.88);
+  const makeRemoteTimings = (durationMs: number): EnWordTimingsFile => {
+    const words: Array<{
+      index: number;
+      word: string;
+      startMs: number;
+      endMs: number;
+      sentenceIndex: number;
+    }> = [];
+    let idx = 0;
+    for (let s = 0; s < v1Breakdown.sentences.length; s += 1) {
+      for (const tok of tokenizeWords(v1Breakdown.sentences[s])) {
+        words.push({
+          index: idx,
+          word: tok,
+          startMs: idx * 100,
+          endMs: idx * 100 + 80,
+          sentenceIndex: s,
+        });
+        idx += 1;
+      }
+    }
+    return {
+      segmentId: newId,
+      alignedOnFormat: "m4a",
+      audioDurationMs: Math.max(durationMs, idx * 100 + 100),
+      words,
+    };
+  };
+  const v1Timings = makeRemoteTimings(10_000);
+  const v2Timings = makeRemoteTimings(26_000);
+
+  const net = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.endsWith("newseg01/breakdown.json")) {
+        await gateV1Breakdown.promise;
+        return new Response(JSON.stringify(v1Breakdown), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (input.endsWith("newseg02/breakdown.json")) {
+        return new Response(JSON.stringify(v2Breakdown), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (input.endsWith("newseg01/waveform.json")) {
+        await gateV1Waveform.promise;
+        return new Response(
+          JSON.stringify({
+            segmentId: newId,
+            barCount: 24,
+            bars: v1Bars,
+            audioDurationMs: 26000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (input.endsWith("newseg02/waveform.json")) {
+        return new Response(
+          JSON.stringify({
+            segmentId: newId,
+            barCount: 24,
+            bars: v2Bars,
+            audioDurationMs: 26000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (input.endsWith("newseg01/word_timings.json")) {
+        await gateV1Timings.promise;
+        return new Response(JSON.stringify(v1Timings), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (input.endsWith("newseg02/word_timings.json")) {
+        return new Response(JSON.stringify(v2Timings), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(remoteManifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifestV1),
+  });
+  const storage = createKoeStorage({ backend });
+  const player = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store1 = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: net,
+  });
+
+  // 1. Hydrate v1 and start v1 breakdown + waveform + timings fetches (all delayed)
+  await store1.hydrate();
+  const v1Seg = store1.getState().segments[0];
+  store1.selectSegment(newId, { enterBlind: true });
+  const lateV1WaveformPromise = store1.seedLoader.resolveSegmentWaveform(v1Seg, {
+    fetchIfMissing: true,
+  });
+  const lateV1TimingsPromise = store1.seedLoader.resolveSegmentWordTimings(v1Seg, {
+    fetchIfMissing: true,
+  });
+
+  // 2. Upgrade to v2 and cache v2 breakdown + waveform + word_timings
+  await store1.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  await new Promise((r) => setTimeout(r, 15));
+  const v2Seg = store1.getState().segments[0];
+  expect(v2Seg.keywordCheck?.questionZh).toBe("V2 离线保留题目");
+
+  await store1.seedLoader.resolveSegmentWaveform(v2Seg, { fetchIfMissing: true });
+  await store1.seedLoader.resolveSegmentWordTimings(v2Seg, {
+    fetchIfMissing: true,
+  });
+
+  // Verify v2 envelopes are stored before releasing stale v1 responses
+  expect(JSON.parse(backend.data.get(breakdownCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backend.data.get(waveformCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backend.data.get(timingsCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+
+  // 3. Release all delayed v1 responses -> manifest guard MUST reject writing stale v1 envelopes
+  gateV1Breakdown.resolve();
+  gateV1Waveform.resolve();
+  gateV1Timings.resolve();
+  await Promise.all([lateV1WaveformPromise, lateV1TimingsPromise]);
+  await new Promise((r) => setTimeout(r, 15));
+
+  expect(JSON.parse(backend.data.get(breakdownCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backend.data.get(waveformCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backend.data.get(timingsCacheKey(newId))!).manifestVersion).toBe("2.0.0");
+
+  // 4. Dispose and recreate offline Store -> MUST still read v2 breakdown, waveform, and word_timings!
+  store1.dispose();
+  const offlineStore = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: createNetworkClient({ isOnline: () => false }),
+  });
+  await offlineStore.hydrate();
+  const offlineSeg = offlineStore.getState().segments[0];
+  expect(offlineStore.getState().manifestVersion).toBe("2.0.0");
+  expect(offlineSeg.keywordCheck?.questionZh).toBe("V2 离线保留题目");
+  expect(offlineSeg.waveformBars).toEqual(v2Bars);
+  const offlineTimings = await offlineStore.seedLoader.resolveSegmentWordTimings(
+    offlineSeg,
+  );
+  expect(offlineTimings?.audioDurationMs).toBe(26_000);
+
+  offlineStore.dispose();
+  player.dispose();
+});
+
+test("Regression R11: delayed quota failure or late success from segment A never mutates segment B's quotaNotice", async () => {
+  const segA = EN_SEED_SCRIPTS[0];
+  const segB = EN_SEED_SCRIPTS[1];
+
+  // Part A: Delayed quota failure on A after switching to unanswered B must NOT show error on B
+  const backendFail = createMemoryBackend();
+  const gateWriteA = createDeferred<void>();
+  let heldA = false;
+  backendFail.beforeSet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && !heldA) {
+      heldA = true;
+      await gateWriteA.promise;
+    }
+  };
+  backendFail.failQuotaOnKeys.add(EN_BLIND_PROGRESS_STORAGE_KEY);
+
+  const storageFail = createKoeStorage({ backend: backendFail });
+  const playerFail = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeFail = createEnStore({
+    storage: storageFail,
+    voicePlayer: playerFail,
+  });
+  await storeFail.hydrate();
+
+  storeFail.selectSegment(segA.id, { enterBlind: true });
+  await storeFail.setSelfRating("partial");
+  const delayedFailA = storeFail.selectKeywordChoice(0);
+
+  // Switch to unanswered segment B before A's quota failure resolves
+  storeFail.selectSegment(segB.id, { enterBlind: true });
+  expect(storeFail.getState().quotaNotice).toBeNull();
+
+  gateWriteA.resolve();
+  await delayedFailA;
+
+  // Unanswered segment B MUST NOT display A's "本段记录未能保存" quota notice
+  expect(storeFail.getState().selectedSegmentId).toBe(segB.id);
+  expect(storeFail.getState().quotaNotice).toBeNull();
+  expect(storeFail.getState().lastBlindOutcome).toBeNull();
+  storeFail.dispose();
+  playerFail.dispose();
+
+  // Part B: Delayed success on A followed by quota failure on B preserves A in records and surfaces quotaNotice strictly on B
+  const backendMix = createMemoryBackend();
+  const gateWriteASuccess = createDeferred<void>();
+  let writeSeq = 0;
+  backendMix.beforeSet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY) {
+      writeSeq += 1;
+      if (writeSeq === 1) {
+        await gateWriteASuccess.promise;
+      } else if (writeSeq === 2) {
+        backendMix.failQuotaOnKeys.add(EN_BLIND_PROGRESS_STORAGE_KEY);
+      }
+    }
+  };
+  const storageMix = createKoeStorage({ backend: backendMix });
+  const playerMix = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeMix = createEnStore({
+    storage: storageMix,
+    voicePlayer: playerMix,
+  });
+  await storeMix.hydrate();
+
+  storeMix.selectSegment(segA.id, { enterBlind: true });
+  await storeMix.setSelfRating("understood");
+  const delayedSuccessA = storeMix.selectKeywordChoice(0);
+
+  // Switch to B and trigger quota failure on B (queues behind A's write lock)
+  storeMix.selectSegment(segB.id, { enterBlind: true });
+  await storeMix.setSelfRating("fuzzy");
+  const queuedFailB = storeMix.selectKeywordChoice(1);
+
+  gateWriteASuccess.resolve();
+  await Promise.all([delayedSuccessA, queuedFailB]);
+
+  expect(storeMix.getState().selectedSegmentId).toBe(segB.id);
+  expect(storeMix.getState().progressRecords[segA.id]).toBeDefined();
+  expect(storeMix.getState().progressRecords[segB.id]).toBeUndefined();
+  expect(storeMix.getState().quotaNotice).toContain("ERR_NSH_QUOTA_EXCEEDED");
+  storeMix.dispose();
+  playerMix.dispose();
 });

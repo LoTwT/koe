@@ -344,6 +344,10 @@ export class EnStore {
   /** Monotonic token for async breakdown loading (R3/R5/R7). */
   private nextBreakdownLoadToken = 0;
   private activeBreakdownLoadToken = 0;
+  /** Shared catalog request sequence across hydrate() & syncSeedPackFromCdn() (R9). */
+  private catalogRequestSeq = 0;
+  private appliedCatalogSeq = 0;
+  private pendingCatalogOps = 0;
 
   constructor(options: EnStoreOptions) {
     this.storage = options.storage;
@@ -575,36 +579,58 @@ export class EnStore {
   }
 
   private async runHydrate(): Promise<void> {
+    const requestSeq = ++this.catalogRequestSeq;
     const startProgressEpoch = this.progressMutationEpoch;
     const startSessionEpoch = this.sessionEpoch;
 
+    this.pendingCatalogOps += 1;
     this.setState({ loadingSeedPack: true });
 
-    // R2.1: Read `en:blind_progress` through the same shared per-storage lock so
-    // a newly mounted Store automatically waits for any old Store's in-flight write.
-    const [catalog, progress, enSnapshots] = await Promise.all([
-      this.seedLoader.loadCatalog(),
-      readBlindProgressSerialized(this.storage),
-      this.storage.getSnapshotsByChannel("en"),
-    ]);
+    try {
+      // R2.1: Read `en:blind_progress` through the same shared per-storage lock so
+      // a newly mounted Store automatically waits for any old Store's in-flight write.
+      const [catalog, progress, enSnapshots] = await Promise.all([
+        this.seedLoader.loadCatalog(),
+        readBlindProgressSerialized(this.storage),
+        this.storage.getSnapshotsByChannel("en"),
+      ]);
 
-    if (this.disposed) {
-      return;
+      if (this.disposed) {
+        return;
+      }
+
+      const vocabCount = countActiveEnVocab(enSnapshots);
+      const mergedRecords: Readonly<Record<string, EnBlindSegmentRecord>> =
+        this.progressMutationEpoch !== startProgressEpoch
+          ? { ...progress.records, ...this.state.progressRecords }
+          : progress.records;
+
+      // R9: If a newer catalog load (e.g. syncSeedPackFromCdn) has already been
+      // applied while hydrate() was in flight, never roll back the catalog or
+      // clear the active session — only finish non-catalog hydration fields.
+      if (requestSeq < this.appliedCatalogSeq) {
+        this.setState({
+          hydrated: true,
+          progressRecords: mergedRecords,
+          vocabCount,
+        });
+        return;
+      }
+
+      this.appliedCatalogSeq = requestSeq;
+      this.applyCatalog(catalog, {
+        progressRecords: mergedRecords,
+        lastSegmentId: progress.lastSegmentId,
+        vocabCount,
+        preserveHomeSelection: this.sessionEpoch !== startSessionEpoch,
+        markHydrated: true,
+      });
+    } finally {
+      this.pendingCatalogOps = Math.max(0, this.pendingCatalogOps - 1);
+      if (!this.disposed) {
+        this.setState({ loadingSeedPack: this.pendingCatalogOps > 0 });
+      }
     }
-
-    const vocabCount = countActiveEnVocab(enSnapshots);
-    const mergedRecords: Readonly<Record<string, EnBlindSegmentRecord>> =
-      this.progressMutationEpoch !== startProgressEpoch
-        ? { ...progress.records, ...this.state.progressRecords }
-        : progress.records;
-
-    this.applyCatalog(catalog, {
-      progressRecords: mergedRecords,
-      lastSegmentId: progress.lastSegmentId,
-      vocabCount,
-      preserveHomeSelection: this.sessionEpoch !== startSessionEpoch,
-      markHydrated: true,
-    });
   }
 
   /**
@@ -666,7 +692,6 @@ export class EnStore {
 
     const basePatch: Partial<EnStoreState> = {
       ...(options.markHydrated ? { hydrated: true } : {}),
-      loadingSeedPack: false,
       seedSource: catalog.source,
       manifestVersion: catalog.manifest?.version ?? null,
       segments: catalog.segments,
@@ -727,6 +752,8 @@ export class EnStore {
   async syncSeedPackFromCdn(
     overrideManifestPath?: string,
   ): Promise<EnRemoteFetchResult<EnSeedPackManifest>> {
+    const requestSeq = ++this.catalogRequestSeq;
+    this.pendingCatalogOps += 1;
     this.setState({ loadingSeedPack: true });
     try {
       const result =
@@ -744,14 +771,18 @@ export class EnStore {
           });
         }
         const catalog = await this.seedLoader.loadCatalog();
-        if (this.disposed) {
+        if (this.disposed || requestSeq < this.appliedCatalogSeq) {
           return result;
         }
+        this.appliedCatalogSeq = requestSeq;
         this.applyCatalog(catalog);
       }
       return result;
     } finally {
-      this.setState({ loadingSeedPack: false });
+      this.pendingCatalogOps = Math.max(0, this.pendingCatalogOps - 1);
+      if (!this.disposed) {
+        this.setState({ loadingSeedPack: this.pendingCatalogOps > 0 });
+      }
     }
   }
 
@@ -1161,28 +1192,30 @@ export class EnStore {
       ) {
         this.listenCountClaimedForSessionEpoch = null;
       }
-      this.setState({
-        quotaNotice: `本地存储已达上限，本段记录未能保存（${result.code}），已有本地进度已保留`,
-        ...(stillSameSession
-          ? {
-              lastBlindOutcome: {
-                segmentId: segment.id,
-                selfRating,
-                keywordChoiceIndex,
-                keywordMatched,
-                persisted: false,
-              },
-            }
-          : {}),
-      });
+      // R11: Only surface segment-level quotaNotice if this failed write still
+      // belongs to the active (sessionEpoch, segmentId).
+      if (stillSameSession) {
+        this.setState({
+          quotaNotice: `本地存储已达上限，本段记录未能保存（${result.code}），已有本地进度已保留`,
+          lastBlindOutcome: {
+            segmentId: segment.id,
+            selfRating,
+            keywordChoiceIndex,
+            keywordMatched,
+            persisted: false,
+          },
+        });
+      }
       return false;
     }
 
+    // R11: Always refresh progressRecords with committed storage state, but only
+    // clear quotaNotice / update lastBlindOutcome for the active session.
     this.setState({
       progressRecords: result.records,
-      quotaNotice: null,
       ...(stillSameSession
         ? {
+            quotaNotice: null,
             lastBlindOutcome: {
               segmentId: segment.id,
               selfRating,
