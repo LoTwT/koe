@@ -1,0 +1,135 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index fbb5f0f13616be0be34f595b436dff4f19a7fac4..fd3020de9b0604ca947734ffb5d3ed1d690144c9 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -83,22 +83,24 @@ class TypeConvert {
+   }
+ }
+ 
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.scheduler = function(t, isDay) {
+-  return date_scheduler(this, t, isDay);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.diff = function(pre, unit) {
+-  return date_diff(this, pre, unit);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.format = function() {
+-  return formatDate(this);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
+-  return show_diff_message(this, last_review, unit, timeUnit);
+-};
++if (Object.isExtensible(Date.prototype)) {
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.scheduler = function(t, isDay) {
++    return date_scheduler(this, t, isDay);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.diff = function(pre, unit) {
++    return date_diff(this, pre, unit);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.format = function() {
++    return formatDate(this);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
++    return show_diff_message(this, last_review, unit, timeUnit);
++  };
++}
+ function date_scheduler(now, t, isDay) {
+   return new Date(
+     isDay ? TypeConvert.time(now).getTime() + t * 24 * 60 * 60 * 1e3 : TypeConvert.time(now).getTime() + t * 60 * 1e3
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 15bbb63467950de143ab48ccafc5fda662eedfdf..dc9e7c9772441ab089ddb95663e6a1f686142009 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -81,22 +81,24 @@ class TypeConvert {
+   }
+ }
+ 
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.scheduler = function(t, isDay) {
+-  return date_scheduler(this, t, isDay);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.diff = function(pre, unit) {
+-  return date_diff(this, pre, unit);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.format = function() {
+-  return formatDate(this);
+-};
+-/* istanbul ignore next -- @preserve */
+-Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
+-  return show_diff_message(this, last_review, unit, timeUnit);
+-};
++if (Object.isExtensible(Date.prototype)) {
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.scheduler = function(t, isDay) {
++    return date_scheduler(this, t, isDay);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.diff = function(pre, unit) {
++    return date_diff(this, pre, unit);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.format = function() {
++    return formatDate(this);
++  };
++  /* istanbul ignore next -- @preserve */
++  Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
++    return show_diff_message(this, last_review, unit, timeUnit);
++  };
++}
+ function date_scheduler(now, t, isDay) {
+   return new Date(
+     isDay ? TypeConvert.time(now).getTime() + t * 24 * 60 * 60 * 1e3 : TypeConvert.time(now).getTime() + t * 60 * 1e3
+diff --git a/dist/index.umd.js b/dist/index.umd.js
+index cd38c4b15cbe409653bbc4447e036c369762ee1c..057ee30de50e19f0fd9e8e52e654a16478e3add9 100644
+--- a/dist/index.umd.js
++++ b/dist/index.umd.js
+@@ -104,22 +104,24 @@
+     }
+   }
+ 
+-  /* istanbul ignore next -- @preserve */
+-  Date.prototype.scheduler = function(t, isDay) {
+-    return date_scheduler(this, t, isDay);
+-  };
+-  /* istanbul ignore next -- @preserve */
+-  Date.prototype.diff = function(pre, unit) {
+-    return date_diff(this, pre, unit);
+-  };
+-  /* istanbul ignore next -- @preserve */
+-  Date.prototype.format = function() {
+-    return formatDate(this);
+-  };
+-  /* istanbul ignore next -- @preserve */
+-  Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
+-    return show_diff_message(this, last_review, unit, timeUnit);
+-  };
++  if (Object.isExtensible(Date.prototype)) {
++    /* istanbul ignore next -- @preserve */
++    Date.prototype.scheduler = function(t, isDay) {
++      return date_scheduler(this, t, isDay);
++    };
++    /* istanbul ignore next -- @preserve */
++    Date.prototype.diff = function(pre, unit) {
++      return date_diff(this, pre, unit);
++    };
++    /* istanbul ignore next -- @preserve */
++    Date.prototype.format = function() {
++      return formatDate(this);
++    };
++    /* istanbul ignore next -- @preserve */
++    Date.prototype.dueFormat = function(last_review, unit, timeUnit) {
++      return show_diff_message(this, last_review, unit, timeUnit);
++    };
++  }
+   function date_scheduler(now, t, isDay) {
+     return new Date(
+       isDay ? TypeConvert.time(now).getTime() + t * 24 * 60 * 60 * 1e3 : TypeConvert.time(now).getTime() + t * 60 * 1e3

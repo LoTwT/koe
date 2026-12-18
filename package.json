@@ -1,0 +1,21 @@
+{
+  "name": "koe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nsh build",
+    "check": "nsh check --tsc ./node_modules/.bin/tsc",
+    "check:ts7": "nsh check",
+    "typecheck": "tsc --noEmit",
+    "test:nsh": "nsh test",
+    "test:node": "node --test src/core/core.node.spec.mjs",
+    "test": "pnpm run test:nsh && pnpm run test:node"
+  },
+  "dependencies": {
+    "ts-fsrs": "5.3.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
