@@ -189,7 +189,7 @@ test("Responsive desktop shell (>=900px) renders 248px sidebar + workspace and s
   expect(app.shows("id:desktop-sidebar")).toBe(false);
 });
 
-test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders label upcoming PRs honestly", async () => {
+test("Regression R8 & R9: settings drawer rejects CDN sync node, JA slot renders live PR-5 workspace, and EN placeholder labels PR-7 honestly", async () => {
   const app = await open("./App.tsx", {
     width: 390,
     height: 844,
@@ -202,10 +202,13 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
     },
   });
 
-  // R9: JA placeholder clearly labels upcoming PR-5 without overpromising audio controls.
+  // PR-5 JA slot is now wired: 5x10 chart, positive lit count, and 5-sound quick quiz CTA render live.
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.shows("id:ja-start-quiz-btn")).toBe(true);
   const jaText = app.texts().join(" ");
-  expect(jaText).toContain("PR-5");
-  expect(jaText).not.toContain("日语工作台就绪");
+  expect(jaText).toContain("46 平假名清音图鉴");
+  expect(jaText).toContain("开始 1 分钟 5 音快刷");
+  expect(jaText).not.toContain("待接入");
 
   await app.press("id:channel-tab-en");
   const enText = app.texts().join(" ");
@@ -224,4 +227,32 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
     "同步节点仅允许 https://koe-api.eruoo.dev",
   );
   expect(app.requests()).toHaveLength(0);
+});
+
+test("App shell smoke test: desktop JA slot renders isolated sidebar extra, dual-column studio, and blocks shortcuts while settings drawer is open", async () => {
+  const app = await open("./App.tsx", {
+    width: 900,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await app.waitUntil(() => app.shows("id:ja-quiz-view"));
+  expect(app.shows("id:desktop-sidebar")).toBe(true);
+  expect(app.shows("id:ja-sidebar-extra")).toBe(true);
+  expect(app.shows("id:ja-desktop-studio")).toBe(true);
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
+
+  // R4: Opening settings drawer without focusing an input blocks desktop '1' shortcut
+  await app.press("id:sync-dot-trigger");
+  expect(app.shows("id:settings-drawer")).toBe(true);
+  await app.keyboard.press("1");
+  expect(app.shows("id:ja-quiz-feedback")).toBe(false);
+  expect(app.storage().outbox).toBeUndefined();
+
+  // Closing settings drawer restores desktop '1' shortcut cleanly
+  await app.press("id:settings-drawer-close");
+  await app.keyboard.press("1");
+  await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
+  await app.waitUntil(() => app.storage().outbox !== undefined);
 });
