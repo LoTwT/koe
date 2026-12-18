@@ -1,4 +1,11 @@
-import { mount, signal, Text, View, type AudioProgress } from "nsh";
+import {
+  mount,
+  signal,
+  Text,
+  View,
+  type AudioErrorInfo,
+  type AudioProgress,
+} from "nsh";
 import {
   createKoeStorage,
   createVoicePlayer,
@@ -122,6 +129,8 @@ export function EnRevealInteractiveHarness() {
   const lastRate = signal(1.0);
   const playCalls = signal(0);
   let activeProgressListeners = new Set<(e: AudioProgress) => void>();
+  let activeErrorListeners = new Set<(e: AudioErrorInfo) => void>();
+  const lastOutboxJson = signal("[]");
 
   const backend: StorageBackend = {
     async getItem(key: string) {
@@ -138,6 +147,7 @@ export function EnRevealInteractiveHarness() {
       }
       data.set(key, value);
       if (key === "outbox") {
+        lastOutboxJson.set(value);
         try {
           const parsed = JSON.parse(value) as unknown[];
           outboxLen.set(Array.isArray(parsed) ? parsed.length : 0);
@@ -161,7 +171,9 @@ export function EnRevealInteractiveHarness() {
   const voicePlayer = createVoicePlayer({
     createPlayer: (_src, opts): AudioPlayerLike => {
       const progressListeners = new Set<(e: AudioProgress) => void>();
+      const errorListeners = new Set<(e: AudioErrorInfo) => void>();
       activeProgressListeners = progressListeners;
+      activeErrorListeners = errorListeners;
       let currentTime = 0;
       let rate = opts?.rate ?? 1.0;
       let volume = opts?.volume ?? 1.0;
@@ -176,6 +188,13 @@ export function EnRevealInteractiveHarness() {
             progressListeners.add(fn);
             return () => {
               progressListeners.delete(fn);
+            };
+          }
+          if (event === "error") {
+            const fn = listener as (e: AudioErrorInfo) => void;
+            errorListeners.add(fn);
+            return () => {
+              errorListeners.delete(fn);
             };
           }
           return () => {};
@@ -223,6 +242,7 @@ export function EnRevealInteractiveHarness() {
         dispose() {
           state = "idle";
           progressListeners.clear();
+          errorListeners.clear();
         },
       };
     },
@@ -280,11 +300,23 @@ export function EnRevealInteractiveHarness() {
         >
           <Text>emit-s0-end</Text>
         </View>
+        <View
+          testID="harness-emit-audio-error"
+          role="button"
+          onPress={() => {
+            for (const fn of activeErrorListeners) {
+              fn({ code: "ERR_TEST_DECODE", message: "Simulated decoder error" });
+            }
+          }}
+        >
+          <Text>emit-error</Text>
+        </View>
         <Text testID="harness-probe">
           {() =>
             `seek:${lastSeekSec().toFixed(2)}|rate:${lastRate()}|plays:${playCalls()}|cardsWrites:${cardsWrites()}|outboxLen:${outboxLen()}`
           }
         </Text>
+        <Text testID="harness-outbox-json">{() => `outbox:${lastOutboxJson()}`}</Text>
       </View>
     </View>
   );

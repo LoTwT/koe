@@ -315,6 +315,9 @@ test("Desktop-EN full Step 1 -> Step 2 reveal loop, vocab outbox collect, and dr
 
   await app.waitFor("id:en-reveal-view");
   expect(app.shows("id:en-reveal-desktop-studio")).toBe(true);
+  // R5: Offline built-in segment uses honest estimated-grid copy rather than claiming aligned exact seek
+  expect(app.texts().join(" ")).toContain("按句词估算定位");
+  expect(app.texts().join(" ")).not.toContain("点任意单词精准跳播复听");
 
   // Collect curated vocab word -> enqueues EnVocabCollectEvent in outbox and updates sidebar count
   await app.press("id:en-vocab-chip-0");
@@ -329,6 +332,21 @@ test("Desktop-EN full Step 1 -> Step 2 reveal loop, vocab outbox collect, and dr
   expect(outbox[0].entity_type).toBe("en_vocab");
   expect(outbox[0].kind).toBe("en_vocab_collect");
   expect(outbox[0].entity_id).toBe("en:vocab:slices");
+  expect(outbox[0].payload.gloss).toBe("切分、拆成小块");
+
+  // R5: Non-curated word ("Most") omits optional gloss in persisted outbox event
+  await app.press("id:en-word-0");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("暂无精选释义（收藏时将保留原句语境）"),
+  );
+  await app.press("id:en-vocab-collect-btn");
+  await app.waitUntil(
+    () => JSON.parse(app.storage().outbox ?? "[]").length === 2,
+  );
+  const outboxAfterNonCurated = JSON.parse(app.storage().outbox);
+  expect(outboxAfterNonCurated[1].entity_id).toBe("en:vocab:most");
+  expect(outboxAfterNonCurated[1].payload.gloss).toBeUndefined();
+  expect(Object.hasOwn(outboxAfterNonCurated[1].payload, "gloss")).toBe(false);
 
   // Desktop 'W' shortcut starts whisper shadowing; switching to JA unmounts and cleans up
   await app.keyboard.press("w");

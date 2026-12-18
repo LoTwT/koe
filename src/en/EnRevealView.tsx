@@ -72,7 +72,7 @@ interface SelectedGlossTarget {
   readonly entityId: string;
   readonly ipa: string | null;
   readonly pos: string | null;
-  readonly meaningZh: string;
+  readonly meaningZh: string | null;
   readonly contextChunk: string | null;
   readonly sentenceText: string;
   readonly isCurated: boolean;
@@ -123,9 +123,7 @@ function buildGlossTargetFromWord(
     entityId: buildEnVocabEntityId(lemma),
     ipa: curatedNote?.ipa ?? null,
     pos: curatedNote?.pos ?? null,
-    meaningZh:
-      curatedNote?.meaningZh ??
-      "当前句语境词，可收藏到待唤醒词库并在复听中巩固。",
+    meaningZh: curatedNote?.meaningZh ?? null,
     contextChunk: curatedNote?.contextChunk ?? null,
     sentenceText,
     isCurated: curatedNote !== undefined,
@@ -185,7 +183,11 @@ function RevealWordToken(props: RevealWordTokenProps) {
     <View
       testID={`en-word-${word.index}`}
       role="button"
-      accessibilityLabel={`${word.word}，点击跳转到 ${word.startSec.toFixed(1)} 秒并查看释义`}
+      accessibilityLabel={
+        word.estimated
+          ? `${word.word}，按句词估算定位至 ${word.startSec.toFixed(1)} 秒`
+          : `${word.word}，精准跳播至 ${word.startSec.toFixed(1)} 秒`
+      }
       accessibilityState={{ selected: isActive() || isSelected() }}
       onPress={() => onPress(word)}
       style={{
@@ -320,6 +322,7 @@ export function EnRevealView(props: EnRevealViewProps) {
     sentenceRemainingMs: 0,
     silentFallback: !segment.hasRemoteAudio,
     pausedFromPhase: null,
+    pausedMediaTimeSec: null,
   };
   const whisperState = signal<WhisperShadowingState>(initialWhisperState);
 
@@ -329,9 +332,13 @@ export function EnRevealView(props: EnRevealViewProps) {
     pauseDurationMs: whisperPauseMs ?? EN_WHISPER_PAUSE_MS,
     silentSentenceDurationMs: whisperSilentSentenceMs,
     getPlaybackRate: () => store.getState().playbackRate,
-    onPlaySentence: (sentence: EnSentenceSpan) => {
-      syncEngine.seek(sentence.startSec);
-      return store.seekTo(sentence.startSec, { autoPlay: true }).then(() => undefined);
+    getCurrentMediaTimeSec: () =>
+      store.isOwnedAudioSource(store.voicePlayer.src)
+        ? syncEngine.getInterpolatedTimeSec()
+        : store.getState().currentTimeSec,
+    onPlaySentence: (_sentence: EnSentenceSpan, startSec: number) => {
+      syncEngine.seek(startSec);
+      return store.playSegmentFrom(startSec);
     },
     onPauseAudio: () => {
       store.pausePlayback();
@@ -359,6 +366,13 @@ export function EnRevealView(props: EnRevealViewProps) {
     },
   });
 
+  // R2: Guaranteed error delivery even when EnStore's own voicePlayer error
+  // listener fires first and clears playback ownership synchronously.
+  const unsubStorePlaybackError = store.onPlaybackError(() => {
+    syncEngine.stop();
+    whisperController.notifyAudioError();
+  });
+
   // Keep engine & whisper timelines synced when async remote breakdown/timings arrive.
   effect(() => {
     const tl = timeline();
@@ -369,9 +383,11 @@ export function EnRevealView(props: EnRevealViewProps) {
     );
   });
 
-  // Keep interpolation engine playback rate synchronized without highlight jumps.
+  // Keep interpolation engine and whisper safety timer synchronized on rate change (R1).
   effect(() => {
-    syncEngine.setRate(state().playbackRate);
+    const nextRate = state().playbackRate;
+    syncEngine.setRate(nextRate);
+    whisperController.setPlaybackRate(nextRate);
   });
 
   // Immediately stop shadowing if disabled in settings drawer.
@@ -464,11 +480,15 @@ export function EnRevealView(props: EnRevealViewProps) {
     ) {
       return;
     }
+    // R5: Only persist `gloss` when the word has a real curated gloss;
+    // omit optional `gloss` for non-curated words while preserving `context`.
     void store.collectVocab({
       word: target.displayWord,
       lemma: target.lemma,
       clipId: segment.id,
-      gloss: target.meaningZh,
+      ...(target.isCurated && target.meaningZh !== null
+        ? { gloss: target.meaningZh }
+        : {}),
       context: target.sentenceText,
     });
   };
@@ -487,6 +507,7 @@ export function EnRevealView(props: EnRevealViewProps) {
 
   cleanup(() => {
     registerShortcutBridge?.(null);
+    unsubStorePlaybackError();
     whisperController.dispose();
     unbindSync();
   });
@@ -762,12 +783,17 @@ export function EnRevealView(props: EnRevealViewProps) {
             {() => formatClock(state().currentTimeSec)}
           </Text>
           <Text
+            testID="en-reveal-seek-hint"
             style={{
               fontSize: 11,
               color: theme().surface.textMuted,
             }}
           >
-            点任意单词精准跳转复听
+            {() =>
+              timeline().source === "aligned"
+                ? "点任意单词精准跳播复听"
+                : "按句词估算定位 · 静音同样可读"
+            }
           </Text>
           <Text
             style={{
@@ -897,7 +923,7 @@ export function EnRevealView(props: EnRevealViewProps) {
           >
             {() =>
               state().audioNotice ??
-              "静音或离线内置段下，点词即可查看语境释义并收藏，也可开启底栏静音小声跟读。"
+              "静音或离线内置段下，按句词估算定位；点选下划线词可看精选释义，点任意词可保留原句语境收藏。"
             }
           </Text>
         </View>
@@ -940,7 +966,7 @@ export function EnRevealView(props: EnRevealViewProps) {
             color: theme().surface.textMuted,
           }}
         >
-          下划线词为核心语块 · 点词秒看释义
+          下划线词含精选释义 · 点任意词可定位并收藏
         </Text>
       </View>
 
@@ -1745,7 +1771,7 @@ export function EnRevealView(props: EnRevealViewProps) {
                   color: t.surface.textMuted,
                 }}
               >
-                点击原文任意单词或上方核心词块，秒看音标、语境释义并收藏到待唤醒词库。
+                点击下划线核心词块可查看音标与语境释义；点击任意词也可保留原句语境收藏到待唤醒词库。
               </Text>
             </View>
           );
@@ -1797,7 +1823,7 @@ export function EnRevealView(props: EnRevealViewProps) {
               >
                 {target.isCurated
                   ? `${target.pos ?? ""} ${target.ipa ?? ""}`.trim()
-                  : "语境词"}
+                  : "原句词"}
               </Text>
             </View>
 
@@ -1805,11 +1831,15 @@ export function EnRevealView(props: EnRevealViewProps) {
               testID="en-vocab-detail-gloss"
               style={{
                 fontSize: 14,
-                fontWeight: 500,
-                color: t.surface.text,
+                fontWeight: target.isCurated ? 500 : 400,
+                color: target.isCurated
+                  ? t.surface.text
+                  : t.surface.textSecondary,
               }}
             >
-              {target.meaningZh}
+              {target.isCurated && target.meaningZh !== null
+                ? target.meaningZh
+                : "暂无精选释义（收藏时将保留原句语境）"}
             </Text>
 
             <If when={target.contextChunk !== null}>

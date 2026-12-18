@@ -749,10 +749,19 @@ export function bindWordSyncToVoicePlayer(
   const resolveRate = (): number =>
     options.getPlaybackRate?.() ?? voicePlayer.rate ?? 1.0;
 
+  // R2: Remember the active owned EN source observed during loading/playing so
+  // even if an earlier `voicePlayer.onError` listener (e.g. `EnStore`) clears
+  // playback ownership synchronously in the same error dispatch, this binding
+  // still delivers `onPlaybackError()` reliably without leaking JA errors.
+  let trackedOwnedSrc: string | null = options.isActiveSource(voicePlayer.src)
+    ? voicePlayer.src
+    : null;
+
   const unsubProgress = voicePlayer.onProgress((event: VoiceProgressEvent) => {
     if (!options.isActiveSource(event.src)) {
       return;
     }
+    trackedOwnedSrc = event.src;
     engine.syncAnchor(event.currentTime, resolveRate());
     options.onPlaybackTime?.(event.currentTime);
   });
@@ -760,38 +769,56 @@ export function bindWordSyncToVoicePlayer(
   const unsubState = voicePlayer.onStateChange(
     (snapshot: VoicePlayerSnapshot) => {
       if (!options.isActiveSource(snapshot.src)) {
+        if (snapshot.src !== null && snapshot.src !== trackedOwnedSrc) {
+          trackedOwnedSrc = null;
+        }
         if (engine.isRunning()) {
           engine.pause();
         }
         return;
+      }
+      if (snapshot.state === "loading" || snapshot.state === "playing") {
+        trackedOwnedSrc = snapshot.src;
       }
       if (snapshot.state === "playing") {
         engine.start(snapshot.currentTime, resolveRate());
       } else if (snapshot.state === "paused") {
         engine.pause(snapshot.currentTime);
       } else if (snapshot.state === "ended" || snapshot.state === "idle") {
+        if (snapshot.state === "ended") {
+          trackedOwnedSrc = null;
+        }
         engine.stop();
       }
     },
   );
 
   const unsubEnd = voicePlayer.onEnd((src) => {
-    if (!options.isActiveSource(src)) {
+    const matches =
+      options.isActiveSource(src) ||
+      (trackedOwnedSrc !== null && src === trackedOwnedSrc);
+    if (!matches) {
       return;
     }
+    trackedOwnedSrc = null;
     engine.stop();
     options.onPlaybackEnd?.();
   });
 
   const unsubError = voicePlayer.onError((_error, src) => {
-    if (!options.isActiveSource(src)) {
+    const matches =
+      options.isActiveSource(src) ||
+      (src !== null && trackedOwnedSrc !== null && src === trackedOwnedSrc);
+    if (!matches) {
       return;
     }
+    trackedOwnedSrc = null;
     engine.stop();
     options.onPlaybackError?.();
   });
 
   return () => {
+    trackedOwnedSrc = null;
     unsubProgress();
     unsubState();
     unsubEnd();

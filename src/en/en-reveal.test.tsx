@@ -27,6 +27,7 @@ import {
   buildEnVocabEntityId,
   buildWordTimeline,
   createCachedAssetEnvelope,
+  createEnSeedLoader,
   createEnStore,
   createWhisperShadowingController,
   createWordSyncEngine,
@@ -792,6 +793,37 @@ test("UI EN-3 & Desktop-EN: point-word seek, gloss + vocab collect (zero putSnap
   await app.press("id:en-word-0");
   await app.waitUntil(() => !app.shows("id:en-whisper-stop-btn"));
 
+  // R5: Non-curated word ("Most") shows honest no-curated-gloss copy and omits payload.gloss in outbox
+  expect(app.texts().join(" ")).toContain(
+    "暂无精选释义（收藏时将保留原句语境）",
+  );
+  expect(app.texts().join(" ")).toContain("点任意单词精准跳播复听");
+  await app.press("id:en-vocab-collect-btn");
+  await app.waitUntil(() => app.texts().includes("已在词库 ✓"));
+  const outboxText =
+    app.texts().find((t) => t.startsWith("outbox:")) ?? "outbox:[]";
+  const parsedOutbox = JSON.parse(outboxText.slice("outbox:".length)) as Array<{
+    entity_id: string;
+    payload: Record<string, unknown>;
+  }>;
+  const mostEvent = parsedOutbox.find((e) => e.entity_id === "en:vocab:most");
+  expect(mostEvent).toBeDefined();
+  expect(mostEvent?.payload.word).toBe("Most");
+  expect(mostEvent?.payload.gloss).toBeUndefined();
+  expect(Object.hasOwn(mostEvent?.payload ?? {}, "gloss")).toBe(false);
+  expect(typeof mostEvent?.payload.context).toBe("string");
+
+  // R2 UI regression: mid-playback audio error during whisper shadowing immediately enters silent fallback
+  await app.keyboard.press("w");
+  await app.waitFor("id:en-whisper-stop-btn");
+  expect(app.texts().join(" ")).toContain("播放原声中");
+  await app.press("id:harness-emit-audio-error");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("静音默读节奏中")),
+  );
+  await app.press("id:en-whisper-stop-btn");
+  await app.waitUntil(() => !app.shows("id:en-whisper-stop-btn"));
+
   // Desktop 'S' shortcut toggles rate back 0.85x -> 1.0x, 'R' rewinds, 'Space' toggles playback
   await app.keyboard.press("s");
   await app.waitUntil(() => app.texts().includes("1.0x"));
@@ -810,6 +842,459 @@ test("UI EN-3 & Desktop-EN: point-word seek, gloss + vocab collect (zero putSnap
   expect(app.shows("id:en-reveal-desktop-studio")).toBe(false);
   await app.keyboard.press("s");
   expect(app.texts()).toContain("1.0x");
+});
+
+test("Regression R1: whisper shadowing waits for pending play(), recalculates safety timer on 1.0x -> 0.85x without truncation, and resumes at paused 4.25s", async () => {
+  const tenSecSentence = {
+    sentenceIndex: 0,
+    text: "Ten second test sentence for virtual clock verification.",
+    startSec: 0,
+    endSec: 10,
+    wordStartIndex: 0,
+    wordEndIndex: 7,
+    words: [],
+  };
+  const secondSentence = {
+    sentenceIndex: 1,
+    text: "Second sentence.",
+    startSec: 10,
+    endSec: 14,
+    wordStartIndex: 8,
+    wordEndIndex: 9,
+    words: [],
+  };
+
+  const makeVirtualClock = () => {
+    let nowMs = 0;
+    let nextId = 1;
+    const timers = new Map<number, { cb: () => void; at: number }>();
+    return {
+      now: () => nowMs,
+      timers,
+      setTimer: (cb: () => void, delayMs: number) => {
+        const id = nextId++;
+        timers.set(id, { cb, at: nowMs + delayMs });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (handle: ReturnType<typeof setTimeout>) => {
+        timers.delete(handle as unknown as number);
+      },
+      advance: (ms: number) => {
+        const target = nowMs + ms;
+        while (true) {
+          let nextEntry: [number, { cb: () => void; at: number }] | null = null;
+          for (const entry of timers.entries()) {
+            if (entry[1].at <= target) {
+              if (!nextEntry || entry[1].at < nextEntry[1].at) {
+                nextEntry = entry;
+              }
+            }
+          }
+          if (!nextEntry) {
+            break;
+          }
+          timers.delete(nextEntry[0]);
+          nowMs = nextEntry[1].at;
+          nextEntry[1].cb();
+        }
+        nowMs = target;
+      },
+    };
+  };
+
+  // --- Part 1: Pending play() past 10.4s MUST NOT arm safety timer or enter pause_countdown; stopping before resolve must not arm zombie timer ---
+  const clock1 = makeVirtualClock();
+  let resolvePendingPlay!: () => void;
+  const pendingPlayPromise = new Promise<void>((resolve) => {
+    resolvePendingPlay = resolve;
+  });
+  const ctrl1 = createWhisperShadowingController({
+    sentences: [tenSecSentence, secondSentence],
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    onPlaySentence: () => pendingPlayPromise,
+    onPauseAudio: () => {},
+    onStateChange: () => {},
+    now: clock1.now,
+    setTimer: clock1.setTimer,
+    clearTimer: clock1.clearTimer,
+  });
+  ctrl1.start(0);
+  expect(ctrl1.getState().phase).toBe("playing_sentence");
+  expect(ctrl1.hasActiveTimers()).toBe(false);
+  clock1.advance(10_400);
+  expect(ctrl1.getState().phase).toBe("playing_sentence");
+  expect(ctrl1.hasActiveTimers()).toBe(false);
+
+  // Stop while play() is still pending -> late resolve MUST NOT arm any timer
+  ctrl1.stop();
+  resolvePendingPlay();
+  await Promise.resolve();
+  expect(ctrl1.getState().phase).toBe("idle");
+  expect(ctrl1.hasActiveTimers()).toBe(false);
+  expect(clock1.timers.size).toBe(0);
+  ctrl1.dispose();
+
+  // --- Part 2: Mid-sentence switch 1.0x -> 0.85x MUST NOT truncate at 10.4s (media only at 8.84s) ---
+  const clock2 = makeVirtualClock();
+  let currentRate = 1.0;
+  const ctrl2 = createWhisperShadowingController({
+    sentences: [tenSecSentence, secondSentence],
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    getPlaybackRate: () => currentRate,
+    onPlaySentence: () => ({ ok: true }),
+    onPauseAudio: () => {},
+    onStateChange: () => {},
+    now: clock2.now,
+    setTimer: clock2.setTimer,
+    clearTimer: clock2.clearTimer,
+  });
+  ctrl2.start(0);
+  expect(ctrl2.hasActiveTimers()).toBe(true);
+  // Immediately switch to 0.85x -> 10s media takes ~11.765s wall time (at 10.4s media is only at 8.84s)
+  currentRate = 0.85;
+  ctrl2.setPlaybackRate(0.85);
+  clock2.advance(10_400);
+  expect(ctrl2.getState().phase).toBe("playing_sentence");
+  expect(ctrl2.getState().sentenceIndex).toBe(0);
+  // Report real media progress at 8.84s -> still playing_sentence
+  ctrl2.notifyMediaTime(8.84);
+  expect(ctrl2.getState().phase).toBe("playing_sentence");
+  // Report real media reaching end (10.0s) -> NOW transitions to pause_countdown
+  ctrl2.notifyMediaTime(10.0);
+  expect(ctrl2.getState().phase).toBe("pause_countdown");
+  ctrl2.dispose();
+
+  // --- Part 3: Pause at 4.25s and resume MUST resume from 4.25s (NOT restart at 0s) ---
+  const clock3 = makeVirtualClock();
+  const playStarts: Array<{ sentenceIndex: number; startSec: number }> = [];
+  const ctrl3 = createWhisperShadowingController({
+    sentences: [tenSecSentence, secondSentence],
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    onPlaySentence: (sentence, startSec) => {
+      playStarts.push({ sentenceIndex: sentence.sentenceIndex, startSec });
+      return { ok: true };
+    },
+    onPauseAudio: () => {},
+    onStateChange: () => {},
+    now: clock3.now,
+    setTimer: clock3.setTimer,
+    clearTimer: clock3.clearTimer,
+  });
+  ctrl3.start(0);
+  expect(playStarts).toEqual([{ sentenceIndex: 0, startSec: 0 }]);
+
+  clock3.advance(4_250);
+  ctrl3.notifyMediaTime(4.25);
+  ctrl3.pause();
+  expect(ctrl3.getState().phase).toBe("paused");
+  expect(ctrl3.getState().pausedFromPhase).toBe("playing_sentence");
+  expect(ctrl3.getState().pausedMediaTimeSec).toBe(4.25);
+  expect(ctrl3.hasActiveTimers()).toBe(false);
+
+  ctrl3.resume();
+  expect(ctrl3.getState().phase).toBe("playing_sentence");
+  expect(playStarts).toEqual([
+    { sentenceIndex: 0, startSec: 0 },
+    { sentenceIndex: 0, startSec: 4.25 },
+  ]);
+  ctrl3.dispose();
+});
+
+test("Regression R2: VoicePlayer error and rejected playOwnedFrom reliably reach WordSync + WhisperShadowing (silent fallback) even when EnStore error listener runs first", async () => {
+  const seg = EN_SEED_SCRIPTS[0];
+  const manifest = buildSingleSegmentManifest(seg);
+  const timings = buildAlignedTimingsForSegment(seg);
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+    [timingsCacheKey(seg.id)]: JSON.stringify(
+      createCachedAssetEnvelope(timings, {
+        assetPath: "en/seg01/word_timings.json",
+        manifestVersion: EN_SEED_PACK_SCHEMA_VERSION,
+      }),
+    ),
+  });
+  const storage = createKoeStorage({ backend });
+  const mockAudio = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: mockAudio.factory });
+  const store = createEnStore({ storage, voicePlayer });
+  await store.hydrate();
+
+  store.selectSegment(seg.id, { enterBlind: true });
+  await store.setSelfRating("partial");
+  await store.selectKeywordChoice(0);
+  expect(await store.enterRevealStep()).toBe(true);
+
+  const timeline = buildWordTimeline({
+    segmentId: seg.id,
+    sentences: seg.sentences,
+    durationSec: seg.estimatedDurationSec,
+    timings,
+  });
+
+  // Part 1: Mid-playback VoicePlayer error (EnStore registered voicePlayer.onError FIRST)
+  let wordSyncErrorCalls = 0;
+  let storeErrorCalls = 0;
+  const engine = createWordSyncEngine({
+    timeline,
+    onActiveWordChange: () => {},
+  });
+  const whisper = createWhisperShadowingController({
+    sentences: timeline.sentences,
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    silentSentenceDurationMs: 500,
+    onPlaySentence: (_s, startSec) => store.playSegmentFrom(startSec),
+    onPauseAudio: () => store.pausePlayback(),
+    onStateChange: () => {},
+  });
+  const unbindSync = bindWordSyncToVoicePlayer(engine, voicePlayer, {
+    isActiveSource: (src) => store.isOwnedAudioSource(src),
+    onPlaybackError: () => {
+      wordSyncErrorCalls += 1;
+      whisper.notifyAudioError();
+    },
+  });
+  const unsubStoreErr = store.onPlaybackError(() => {
+    storeErrorCalls += 1;
+    whisper.notifyAudioError();
+  });
+
+  whisper.start(0);
+  await new Promise((r) => setTimeout(r, 10));
+  expect(whisper.getState().phase).toBe("playing_sentence");
+  expect(whisper.getState().silentFallback).toBe(false);
+
+  // Inject real player error event -> MUST reach both WordSync (1 call) and Store (1 call) and switch whisper to silentFallback
+  mockAudio.records[0]!.emitError("Simulated mid-stream decoder error");
+  expect(wordSyncErrorCalls).toBe(1);
+  expect(storeErrorCalls).toBe(1);
+  expect(whisper.getState().phase).toBe("playing_sentence");
+  expect(whisper.getState().silentFallback).toBe(true);
+
+  whisper.dispose();
+  unsubStoreErr();
+  unbindSync();
+  store.dispose();
+
+  // Part 2: Rejected play() promise returns { ok: false } from playSegmentFrom() and immediately enters silent fallback
+  const rejectPlayer = createVoicePlayer({
+    createPlayer: (): AudioPlayerLike => ({
+      on: (() => () => {}) as AudioPlayerLike["on"],
+      async play() {
+        throw new Error("Simulated play rejection");
+      },
+      preload() {},
+      pause() {},
+      seek() {},
+      volume: 1,
+      rate: 1,
+      loop: false,
+      currentTime: 0,
+      duration: 27,
+      state: "idle",
+      dispose() {},
+    }),
+  });
+  const store2 = createEnStore({ storage, voicePlayer: rejectPlayer });
+  await store2.hydrate();
+  store2.selectSegment(seg.id, { enterBlind: true });
+  await store2.setSelfRating("partial");
+  await store2.selectKeywordChoice(0);
+  expect(await store2.enterRevealStep()).toBe(true);
+
+  const playRes = await store2.playSegmentFrom(0);
+  expect(playRes.ok).toBe(false);
+
+  const whisper2 = createWhisperShadowingController({
+    sentences: timeline.sentences,
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    silentSentenceDurationMs: 500,
+    onPlaySentence: (_s, startSec) => store2.playSegmentFrom(startSec),
+    onPauseAudio: () => store2.pausePlayback(),
+    onStateChange: () => {},
+  });
+  whisper2.start(0);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(whisper2.getState().phase).toBe("playing_sentence");
+  expect(whisper2.getState().silentFallback).toBe(true);
+
+  whisper2.dispose();
+  store2.dispose();
+});
+
+test("Regression R3: delayed hydrate() blocked on loadCatalog() never rolls back concurrent collectVocab() projection", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const mockAudio = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: mockAudio.factory });
+  const syncClient = createSyncClient({ storage });
+  await syncClient.hydrate();
+
+  const realLoader = createEnSeedLoader({ storage });
+  let releaseCatalog!: () => void;
+  const catalogGate = new Promise<void>((resolve) => {
+    releaseCatalog = resolve;
+  });
+
+  const delayedLoader = Object.assign(Object.create(realLoader), {
+    async loadCatalog() {
+      await catalogGate;
+      return realLoader.loadCatalog();
+    },
+  });
+
+  const store = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient,
+    seedLoader: delayedLoader,
+  });
+
+  // Start hydrate(): vocab read finishes immediately with empty (0), while loadCatalog() stays blocked
+  const hydratePromise = store.hydrate();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Concurrently collect "alpha" twice while hydrate() is still awaiting loadCatalog()
+  const [res1, res2] = await Promise.all([
+    store.collectVocab({
+      word: "alpha",
+      clipId: EN_SEED_SCRIPTS[0].id,
+      context: EN_SEED_SCRIPTS[0].sentences[0],
+    }),
+    store.collectVocab({
+      word: "alpha",
+      clipId: EN_SEED_SCRIPTS[0].id,
+      context: EN_SEED_SCRIPTS[0].sentences[0],
+    }),
+  ]);
+  expect(res1.ok).toBe(true);
+  expect(res2.ok).toBe(true);
+  expect(store.getState().vocabCount).toBe(1);
+  expect(store.isVocabCollected("alpha")).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(1);
+
+  // Release delayed loadCatalog() -> hydrate() completes, vocabCount MUST stay 1 (NOT roll back to 0!)
+  releaseCatalog();
+  await hydratePromise;
+
+  expect(store.getState().hydrated).toBe(true);
+  expect(store.getState().vocabCount).toBe(1);
+  expect(store.isVocabCollected("alpha")).toBe(true);
+
+  // Subsequent collect of "alpha" MUST stay idempotent (no duplicate outbox entry)
+  const res3 = await store.collectVocab({
+    word: "alpha",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[0],
+  });
+  expect(res3.ok).toBe(true);
+  if (res3.ok) {
+    expect(res3.alreadyCollected).toBe(true);
+  }
+  expect(await storage.readOutbox()).toHaveLength(1);
+  store.dispose();
+});
+
+test("Regression R4: replacing ONLY timingsPath within same manifest version invalidates stale timings & in-flight loads and reloads new timings", async () => {
+  const seg = EN_SEED_SCRIPTS[0];
+  const baseTimingsA = buildAlignedTimingsForSegment(seg);
+  const timingsB: EnWordTimingsFile = {
+    ...baseTimingsA,
+    aligner: "mlx-whisper-realigned-b",
+    words: baseTimingsA.words.map((w, idx) => ({
+      ...w,
+      startMs: idx === 0 ? 120 : w.startMs,
+      endMs: idx === 0 ? Math.max(200, w.endMs) : w.endMs,
+    })),
+  };
+
+  const manifestA: EnSeedPackManifest = {
+    ...buildSingleSegmentManifest(seg),
+    segments: [
+      {
+        ...buildSingleSegmentManifest(seg).segments[0]!,
+        timingsPath: "en/seg01/timings-a.json",
+      },
+    ],
+  };
+  const manifestB: EnSeedPackManifest = {
+    ...manifestA,
+    segments: [
+      {
+        ...manifestA.segments[0]!,
+        timingsPath: "en/seg01/timings-b.json",
+      },
+    ],
+  };
+
+  let releaseFetchA!: () => void;
+  const fetchAGate = new Promise<void>((resolve) => {
+    releaseFetchA = resolve;
+  });
+
+  const networkClient = createNetworkClient({
+    fetchFn: async (url) => {
+      if (String(url).includes("timings-a.json")) {
+        await fetchAGate;
+        return new Response(JSON.stringify(baseTimingsA), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (String(url).includes("timings-b.json")) {
+        return new Response(JSON.stringify(timingsB), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestA),
+  });
+  const storage = createKoeStorage({ backend });
+  const voicePlayer = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store = createEnStore({ storage, voicePlayer, networkClient });
+  await store.hydrate();
+
+  // Enter reveal_ready -> starts in-flight fetch for timings-a.json
+  store.selectSegment(seg.id, { enterBlind: true });
+  await store.setSelfRating("understood");
+  await store.selectKeywordChoice(0);
+  expect(await store.enterRevealStep()).toBe(true);
+  expect(store.getState().loadingRevealAssets).toBe(true);
+
+  // Swap ONLY timingsPath in persisted manifest (same version 1.0.0, same segmentId, breakdownPath, audioUrl) and re-hydrate
+  backend.data.set(EN_SEED_STORAGE_KEYS.MANIFEST, JSON.stringify(manifestB));
+  await store.hydrate();
+
+  // New timings-b.json should load cleanly while staying in reveal_ready
+  await new Promise((r) => setTimeout(r, 25));
+  expect(store.getState().stage).toBe("reveal_ready");
+  expect(store.getState().loadingRevealAssets).toBe(false);
+  expect(store.getState().activeWordTimings?.aligner).toBe(
+    "mlx-whisper-realigned-b",
+  );
+  expect(store.getState().activeWordTimings?.words[0]?.startMs).toBe(120);
+
+  // Release stale timings-a.json response -> MUST be ignored and NEVER overwrite timings-b or toggle loadingRevealAssets
+  releaseFetchA();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(store.getState().loadingRevealAssets).toBe(false);
+  expect(store.getState().activeWordTimings?.aligner).toBe(
+    "mlx-whisper-realigned-b",
+  );
+  expect(store.getState().activeWordTimings?.words[0]?.startMs).toBe(120);
+
+  store.dispose();
 });
 
 test("Pure unit check: normalizeVocabLemma, buildEnVocabEntityId, matchVocabNotesToWords, and projectEnVocabStates handle edge cases", () => {
