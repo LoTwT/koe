@@ -1,0 +1,24 @@
+# Local artboard & NSH build caches
+.artideck/
+.nsh/
+.lody/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+coverage/
+
+# Cloudflare local state
+.cf/
+.wrangler/
+worker/.cf/
+worker/.wrangler/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# OS & logs
+.DS_Store
+*.log
