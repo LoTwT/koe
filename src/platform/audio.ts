@@ -286,24 +286,37 @@ export class VoicePlayer {
     const opSeq = ++this.playOpSeq;
     this.activeInstancePlayOpSeq = opSeq;
 
-    const player = this.createPlayer(src, {
-      rate: nextRate,
-      volume: nextVolume,
-      loop: options.loop ?? false,
-    });
+    let player: AudioPlayerLike;
+    try {
+      player = this.createPlayer(src, {
+        rate: nextRate,
+        volume: nextVolume,
+        loop: options.loop ?? false,
+      });
 
-    this.activePlayer = player;
-    this.activePlayerDisposed = false;
-    this.currentSrc = src;
-    this.currentTimeSec = startAt ?? 0;
-    this.durationSec = Number.NaN;
-    this.isBuffering = false;
-    this.currentState = "loading";
+      this.activePlayer = player;
+      this.activePlayerDisposed = false;
+      this.currentSrc = src;
+      this.currentTimeSec = startAt ?? 0;
+      this.durationSec = Number.NaN;
+      this.isBuffering = false;
+      this.currentState = "loading";
 
-    this.attachPlayerListeners(player, src, instanceGen);
+      this.attachPlayerListeners(player, src, instanceGen);
 
-    if (startAt !== undefined && startAt > 0) {
-      player.seek(startAt);
+      if (startAt !== undefined && startAt > 0) {
+        player.seek(startAt);
+      }
+    } catch (err) {
+      if (this.playOpSeq === opSeq && this.instanceGeneration === instanceGen) {
+        this.handleInitializationFailure(
+          src,
+          instanceGen,
+          opSeq,
+          toAudioErrorInfo(err),
+        );
+      }
+      throw err;
     }
 
     this.emitState();
@@ -393,6 +406,43 @@ export class VoicePlayer {
     this.lastErrorInfo = errorInfo;
     this.isBuffering = false;
     this.currentState = "idle";
+    this.emitState();
+    this.emitError(errorInfo, src);
+    return true;
+  }
+
+  /**
+   * Handles synchronous failures during `createPlayer()`, listener wiring, or initial seek:
+   * - Cleans up any partially initialized player instance.
+   * - Resets playback snapshot to a clean, consistent idle state (`src: null`, `state: "idle"`,
+   *   `rate: defaultRate`, `buffering: false`, `lastError: errorInfo`).
+   * - Deduplicates `onError` notification via `reportedErrorOpSeq`.
+   */
+  private handleInitializationFailure(
+    src: string,
+    instanceGen: number,
+    opSeq: number,
+    errorInfo: AudioErrorInfo,
+  ): boolean {
+    if (
+      this.instanceGeneration !== instanceGen ||
+      this.playOpSeq !== opSeq ||
+      this.reportedErrorOpSeq === opSeq
+    ) {
+      return false;
+    }
+    this.reportedErrorOpSeq = opSeq;
+
+    this.instanceGeneration += 1;
+    this.disposeActivePlayer();
+    this.currentSrc = null;
+    this.currentState = "idle";
+    this.currentTimeSec = 0;
+    this.durationSec = Number.NaN;
+    this.isBuffering = false;
+    this.playbackRate = this.defaultRate;
+    this.lastErrorInfo = errorInfo;
+    this.emitProgress();
     this.emitState();
     this.emitError(errorInfo, src);
     return true;

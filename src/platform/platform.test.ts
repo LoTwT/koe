@@ -262,6 +262,85 @@ test("Storage: putSnapshots rolls back earlier buckets atomically on 2nd-bucket 
   }
 });
 
+test("Regression R2: withCardsLock serializes putSnapshot against putSnapshots rollback so concurrent successful writes are never clobbered", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const distinctByBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const bucketKey = cardBucketKey(id);
+    if (!distinctByBucket.has(bucketKey)) {
+      distinctByBucket.set(bucketKey, id);
+    }
+  }
+  const sortedEntries = Array.from(distinctByBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [_firstBucketKey, firstId] = sortedEntries[0];
+  const [secondBucketKey, secondId] = sortedEntries[1];
+
+  const base = createMemoryBackend();
+  const seedStorage = createKoeStorage({ backend: base });
+  await seedStorage.putSnapshot(makeJaSnapshot(firstId, 1));
+
+  let secondBucketEntered!: () => void;
+  const secondBucketEnteredPromise = new Promise<void>((resolve) => {
+    secondBucketEntered = resolve;
+  });
+  let failSecondBucket!: () => void;
+
+  const hookedBackend: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      if (key === secondBucketKey) {
+        secondBucketEntered();
+        await new Promise<void>((resolve) => {
+          failSecondBucket = resolve;
+        });
+        throw new Error("Simulated non-quota backend failure on 2nd bucket");
+      }
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: hookedBackend });
+
+  // Start batch writing A=2 and B=2; pause on B before throwing.
+  const batchPromise = storage.putSnapshots([
+    makeJaSnapshot(firstId, 2),
+    makeJaSnapshot(secondId, 2),
+  ]);
+  await secondBucketEnteredPromise;
+
+  // Concurrently write A=9 while batch is paused on 2nd bucket -> MUST wait for withCardsLock.
+  let concurrentFinishedBeforeBatch = false;
+  const concurrentWritePromise = storage
+    .putSnapshot(makeJaSnapshot(firstId, 9))
+    .then((res) => {
+      concurrentFinishedBeforeBatch = true;
+      return res;
+    });
+
+  await new Promise((r) => setTimeout(r, 10));
+  expect(concurrentFinishedBeforeBatch).toBe(false);
+
+  // Let 2nd bucket fail -> batch rolls back A to 1, releases lock, then A=9 executes cleanly.
+  failSecondBucket();
+  let batchErr: unknown;
+  try {
+    await batchPromise;
+  } catch (err) {
+    batchErr = err;
+  }
+  expect(batchErr instanceof Error).toBe(true);
+
+  const concurrentRes = await concurrentWritePromise;
+  expect(concurrentRes.ok).toBe(true);
+  expect((await storage.getSnapshot(firstId))?.last_seq).toBe(9);
+  expect(await storage.getSnapshot(secondId)).toBeNull();
+});
+
 interface FakeAudioTrace {
   readonly op: string;
   readonly src: string;
@@ -549,6 +628,114 @@ test("Regression PR-7 R4.2: VoicePlayer resets default rate when switching sourc
   await voicePlayer.play(enSrc, { rate: 0.9 });
   expect(voicePlayer.getSnapshot().rate).toBe(0.9);
   expect(enPlayer.rate).toBe(0.9);
+
+  voicePlayer.dispose();
+});
+
+test("Regression R4: synchronous createPlayer() or init throw disposes old player, resets consistent idle/error state, and emits onError once", async () => {
+  const trace: FakeAudioTrace[] = [];
+  const created: FakeAudioPlayer[] = [];
+  let failOnSrc: string | null = null;
+  let throwOnSeekSrc: string | null = null;
+
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (src, opts) => {
+      if (src === failOnSrc) {
+        const err = new Error("Audio device init failed") as Error & {
+          code: string;
+        };
+        err.code = "init-failed";
+        throw err;
+      }
+      const inst = new FakeAudioPlayer(src, opts, trace);
+      if (src === throwOnSeekSrc) {
+        inst.seek = () => {
+          const err = new Error("Initial seek failed") as Error & {
+            code: string;
+          };
+          err.code = "seek-failed";
+          throw err;
+        };
+      }
+      created.push(inst);
+      return inst;
+    },
+  });
+
+  const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+  const jaSrc = "asset:/ja/a.m4a";
+  const jaSeekFailSrc = "asset:/ja/i.m4a";
+
+  const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+  const snapshots: Array<ReturnType<typeof voicePlayer.getSnapshot>> = [];
+  voicePlayer.onError((err, src) => {
+    emittedErrors.push({ code: err.code, message: err.message, src });
+  });
+  voicePlayer.onStateChange((snap) => {
+    snapshots.push(snap);
+  });
+
+  // 1) EN playing at 0.85x -> switch to JA while createPlayer() throws synchronously.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().state).toBe("playing");
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+
+  failOnSrc = jaSrc;
+  let caughtCreateErr: unknown;
+  try {
+    await voicePlayer.play(jaSrc);
+  } catch (err) {
+    caughtCreateErr = err;
+  }
+  expect(caughtCreateErr instanceof Error).toBe(true);
+
+  // Old EN player MUST be disposed, and snapshot MUST be clean idle with recorded error.
+  expect(
+    trace.filter((t) => t.op === "dispose" && t.src === enSrc),
+  ).toHaveLength(1);
+  const snapAfterCreateFail = voicePlayer.getSnapshot();
+  expect(snapAfterCreateFail.src).toBeNull();
+  expect(snapAfterCreateFail.state).toBe("idle");
+  expect(snapAfterCreateFail.currentTime).toBe(0);
+  expect(Number.isNaN(snapAfterCreateFail.duration)).toBe(true);
+  expect(snapAfterCreateFail.rate).toBe(1.0);
+  expect(snapAfterCreateFail.buffering).toBe(false);
+  expect(snapAfterCreateFail.lastError).toEqual({
+    code: "init-failed",
+    message: "Audio device init failed",
+  });
+  expect(snapshots[snapshots.length - 1]).toEqual(snapAfterCreateFail);
+  expect(emittedErrors).toEqual([
+    { code: "init-failed", message: "Audio device init failed", src: jaSrc },
+  ]);
+
+  // 2) If createPlayer() succeeds but initial seek() throws synchronously, new instance is disposed cleanly and onError fires once.
+  failOnSrc = null;
+  throwOnSeekSrc = jaSeekFailSrc;
+  let caughtSeekErr: unknown;
+  try {
+    await voicePlayer.play(jaSeekFailSrc, { rate: 1.25, startAt: 1.5 });
+  } catch (err) {
+    caughtSeekErr = err;
+  }
+  expect(caughtSeekErr instanceof Error).toBe(true);
+  expect(
+    trace.filter((t) => t.op === "dispose" && t.src === jaSeekFailSrc),
+  ).toHaveLength(1);
+  const snapAfterSeekFail = voicePlayer.getSnapshot();
+  expect(snapAfterSeekFail.src).toBeNull();
+  expect(snapAfterSeekFail.state).toBe("idle");
+  expect(snapAfterSeekFail.rate).toBe(1.0);
+  expect(snapAfterSeekFail.lastError).toEqual({
+    code: "seek-failed",
+    message: "Initial seek failed",
+  });
+  expect(emittedErrors).toHaveLength(2);
+  expect(emittedErrors[1]).toEqual({
+    code: "seek-failed",
+    message: "Initial seek failed",
+    src: jaSeekFailSrc,
+  });
 
   voicePlayer.dispose();
 });
