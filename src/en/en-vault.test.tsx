@@ -111,6 +111,7 @@ interface MockAudioPlayerRecord {
   pauseCalls: number;
   disposed: boolean;
   emitProgress(currentTime: number, duration?: number): void;
+  emitBuffer(buffering: boolean): void;
   emitEnd(): void;
   emitError(message: string): void;
 }
@@ -123,6 +124,7 @@ function createMockAudioFactory() {
     playerOptions?: AudioPlayerOptions | null,
   ): AudioPlayerLike => {
     const progressListeners = new Set<(e: AudioProgress) => void>();
+    const bufferListeners = new Set<(e: AudioBuffering) => void>();
     const endListeners = new Set<() => void>();
     const errorListeners = new Set<(e: AudioErrorInfo) => void>();
 
@@ -153,6 +155,14 @@ function createMockAudioFactory() {
         }
         for (const listener of progressListeners) {
           listener({ currentTime, duration });
+        }
+      },
+      emitBuffer(buffering: boolean): void {
+        if (record.disposed) {
+          return;
+        }
+        for (const listener of bufferListeners) {
+          listener({ buffering });
         }
       },
       emitEnd(): void {
@@ -191,6 +201,12 @@ function createMockAudioFactory() {
           progressListeners.add(listener as (e: AudioProgress) => void);
           return () => {
             progressListeners.delete(listener as (e: AudioProgress) => void);
+          };
+        }
+        if (event === "buffer") {
+          bufferListeners.add(listener as (e: AudioBuffering) => void);
+          return () => {
+            bufferListeners.delete(listener as (e: AudioBuffering) => void);
           };
         }
         if (event === "end") {
@@ -254,6 +270,7 @@ function createMockAudioFactory() {
         record.disposed = true;
         state = "idle";
         progressListeners.clear();
+        bufferListeners.clear();
         endListeners.clear();
         errorListeners.clear();
       },
@@ -1024,7 +1041,56 @@ test("Regression R2: vault sentence playback arms stop timer only after play() c
   expect(store.getState().vaultPlaybackEntityId).toBeNull();
   expect(timers.size).toBe(0);
 
-  // 4. Mid-sentence rate switch (0.85x -> 1.0x) recalculates remaining time & JA takeover is never stopped
+  // 4. Regression R2.1: buffering=true pauses stop timer across deadline, ignores rate/progress re-arming, and resumes accurately on buffering=false
+  store.setPlaybackRate(0.85);
+  const playBuf = await store.playVocabContext("en:vocab:context");
+  expect(playBuf.ok).toBe(true);
+  const bufRec = records[records.length - 1]!;
+  expect(voicePlayer.state).toBe("playing");
+  expect(voicePlayer.rate).toBe(0.85);
+  expect(timers.size).toBe(1);
+
+  // At 13.55s (170ms media remaining -> 200ms wall-clock at 0.85x), enter buffering via real VoicePlayer buffer event
+  bufRec.emitProgress(13.55, seg0.estimatedDurationSec);
+  expect(timers.size).toBe(1);
+  bufRec.emitBuffer(true);
+  expect(timers.size).toBe(0);
+
+  // Advance 220ms (past original 200ms deadline) -> must stay playing and undisposed
+  advanceTimers(220);
+  expect(voicePlayer.state).toBe("playing");
+  expect(voicePlayer.src).toBe("https://koe-cdn.eruoo.dev/en/hash0/audio.m4a");
+  expect(bufRec.disposed).toBe(false);
+  expect(timers.size).toBe(0);
+
+  // During buffering: setPlaybackRate(1.0) and progress < endSec update anchor/rate without arming timer
+  store.setPlaybackRate(1.0);
+  expect(voicePlayer.rate).toBe(1.0);
+  expect(timers.size).toBe(0);
+  bufRec.emitProgress(13.6, seg0.estimatedDurationSec);
+  expect(timers.size).toBe(0);
+  advanceTimers(300);
+  expect(voicePlayer.state).toBe("playing");
+  expect(bufRec.disposed).toBe(false);
+  expect(timers.size).toBe(0);
+
+  // Resume from buffering -> re-arms for (13.72 - 13.60) / 1.0 = 120ms
+  bufRec.emitBuffer(false);
+  expect(timers.size).toBe(1);
+  advanceTimers(100);
+  expect(voicePlayer.state).toBe("playing");
+  expect(bufRec.disposed).toBe(false);
+  expect(timers.size).toBe(1);
+
+  advanceTimers(25);
+  expect(voicePlayer.state).toBe("idle");
+  expect(voicePlayer.src).toBeNull();
+  expect(voicePlayer.rate).toBe(1.0);
+  expect(bufRec.disposed).toBe(true);
+  expect(store.getState().vaultPlaybackEntityId).toBeNull();
+  expect(timers.size).toBe(0);
+
+  // 5. Mid-sentence rate switch (0.85x -> 1.0x) recalculates remaining time & JA takeover is never stopped
   store.setPlaybackRate(0.85);
   const play2 = await store.playVocabContext("en:vocab:context");
   expect(play2.ok).toBe(true);

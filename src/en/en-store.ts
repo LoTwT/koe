@@ -630,6 +630,7 @@ export class EnStore {
   private vaultAnchorMediaSec: number | null = null;
   private vaultAnchorWallMs: number | null = null;
   private vaultPlaybackConfirmedPlaying = false;
+  private vaultPlaybackBuffering = false;
   /**
    * Tracks the highest remote manifest commit sequence applied to this Store (R9.1).
    * Kept distinct from local `hydrate()` reads so a later-started local hydrate
@@ -835,6 +836,7 @@ export class EnStore {
   private estimateVaultMediaSec(): number {
     if (
       !this.vaultPlaybackConfirmedPlaying ||
+      this.vaultPlaybackBuffering ||
       this.vaultAnchorMediaSec === null ||
       this.vaultAnchorWallMs === null
     ) {
@@ -847,27 +849,31 @@ export class EnStore {
     return this.vaultAnchorMediaSec + elapsedWallSec * this.state.playbackRate;
   }
 
-  private scheduleVaultSentenceStopTimer(
-    mediaSec: number,
-    requestToken: number,
-    playToken: number,
-    capturedSessionEpoch: number,
-  ): void {
+  /**
+   * Single unified entry point controlling the SUP-1 vault sentence-end stop
+   * timer across `play()` confirmation, `progress`, `buffering`, and `rate`
+   * transitions (R2 / R2.1).
+   */
+  private syncVaultSentenceStopTimer(overrideMediaSec?: number): void {
     this.clearVaultStopTimer();
     if (
       this.disposed ||
       this.state.stage !== "vault" ||
       this.vaultPlaybackEndSec === null ||
       !this.vaultPlaybackConfirmedPlaying ||
-      this.activeVaultPlayRequestToken !== requestToken ||
-      this.activeOwnedPlayToken !== playToken ||
-      this.sessionEpoch !== capturedSessionEpoch
+      this.activeOwnedPlayToken === null ||
+      this.ownedPlaybackSessionEpoch === null ||
+      this.ownedPlaybackSessionEpoch !== this.sessionEpoch ||
+      !this.isOwnedPlaybackActive(this.voicePlayer.src)
     ) {
       return;
     }
 
+    const mediaSec =
+      overrideMediaSec !== undefined && Number.isFinite(overrideMediaSec)
+        ? Math.max(0, overrideMediaSec)
+        : this.estimateVaultMediaSec();
     this.vaultAnchorMediaSec = mediaSec;
-    this.vaultAnchorWallMs = this.playbackNow();
 
     const remainingMediaSec = this.vaultPlaybackEndSec - mediaSec;
     if (remainingMediaSec <= 0) {
@@ -875,6 +881,16 @@ export class EnStore {
       return;
     }
 
+    if (this.vaultPlaybackBuffering || this.voicePlayer.state !== "playing") {
+      this.vaultAnchorWallMs = null;
+      return;
+    }
+
+    this.vaultAnchorWallMs = this.playbackNow();
+
+    const requestToken = this.activeVaultPlayRequestToken;
+    const playToken = this.activeOwnedPlayToken;
+    const capturedSessionEpoch = this.ownedPlaybackSessionEpoch;
     const rate =
       Number.isFinite(this.state.playbackRate) && this.state.playbackRate > 0
         ? this.state.playbackRate
@@ -886,6 +902,8 @@ export class EnStore {
       if (
         this.disposed ||
         this.state.stage !== "vault" ||
+        this.vaultPlaybackBuffering ||
+        this.voicePlayer.state !== "playing" ||
         this.activeVaultPlayRequestToken !== requestToken ||
         this.activeOwnedPlayToken !== playToken ||
         this.sessionEpoch !== capturedSessionEpoch ||
@@ -907,6 +925,7 @@ export class EnStore {
   stopOwnedPlayback(): void {
     this.clearVaultStopTimer();
     this.vaultPlaybackConfirmedPlaying = false;
+    this.vaultPlaybackBuffering = false;
     this.vaultAnchorMediaSec = null;
     this.vaultAnchorWallMs = null;
 
@@ -939,17 +958,8 @@ export class EnStore {
             this.stopVaultPlayback();
             return;
           }
-          if (
-            this.vaultPlaybackConfirmedPlaying &&
-            this.activeOwnedPlayToken !== null &&
-            this.ownedPlaybackSessionEpoch !== null
-          ) {
-            this.scheduleVaultSentenceStopTimer(
-              Math.max(0, event.currentTime),
-              this.activeVaultPlayRequestToken,
-              this.activeOwnedPlayToken,
-              this.ownedPlaybackSessionEpoch,
-            );
+          if (this.vaultPlaybackConfirmedPlaying) {
+            this.syncVaultSentenceStopTimer(Math.max(0, event.currentTime));
           }
         }
         const nextDuration =
@@ -967,6 +977,47 @@ export class EnStore {
       this.voicePlayer.onStateChange((snapshot: VoicePlayerSnapshot) => {
         if (!this.isOwnedPlaybackActive(snapshot.src)) {
           return;
+        }
+        if (
+          this.state.stage === "vault" &&
+          this.vaultPlaybackConfirmedPlaying &&
+          this.vaultPlaybackEndSec !== null
+        ) {
+          const snapshotMediaSec = Number.isFinite(snapshot.currentTime)
+            ? Math.max(0, snapshot.currentTime)
+            : 0;
+          if (snapshot.buffering) {
+            const frozenMediaSec = this.vaultPlaybackBuffering
+              ? Math.max(this.vaultAnchorMediaSec ?? 0, snapshotMediaSec)
+              : Math.max(this.estimateVaultMediaSec(), snapshotMediaSec);
+            this.vaultPlaybackBuffering = true;
+            this.syncVaultSentenceStopTimer(frozenMediaSec);
+            if (this.vaultPlaybackEndSec === null) {
+              return;
+            }
+          } else if (this.vaultPlaybackBuffering) {
+            this.vaultPlaybackBuffering = false;
+            const resumeMediaSec = Math.max(
+              this.vaultAnchorMediaSec ?? 0,
+              snapshotMediaSec,
+            );
+            this.syncVaultSentenceStopTimer(resumeMediaSec);
+            if (this.vaultPlaybackEndSec === null) {
+              return;
+            }
+          } else if (
+            snapshot.state !== "playing" ||
+            this.vaultStopTimerHandle === null
+          ) {
+            const targetMediaSec = Math.max(
+              this.estimateVaultMediaSec(),
+              snapshotMediaSec,
+            );
+            this.syncVaultSentenceStopTimer(targetMediaSec);
+            if (this.vaultPlaybackEndSec === null) {
+              return;
+            }
+          }
         }
         const nextDuration =
           Number.isFinite(snapshot.duration) && snapshot.duration > 0
@@ -1008,6 +1059,7 @@ export class EnStore {
         }
         this.clearVaultStopTimer();
         this.vaultPlaybackConfirmedPlaying = false;
+        this.vaultPlaybackBuffering = false;
         this.vaultAnchorMediaSec = null;
         this.vaultAnchorWallMs = null;
         this.activeOwnedPlayToken = null;
@@ -2400,6 +2452,7 @@ export class EnStore {
     this.ownedPlaybackSrc = audioUrl;
     this.vaultPlaybackEndSec = span.endSec;
     this.vaultPlaybackConfirmedPlaying = false;
+    this.vaultPlaybackBuffering = false;
     this.vaultAnchorMediaSec = span.startSec;
     this.vaultAnchorWallMs = null;
 
@@ -2428,21 +2481,18 @@ export class EnStore {
           message: "播放已取消",
         };
       }
-      // R2: Arm deterministic sentence-end stop timer ONLY after `play()`
-      // resolves and confirmed `"playing"`, so pending startup never triggers
-      // premature stop and low-frequency progress never overruns the sentence.
+      // R2 / R2.1: Arm unified sentence-end stop timer ONLY after `play()`
+      // resolves and confirmed `"playing"` (respecting current buffering state),
+      // so pending startup and mid-playback buffering never trigger early stop.
+      const playerSnapshot = this.voicePlayer.getSnapshot();
       const startMediaSec =
-        Number.isFinite(this.voicePlayer.currentTime) &&
-        this.voicePlayer.currentTime >= span.startSec
-          ? this.voicePlayer.currentTime
+        Number.isFinite(playerSnapshot.currentTime) &&
+        playerSnapshot.currentTime >= span.startSec
+          ? playerSnapshot.currentTime
           : span.startSec;
       this.vaultPlaybackConfirmedPlaying = true;
-      this.scheduleVaultSentenceStopTimer(
-        startMediaSec,
-        requestToken,
-        myPlayToken,
-        capturedSessionEpoch,
-      );
+      this.vaultPlaybackBuffering = playerSnapshot.buffering === true;
+      this.syncVaultSentenceStopTimer(startMediaSec);
       return {
         ok: true,
         entityId: trimmedId,
@@ -2470,6 +2520,7 @@ export class EnStore {
       this.emitOwnedPlaybackError(myPlayToken, audioUrl, this.state.stage);
       this.clearVaultStopTimer();
       this.vaultPlaybackConfirmedPlaying = false;
+      this.vaultPlaybackBuffering = false;
       this.vaultAnchorMediaSec = null;
       this.vaultAnchorWallMs = null;
       this.activeVaultPlayRequestToken = 0;
@@ -2968,16 +3019,9 @@ export class EnStore {
       if (
         mediaSecBeforeRateChange !== null &&
         this.state.stage === "vault" &&
-        this.vaultPlaybackConfirmedPlaying &&
-        this.activeOwnedPlayToken !== null &&
-        this.ownedPlaybackSessionEpoch !== null
+        this.vaultPlaybackConfirmedPlaying
       ) {
-        this.scheduleVaultSentenceStopTimer(
-          mediaSecBeforeRateChange,
-          this.activeVaultPlayRequestToken,
-          this.activeOwnedPlayToken,
-          this.ownedPlaybackSessionEpoch,
-        );
+        this.syncVaultSentenceStopTimer(mediaSecBeforeRateChange);
       }
     }
   }
