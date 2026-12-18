@@ -500,43 +500,103 @@ export class SyncClient {
       }
     }
 
+    const configured = this.isConfigured();
     this.setState({
-      configured: this.isConfigured(),
-      ...(this.stateValue.status === "error" || changed
+      configured,
+      ...(!configured
         ? {
-            status:
-              this.stateValue.status === "offline"
-                ? "offline"
-                : "idle",
+            status: "idle",
             lastError: null,
             lastErrorCode: null,
           }
-        : {}),
+        : this.stateValue.status === "error" || changed
+          ? {
+              status:
+                this.stateValue.status === "offline"
+                  ? "offline"
+                  : "idle",
+              lastError: null,
+              lastErrorCode: null,
+            }
+          : {}),
     });
   }
 
   /**
    * Hydrates cursor, last sync metadata, and pending outbox count from storage.
+   * Unconfigured clients always restore to local mode (`status: "idle"`).
    */
   async hydrate(): Promise<SyncState> {
-    const [meta, outbox] = await Promise.all([
-      this.storage.readMeta(),
-      this.storage.readOutbox(),
+    const startConfigVersion = this.configVersion;
+    const [meta, pendingCount] = await Promise.all([
+      this.storage.withMetaLock(() => this.storage.readMeta()),
+      this.storage.withOutboxLock(
+        async () => (await this.storage.readOutbox()).length,
+      ),
     ]);
+    if (this.configVersion !== startConfigVersion) {
+      return this.stateValue;
+    }
+    const configured = this.isConfigured();
     const offline = !this.networkClient.isOnline();
+    const status: SyncStatus = !configured
+      ? "idle"
+      : offline
+        ? "offline"
+        : meta.last_synced_at !== null && pendingCount === 0
+          ? "synced"
+          : "idle";
     this.setState({
       cursor: meta.sync_cursor,
       lastServerSeq: meta.last_server_seq,
       lastSyncedAt: meta.last_synced_at,
-      pendingCount: outbox.length,
-      configured: this.isConfigured(),
-      status: offline
-        ? "offline"
-        : meta.last_synced_at !== null && outbox.length === 0
-          ? "synced"
-          : "idle",
+      pendingCount,
+      configured,
+      status,
     });
     return this.stateValue;
+  }
+
+  /**
+   * Reconciles in-memory `pendingCount` and `meta` watermarks from persisted storage
+   * after a superseded sync exits, respecting the current config generation so a stale
+   * run never overwrites newer config or active sync state.
+   */
+  private async reconcilePersistedMetricsForCurrentConfig(): Promise<{
+    readonly pendingCount: number;
+    readonly cursor: number;
+  }> {
+    let attempts = 0;
+    while (true) {
+      const observedVersion = this.configVersion;
+      const [meta, pendingCount] = await Promise.all([
+        this.storage.withMetaLock(() => this.storage.readMeta()),
+        this.storage.withOutboxLock(
+          async () => (await this.storage.readOutbox()).length,
+        ),
+      ]);
+
+      if (this.configVersion === observedVersion) {
+        const configured = this.isConfigured();
+        // Do not stomp an active newer sync run that has already claimed this configVersion.
+        if (this.inflightConfigVersion !== observedVersion) {
+          this.setState({
+            cursor: meta.sync_cursor,
+            lastServerSeq: meta.last_server_seq,
+            lastSyncedAt: meta.last_synced_at,
+            pendingCount,
+            configured,
+            ...(!configured ? { status: "idle" } : {}),
+          });
+        }
+        return { pendingCount, cursor: meta.sync_cursor };
+      }
+
+      attempts += 1;
+      if (attempts >= 3) {
+        return { pendingCount, cursor: meta.sync_cursor };
+      }
+    }
   }
 
   async getPendingEvents(): Promise<ReviewEvent[]> {
@@ -767,7 +827,7 @@ export class SyncClient {
 
     const deviceResult = await getOrCreateDeviceId(this.storage);
     if (isSuperseded()) {
-      const latestOutbox = await this.storage.readOutbox();
+      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
       return {
         ok: false,
         status: this.stateValue.status,
@@ -775,8 +835,8 @@ export class SyncClient {
         acceptedCount: 0,
         appliedSnapshots: 0,
         skippedStaleSnapshots: 0,
-        pendingCount: latestOutbox.length,
-        cursor: initialMeta.sync_cursor,
+        pendingCount: reconciled.pendingCount,
+        cursor: reconciled.cursor,
         reason: "config_changed",
         errorCode: "CONFIG_CHANGED",
       };
@@ -810,11 +870,8 @@ export class SyncClient {
     let appliedSnapshots = 0;
     let skippedStaleSnapshots = 0;
 
-    const makeSupersededResult = async (
-      knownPendingCount?: number,
-    ): Promise<SyncRunResult> => {
-      const pendingCount =
-        knownPendingCount ?? (await this.storage.readOutbox()).length;
+    const makeSupersededResult = async (): Promise<SyncRunResult> => {
+      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
       return {
         ok: false,
         status: this.stateValue.status,
@@ -822,8 +879,8 @@ export class SyncClient {
         acceptedCount,
         appliedSnapshots,
         skippedStaleSnapshots,
-        pendingCount,
-        cursor: currentCursor,
+        pendingCount: reconciled.pendingCount,
+        cursor: reconciled.cursor,
         reason: "config_changed",
         errorCode: "CONFIG_CHANGED",
       };
@@ -892,7 +949,7 @@ export class SyncClient {
           lastError: isOffline ? null : message,
           lastErrorCode: isOffline ? null : errorCode,
         })) {
-          return makeSupersededResult(latestOutbox.length);
+          return makeSupersededResult();
         }
         return {
           ok: false,
@@ -935,7 +992,7 @@ export class SyncClient {
           lastError: reason,
           lastErrorCode: "PROTOCOL_UNEXPECTED_ACCEPTED_ID",
         })) {
-          return makeSupersededResult(latestOutbox.length);
+          return makeSupersededResult();
         }
         return {
           ok: false,
@@ -987,7 +1044,7 @@ export class SyncClient {
             lastError: snapWrite.error.message,
             lastErrorCode: snapWrite.code,
           })) {
-            return makeSupersededResult(latestOutbox.length);
+            return makeSupersededResult();
           }
           return {
             ok: false,
@@ -1051,7 +1108,7 @@ export class SyncClient {
       });
 
       if (cleanupOutcome.ok === "superseded" || isSuperseded()) {
-        return makeSupersededResult(cleanupOutcome.remainingCount);
+        return makeSupersededResult();
       }
 
       if (!cleanupOutcome.ok) {
@@ -1063,7 +1120,7 @@ export class SyncClient {
           lastError: cleanupOutcome.error.message,
           lastErrorCode: cleanupOutcome.code,
         })) {
-          return makeSupersededResult(cleanupOutcome.remainingCount);
+          return makeSupersededResult();
         }
         return {
           ok: false,
@@ -1130,7 +1187,7 @@ export class SyncClient {
           return { superseded: false as const, latestCount };
         });
         if (errDecision.superseded) {
-          return makeSupersededResult(errDecision.latestCount);
+          return makeSupersededResult();
         }
         return {
           ok: false,
@@ -1200,7 +1257,7 @@ export class SyncClient {
       });
 
       if (postMetaDecision.action === "superseded") {
-        return makeSupersededResult(postMetaDecision.latestPendingCount);
+        return makeSupersededResult();
       }
       if (postMetaDecision.action === "zero_accepted") {
         return {

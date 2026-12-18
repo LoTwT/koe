@@ -118,6 +118,8 @@ export class VoicePlayer {
   private playOpSeq = 0;
   /** Play operation sequence currently owned by `activePlayer`. */
   private activeInstancePlayOpSeq = 0;
+  /** Non-null while `activePlayer.play()` is still pending; blocks overlapping reuse (M2). */
+  private inFlightPlayOpSeq: number | null = null;
   /** Last `playOpSeq` for which failure handling and `onError` already ran (deduplicates dual paths). */
   private reportedErrorOpSeq = -1;
 
@@ -241,6 +243,7 @@ export class VoicePlayer {
     const canReuse =
       this.activePlayer !== null &&
       !this.activePlayerDisposed &&
+      this.inFlightPlayOpSeq === null &&
       this.currentSrc === src &&
       !options.restart;
 
@@ -270,9 +273,11 @@ export class VoicePlayer {
       return;
     }
 
-    // Strict mutual exclusion: always dispose previous player before opening a new one.
-    this.disposeActivePlayer();
+    // Strict mutual exclusion & overlapping-play isolation (M2):
+    // bump instanceGeneration BEFORE disposing so any late/sync events from the old
+    // instance are ignored, then open a brand-new AudioPlayer instance.
     const instanceGen = ++this.instanceGeneration;
+    this.disposeActivePlayer();
     const opSeq = ++this.playOpSeq;
     this.activeInstancePlayOpSeq = opSeq;
 
@@ -308,6 +313,7 @@ export class VoicePlayer {
     instanceGen: number,
     opSeq: number,
   ): Promise<void> {
+    this.inFlightPlayOpSeq = opSeq;
     try {
       await player.play();
       if (
@@ -345,6 +351,10 @@ export class VoicePlayer {
         toAudioErrorInfo(err),
       );
       throw err;
+    } finally {
+      if (this.inFlightPlayOpSeq === opSeq) {
+        this.inFlightPlayOpSeq = null;
+      }
     }
   }
 
@@ -521,6 +531,7 @@ export class VoicePlayer {
   }
 
   private disposeActivePlayer(): void {
+    this.inFlightPlayOpSeq = null;
     const unsubs = this.activeUnsubs;
     this.activeUnsubs = [];
     for (const unsub of unsubs) {

@@ -649,6 +649,102 @@ test("Regression N3: dual error+reject fires onError once, disposes failed playe
   player.dispose();
 });
 
+test("Regression M2: overlapping same-source play() isolates and disposes pending instance so delayed error/reject never affects active playback", async () => {
+  interface DeferredPlayer {
+    readonly instance: AudioPlayerLike;
+    disposed: boolean;
+    resolvePlay: () => void;
+    rejectPlay: (err: Error) => void;
+    fireError: (info: AudioErrorInfo) => void;
+  }
+
+  const created: DeferredPlayer[] = [];
+
+  const makeDeferredPlayer = (): DeferredPlayer => {
+    const errorListeners = new Set<(err: AudioErrorInfo) => void>();
+    let resolvePlay!: () => void;
+    let rejectPlay!: (err: Error) => void;
+    const ctrl: DeferredPlayer = {
+      disposed: false,
+      resolvePlay: () => resolvePlay(),
+      rejectPlay: (err) => rejectPlay(err),
+      fireError: (info) => {
+        for (const fn of errorListeners) {
+          fn(info);
+        }
+      },
+      instance: {
+        on(event: string, listener: (...args: any[]) => void) {
+          if (event === "error") {
+            errorListeners.add(listener);
+            // Keep listener registered in test to simulate a native error already queued before unsub.
+            return () => {};
+          }
+          return () => {};
+        },
+        play() {
+          return new Promise<void>((resolve, reject) => {
+            resolvePlay = resolve;
+            rejectPlay = reject;
+          });
+        },
+        preload() {},
+        pause() {},
+        seek() {},
+        volume: 1,
+        rate: 1,
+        loop: false,
+        currentTime: 0,
+        duration: 5,
+        state: "idle",
+        dispose() {
+          ctrl.disposed = true;
+        },
+      },
+    };
+    created.push(ctrl);
+    return ctrl;
+  };
+
+  const player = createVoicePlayer({
+    createPlayer: () => makeDeferredPlayer().instance,
+  });
+
+  const emittedErrors: AudioErrorInfo[] = [];
+  player.onError((err) => emittedErrors.push(err));
+
+  // 1) First play("a") stays pending on instance #1.
+  const firstPlay = player.play("asset:/audio/ja/a.m4a");
+  expect(created).toHaveLength(1);
+  expect(player.state).toBe("loading");
+
+  // 2) Overlapping same-source play("a") MUST NOT reuse instance #1:
+  //    it must dispose instance #1 and open a brand-new instance #2.
+  const secondPlay = player.play("asset:/audio/ja/a.m4a");
+  expect(created).toHaveLength(2);
+  expect(created[0].disposed).toBe(true);
+  expect(created[1].disposed).toBe(false);
+
+  // Instance #2 succeeds -> enters "playing".
+  created[1].resolvePlay();
+  await secondPlay;
+  expect(player.state).toBe("playing");
+
+  // 3) Delayed native `error` AND delayed `play()` rejection arrive from superseded instance #1.
+  created[0].fireError({ code: "network", message: "Late error from #1" });
+  const lateErr = new Error("Late reject from #1") as Error & { code: string };
+  lateErr.code = "network";
+  created[0].rejectPlay(lateErr);
+  await firstPlay; // Superseded first play settles cleanly without throwing.
+
+  // Instance #2 MUST stay alive and playing with zero emitted errors!
+  expect(created[1].disposed).toBe(false);
+  expect(player.state).toBe("playing");
+  expect(emittedErrors).toHaveLength(0);
+
+  player.dispose();
+});
+
 test("Network: host allowlist, Bearer token injection, and structured error classification", async () => {
   expect(assertAllowedUrl("https://koe-api.eruoo.dev/sync")).toBe(
     "https://koe-api.eruoo.dev/sync",

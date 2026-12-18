@@ -843,12 +843,23 @@ test("Regression N2: configure() during post-response persistence/meta write nev
   expect(client.getState().configured).toBe(false);
   expect(client.getState().status).toBe("idle");
 
-  // Unblock meta write -> old run MUST detect superseding config and NOT flip state to "synced".
+  // Unblock meta write -> old run MUST detect superseding config, reconcile persisted
+  // metrics (pendingCount: 0, cursor: 10), and NOT flip unconfigured state to "synced".
   releaseMetaWrite();
   const run = await syncPromise;
 
   expect(run.ok).toBe(false);
   expect(run.errorCode).toBe("CONFIG_CHANGED");
+  expect(run.pendingCount).toBe(0);
   expect(client.getState().configured).toBe(false);
   expect(client.getState().status).toBe("idle");
+  expect(client.getState().pendingCount).toBe(0);
+  expect(client.getState().cursor).toBe(10);
+
+  // M1: Re-hydrating while unconfigured MUST stay in local mode ("idle"), never "synced".
+  const rehydrated = await client.hydrate();
+  expect(rehydrated.configured).toBe(false);
+  expect(rehydrated.status).toBe("idle");
+  expect(rehydrated.pendingCount).toBe(0);
+  expect(rehydrated.cursor).toBe(10);
 });
