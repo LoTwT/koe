@@ -1040,7 +1040,7 @@ export function JaQuizView(props: JaQuizViewProps) {
                       : theme().semantic.learning,
                   }}
                 >
-                  {store.lastAnswerSaveFailed()
+                  {store.isQuizAnswerSaveFailed(session.roundId, question.id)
                     ? "保存失败 · 进度未变"
                     : answer?.correct
                       ? `${STATUS_LABELS[targetStatus]} · 清音`

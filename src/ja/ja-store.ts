@@ -206,10 +206,15 @@ export class JaStore {
   readonly lastAudioResult: Signal<JaAudioPlayResult | null>;
   readonly playbackState: Signal<JaPlaybackState>;
   readonly activeAudioItemId: Signal<string | null>;
-  readonly storageNotice: Signal<string | null>;
-  readonly lastAnswerSaveFailed: Signal<boolean>;
+  readonly chartStorageNotice: Signal<string | null>;
+  readonly failedAnswerKeys: Signal<ReadonlySet<string>>;
+  readonly roundSaveFailureCount: Signal<number>;
+  readonly roundLastSaveErrorCode: Signal<string | null>;
   readonly hydrated: Signal<boolean>;
 
+  readonly storageNotice: Accessor<string | null>;
+  readonly quizSaveFailureNotice: Accessor<string | null>;
+  readonly currentAnswerSaveFailed: Accessor<boolean>;
   readonly kanaStateById: Accessor<ReadonlyMap<string, JaKanaState>>;
   readonly litKanaIds: Accessor<readonly string[]>;
   readonly litCount: Accessor<number>;
@@ -233,8 +238,9 @@ export class JaStore {
   private writeQueueTail: Promise<void> = Promise.resolve();
   private roundCounter = 0;
   private audioOpSeq = 0;
+  private navigationEpoch = 0;
+  private activeSettlingEpoch: number | null = null;
   private hintUsedForCurrentQuestion = false;
-  private settlingQuiz = false;
   private sawSyncing = false;
   private lastObservedSyncKey: string;
   private disposed = false;
@@ -263,9 +269,42 @@ export class JaStore {
     this.lastAudioResult = signal<JaAudioPlayResult | null>(null);
     this.playbackState = signal<JaPlaybackState>("idle");
     this.activeAudioItemId = signal<string | null>(null);
-    this.storageNotice = signal<string | null>(null);
-    this.lastAnswerSaveFailed = signal<boolean>(false);
+    this.chartStorageNotice = signal<string | null>(null);
+    this.failedAnswerKeys = signal<ReadonlySet<string>>(new Set());
+    this.roundSaveFailureCount = signal<number>(0);
+    this.roundLastSaveErrorCode = signal<string | null>(null);
     this.hydrated = signal<boolean>(false);
+
+    this.quizSaveFailureNotice = computed(() => {
+      const count = this.roundSaveFailureCount();
+      if (count <= 0) {
+        return null;
+      }
+      const code = this.roundLastSaveErrorCode() ?? "STORAGE_ERROR";
+      return `本局有 ${count} 条答题记录未能保存（${code}），已保留此前进度`;
+    });
+
+    this.storageNotice = computed(
+      () => this.quizSaveFailureNotice() ?? this.chartStorageNotice(),
+    );
+
+    this.currentAnswerSaveFailed = computed(() => {
+      const session = this.quizSession();
+      if (
+        !session ||
+        session.phase !== "question" ||
+        session.currentAnswer === null
+      ) {
+        return false;
+      }
+      const question = session.questions[session.currentIndex];
+      if (!question) {
+        return false;
+      }
+      return this.failedAnswerKeys().has(
+        quizAnswerKey(session.roundId, question.id),
+      );
+    });
 
     this.kanaStateById = computed(() =>
       projectJaKanaStates(
@@ -370,14 +409,13 @@ export class JaStore {
     if (this.disposed) {
       return;
     }
-    // Acquire the outbox lock so authoritative snapshots and pending outbox events
-    // are read consistently without intersecting an in-flight outbox mutation.
+    // Single critical section strictly following `withOutboxLock -> withCardsLock`
+    // (via `getSnapshotsByChannel`) so projections never observe half-committed
+    // `(snapshots, outbox)` states during SyncClient commits or rollbacks (N1/N2).
     const { snapshots, outbox } = await this.storage.withOutboxLock(
       async () => {
-        const [jaSnapshots, rawOutbox] = await Promise.all([
-          this.storage.getSnapshotsByChannel("ja"),
-          this.storage.readOutbox(),
-        ]);
+        const jaSnapshots = await this.storage.getSnapshotsByChannel("ja");
+        const rawOutbox = await this.storage.readOutbox();
         return { snapshots: jaSnapshots, outbox: rawOutbox };
       },
     );
@@ -492,10 +530,28 @@ export class JaStore {
     return res;
   }
 
+  isQuizAnswerSaveFailed(roundId: number, questionId: string): boolean {
+    return this.failedAnswerKeys().has(quizAnswerKey(roundId, questionId));
+  }
+
+  clearStorageNotice(): void {
+    batch(() => {
+      this.chartStorageNotice.set(null);
+      this.roundSaveFailureCount.set(0);
+      this.roundLastSaveErrorCode.set(null);
+      this.failedAnswerKeys.set(new Set());
+    });
+  }
+
   startQuizRound(options: StartQuizRoundOptions = {}): JaQuizSessionState {
     const roundId = ++this.roundCounter;
-    this.settlingQuiz = false;
-    this.lastAnswerSaveFailed.set(false);
+    this.navigationEpoch += 1;
+    this.activeSettlingEpoch = null;
+    batch(() => {
+      this.failedAnswerKeys.set(new Set());
+      this.roundSaveFailureCount.set(0);
+      this.roundLastSaveErrorCode.set(null);
+    });
     const session = createQuizRound(this.kanaStateById(), {
       roundId,
       rng: this.rngFn,
@@ -547,6 +603,11 @@ export class JaStore {
       return null;
     }
 
+    const currentQuestion = currentSession.questions[currentSession.currentIndex];
+    if (!currentQuestion) {
+      return null;
+    }
+
     const hintUsed = this.hintMode() || this.hintUsedForCurrentQuestion;
     const { session: nextSession, outcome } = submitQuizAnswer(
       currentSession,
@@ -558,22 +619,37 @@ export class JaStore {
       return null;
     }
 
-    this.lastAnswerSaveFailed.set(false);
+    const answerRoundId = currentSession.roundId;
+    const answerQuestionId = currentQuestion.id;
     this.quizSession.set(nextSession);
 
-    const res = await this.enqueueJaEvent({
-      channel: "ja",
-      entity_type: "ja_kana",
-      entity_id: outcome.target.id,
-      kind: "ja_kana_quiz",
-      payload: {
-        correct: outcome.correct,
-        hint_used: outcome.hintUsed,
+    const res = await this.enqueueJaEvent(
+      {
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: outcome.target.id,
+        kind: "ja_kana_quiz",
+        payload: {
+          correct: outcome.correct,
+          hint_used: outcome.hintUsed,
+        },
       },
-    });
+      { scope: "quiz" },
+    );
 
     if (!this.disposed && !res.ok) {
-      this.lastAnswerSaveFailed.set(true);
+      // N4: bind failure strictly to `(roundId, question.id)` and accumulate round-level
+      // failures independently so later successful answers never erase earlier failures
+      // or get polluted by a prior question's delayed failure.
+      if (this.quizSession()?.roundId === answerRoundId) {
+        batch(() => {
+          const nextFailed = new Set(this.failedAnswerKeys());
+          nextFailed.add(quizAnswerKey(answerRoundId, answerQuestionId));
+          this.failedAnswerKeys.set(nextFailed);
+          this.roundSaveFailureCount.update((n) => n + 1);
+          this.roundLastSaveErrorCode.set(res.errorCode ?? "STORAGE_ERROR");
+        });
+      }
     }
 
     return res;
@@ -587,7 +663,7 @@ export class JaStore {
       !currentSession ||
       currentSession.phase !== "question" ||
       currentSession.currentAnswer === null ||
-      this.settlingQuiz
+      this.activeSettlingEpoch !== null
     ) {
       return;
     }
@@ -596,22 +672,27 @@ export class JaStore {
       currentSession.currentIndex + 1 >= currentSession.questions.length;
 
     if (isCompletingRound) {
-      // R3 invariant: await all queued persistence writes in this round before
-      // computing JA-3 mastery gains so failed enqueues never produce fake lit/unlock claims.
-      this.settlingQuiz = true;
+      // R3 & N3 invariants: await all queued persistence writes before computing JA-3
+      // summary, and capture `navigationEpoch` so returning to chart / restarting /
+      // disposing during settlement never lets a stale async task hijack `mobileView`.
+      const expectedNavEpoch = this.navigationEpoch;
+      const expectedRoundId = currentSession.roundId;
+      this.activeSettlingEpoch = expectedNavEpoch;
       try {
         await this.flushPendingWrites();
       } finally {
-        this.settlingQuiz = false;
+        if (this.activeSettlingEpoch === expectedNavEpoch) {
+          this.activeSettlingEpoch = null;
+        }
       }
 
-      if (this.disposed) {
+      if (this.disposed || this.navigationEpoch !== expectedNavEpoch) {
         return;
       }
       const latestSession = this.quizSession();
       if (
         !latestSession ||
-        latestSession.roundId !== currentSession.roundId ||
+        latestSession.roundId !== expectedRoundId ||
         latestSession.phase !== "question" ||
         latestSession.currentAnswer === null
       ) {
@@ -623,7 +704,6 @@ export class JaStore {
         this.kanaStateById(),
       );
       this.hintUsedForCurrentQuestion = this.hintMode();
-      this.lastAnswerSaveFailed.set(false);
       this.quizSession.set(completedSession);
       this.stopAudio();
       this.mobileView.set("complete");
@@ -635,7 +715,6 @@ export class JaStore {
       this.kanaStateById(),
     );
     this.hintUsedForCurrentQuestion = this.hintMode();
-    this.lastAnswerSaveFailed.set(false);
     this.quizSession.set(nextSession);
 
     if (options.autoPlay !== false) {
@@ -647,6 +726,8 @@ export class JaStore {
   }
 
   returnToChart(): void {
+    this.navigationEpoch += 1;
+    this.activeSettlingEpoch = null;
     this.stopAudio();
     this.mobileView.set("chart");
   }
@@ -665,6 +746,8 @@ export class JaStore {
       return;
     }
     this.disposed = true;
+    this.navigationEpoch += 1;
+    this.activeSettlingEpoch = null;
     this.audioOpSeq += 1;
     this.unsubSync();
     this.unsubAudioEnd();
@@ -764,7 +847,9 @@ export class JaStore {
           readonly kind: "ja_kana_quiz";
           readonly payload: JaKanaQuizEvent["payload"];
         },
+    options: { readonly scope?: "chart" | "quiz" } = {},
   ): Promise<RecordJaEventResult> {
+    const scope = options.scope ?? "chart";
     const occurredAt = this.nowFn();
 
     const task = this.writeQueueTail.then(
@@ -790,8 +875,8 @@ export class JaStore {
             typeof (err as { code?: unknown }).code === "string"
               ? (err as { code: string }).code
               : "ENQUEUE_ERROR";
-          if (!this.disposed) {
-            this.storageNotice.set(
+          if (!this.disposed && scope === "chart") {
+            this.chartStorageNotice.set(
               `进度保存失败，已保留原有进度（${code}）`,
             );
           }
@@ -799,8 +884,8 @@ export class JaStore {
         }
 
         if (!enqueueRes.ok) {
-          if (!this.disposed) {
-            this.storageNotice.set(
+          if (!this.disposed && scope === "chart") {
+            this.chartStorageNotice.set(
               `进度保存失败：本地存储空间不足，已保留原有进度（${enqueueRes.code}）`,
             );
           }
@@ -808,7 +893,11 @@ export class JaStore {
         }
 
         if (!this.disposed) {
-          this.storageNotice.set(null);
+          // Only clear chart notice on chart success; never silently erase unacknowledged
+          // quiz round save failures when a later question succeeds (N4).
+          if (scope === "chart") {
+            this.chartStorageNotice.set(null);
+          }
           const current = this.pendingOutboxEvents();
           if (!current.some((e) => e.event_id === event.event_id)) {
             this.pendingOutboxEvents.set([...current, event]);
@@ -829,6 +918,10 @@ export class JaStore {
 
     return task;
   }
+}
+
+function quizAnswerKey(roundId: number, questionId: string): string {
+  return `${roundId}:${questionId}`;
 }
 
 function syncWatermarkKey(state: SyncState): string {

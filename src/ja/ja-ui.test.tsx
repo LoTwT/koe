@@ -893,3 +893,406 @@ test("Pure JA quiz invariant: each missed kana is requeued at most once even if 
   expect(completed.phase).toBe("complete");
   expect(completed.summary?.answeredCount).toBe(3);
 });
+
+test("N1 regression: hydrate() during in-flight SyncClient snapshot commit blocks on withOutboxLock and never double-counts", async () => {
+  const map = new Map<string, string>();
+  let pauseCardsWrite = false;
+  let cardsWriteEntered!: () => void;
+  const cardsWriteEnteredPromise = new Promise<void>((res) => {
+    cardsWriteEntered = res;
+  });
+  let releaseCardsWrite!: () => void;
+
+  const backend: StorageBackend = {
+    async getItem(key) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (pauseCardsWrite && key.startsWith("cards:")) {
+        cardsWriteEntered();
+        await new Promise<void>((res) => {
+          releaseCardsWrite = res;
+        });
+      }
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const networkClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        events: JaKanaEvent[];
+      };
+      const ev = body.events[0];
+      const response: SyncResponse = {
+        accepted_event_ids: [ev.event_id],
+        snapshots: [makeJaSnapshot("ja:kana:a", 1, 5, ev.occurred_at)],
+        cursor: 5,
+        server_seq: 5,
+      };
+      return new Response(JSON.stringify(response), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const syncClient = createSyncClient({
+    storage,
+    networkClient,
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "n1-token",
+  });
+  await syncClient.hydrate();
+
+  const vp = createVoicePlayer();
+  const writerStore = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+  });
+  await writerStore.hydrate();
+  const listenRes = await writerStore.selectAndPlayKana("ja:kana:a", "chart");
+  expect(listenRes.eventResult.ok).toBe(true);
+  expect(writerStore.getKanaState("ja:kana:a").seen_count).toBe(1);
+
+  // Pause SyncClient right inside cards:xx write (within withOutboxLock -> withCardsLock)
+  pauseCardsWrite = true;
+  const syncPromise = syncClient.syncNow();
+  await cardsWriteEnteredPromise;
+
+  // Call hydrate() on a reader store while SyncClient is mid-commit
+  const readerStore = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+  });
+  let hydrateResolved = false;
+  const hydratePromise = readerStore.hydrate().then(() => {
+    hydrateResolved = true;
+  });
+
+  // Give microtasks a chance to settle: hydrate MUST stay blocked behind withOutboxLock
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(hydrateResolved).toBe(false);
+
+  // Release cards write -> SyncClient commits (snapshots, outbox) atomically, then hydrate completes
+  releaseCardsWrite();
+  const syncRes = await syncPromise;
+  expect(syncRes.ok).toBe(true);
+  await hydratePromise;
+  expect(hydrateResolved).toBe(true);
+
+  // Atomic read MUST see seen_count === 1 (NEVER double-counted as 2)
+  expect(readerStore.getKanaState("ja:kana:a").seen_count).toBe(1);
+  expect((await storage.getSnapshot("ja:kana:a"))?.last_seq).toBe(5);
+
+  writerStore.dispose();
+  readerStore.dispose();
+  vp.dispose();
+});
+
+test("N2 regression: multi-bucket sync quota failure on 2nd card bucket rolls back cleanly with [1, 1] projection (never [2, 1])", async () => {
+  expect(cardBucketKey("ja:kana:a")).not.toBe(cardBucketKey("ja:kana:i"));
+
+  const map = new Map<string, string>();
+  let cardWriteAttempts = 0;
+  let armSecondBucketQuota = false;
+
+  const backend: StorageBackend = {
+    async getItem(key) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (armSecondBucketQuota && key.startsWith("cards:")) {
+        cardWriteAttempts += 1;
+        if (cardWriteAttempts === 2) {
+          throw new StorageQuotaError(key, value.length);
+        }
+      }
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const networkClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        events: JaKanaEvent[];
+      };
+      const evA = body.events.find((e) => e.entity_id === "ja:kana:a")!;
+      const evI = body.events.find((e) => e.entity_id === "ja:kana:i")!;
+      const response: SyncResponse = {
+        accepted_event_ids: [evA.event_id, evI.event_id],
+        snapshots: [
+          makeJaSnapshot("ja:kana:a", 1, 10, evA.occurred_at),
+          makeJaSnapshot("ja:kana:i", 1, 11, evI.occurred_at),
+        ],
+        cursor: 11,
+        server_seq: 11,
+      };
+      return new Response(JSON.stringify(response), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const syncClient = createSyncClient({
+    storage,
+    networkClient,
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "n2-token",
+  });
+  await syncClient.hydrate();
+
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+  });
+  await store.hydrate();
+
+  await store.selectAndPlayKana("ja:kana:a", "chart");
+  await store.selectAndPlayKana("ja:kana:i", "chart");
+  expect([
+    store.getKanaState("ja:kana:a").seen_count,
+    store.getKanaState("ja:kana:i").seen_count,
+  ]).toEqual([1, 1]);
+
+  // 1st card bucket write succeeds, 2nd card bucket write fails with ERR_NSH_QUOTA_EXCEEDED
+  armSecondBucketQuota = true;
+  const syncRes = await syncClient.syncNow();
+  expect(syncRes.ok).toBe(false);
+  expect(syncRes.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+
+  await store.flushPendingWrites();
+
+  // Both buckets rolled back; current store projects [1, 1] (NEVER [2, 1])
+  expect(await storage.getSnapshot("ja:kana:a")).toBeNull();
+  expect(await storage.getSnapshot("ja:kana:i")).toBeNull();
+  expect((await storage.readOutbox()).length).toBe(2);
+  expect([
+    store.getKanaState("ja:kana:a").seen_count,
+    store.getKanaState("ja:kana:i").seen_count,
+  ]).toEqual([1, 1]);
+
+  // Fresh relaunched store also projects [1, 1]
+  const relaunched = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+  });
+  await relaunched.hydrate();
+  expect([
+    relaunched.getKanaState("ja:kana:a").seen_count,
+    relaunched.getKanaState("ja:kana:i").seen_count,
+  ]).toEqual([1, 1]);
+
+  store.dispose();
+  relaunched.dispose();
+  vp.dispose();
+});
+
+test("N3 regression: returnToChart() during delayed final-question settlement prevents stale jump back to complete view", async () => {
+  const map = new Map<string, string>();
+  let holdOutboxWrite = false;
+  let outboxWriteStarted!: () => void;
+  const outboxWriteStartedPromise = new Promise<void>((res) => {
+    outboxWriteStarted = res;
+  });
+  let releaseOutboxWrite!: () => void;
+
+  const backend: StorageBackend = {
+    async getItem(key) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (holdOutboxWrite && key === "outbox") {
+        outboxWriteStarted();
+        await new Promise<void>((res) => {
+          releaseOutboxWrite = res;
+        });
+      }
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: () => 0.25,
+  });
+  await store.hydrate();
+
+  const round = store.startQuizRound({
+    targets: [JA_KANA_BY_ID.get("ja:kana:a")!],
+    navigate: true,
+    autoPlay: false,
+  });
+  expect(store.mobileView()).toBe("quiz");
+
+  const rightIdx = round.questions[0].options.findIndex(
+    (o) => o.id === "ja:kana:a",
+  );
+
+  // Hold outbox write, answer final question, immediately trigger advanceQuiz()
+  holdOutboxWrite = true;
+  const answerPromise = store.answerQuizOption(rightIdx);
+  const advancePromise = store.advanceQuiz({ autoPlay: false });
+  await outboxWriteStartedPromise;
+
+  // User navigates back to chart while settlement is still awaiting outbox write
+  store.returnToChart();
+  expect(store.mobileView()).toBe("chart");
+
+  // Release delayed write -> persistence finishes, but stale settlement MUST NOT jump mobileView to "complete"
+  releaseOutboxWrite();
+  const [answerRes] = await Promise.all([answerPromise, advancePromise]);
+
+  expect(answerRes?.ok).toBe(true);
+  expect(store.mobileView()).toBe("chart");
+  expect((await storage.readOutbox()).length).toBe(1);
+  expect(store.getKanaState("ja:kana:a").seen_count).toBe(1);
+
+  store.dispose();
+  vp.dispose();
+});
+
+test("N4 regression: delayed failure on Q1 never pollutes Q2 feedback badge and Q2 success never erases Q1 round failure notice", async () => {
+  const map = new Map<string, string>();
+  let outboxAttempts = 0;
+  let q1WriteStarted!: () => void;
+  const q1WriteStartedPromise = new Promise<void>((res) => {
+    q1WriteStarted = res;
+  });
+  let releaseQ1Failure!: () => void;
+
+  const backend: StorageBackend = {
+    async getItem(key) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (key === "outbox") {
+        outboxAttempts += 1;
+        if (outboxAttempts === 1) {
+          q1WriteStarted();
+          await new Promise<void>((res) => {
+            releaseQ1Failure = res;
+          });
+          throw new StorageQuotaError(key, value.length);
+        }
+      }
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: () => 0.25,
+  });
+  await store.hydrate();
+
+  const round = store.startQuizRound({
+    targets: [
+      JA_KANA_BY_ID.get("ja:kana:a")!,
+      JA_KANA_BY_ID.get("ja:kana:i")!,
+    ],
+    navigate: true,
+    autoPlay: false,
+  });
+  const q1 = round.questions[0];
+  const q2 = round.questions[1];
+  const rightIdxQ1 = q1.options.findIndex((o) => o.id === q1.target.id);
+  const rightIdxQ2 = q2.options.findIndex((o) => o.id === q2.target.id);
+
+  // Answer Q1 (write #1 starts and pauses before failing)
+  const p1 = store.answerQuizOption(rightIdxQ1);
+  await q1WriteStartedPromise;
+
+  // Immediately advance to Q2 and answer Q2 (write #2 queued right after write #1 and will succeed!)
+  await store.advanceQuiz({ autoPlay: false });
+  expect(store.quizSession()?.currentIndex).toBe(1);
+  const p2 = store.answerQuizOption(rightIdxQ2);
+
+  // Release Q1's delayed failure; then Q2's write runs and succeeds
+  releaseQ1Failure();
+  const [res1, res2] = await Promise.all([p1, p2]);
+
+  expect(res1?.ok).toBe(false);
+  expect(res1?.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+  expect(res2?.ok).toBe(true);
+
+  // Q2 feedback MUST NOT be polluted by Q1's delayed failure
+  expect(store.isQuizAnswerSaveFailed(round.roundId, q1.id)).toBe(true);
+  expect(store.isQuizAnswerSaveFailed(round.roundId, q2.id)).toBe(false);
+  expect(store.currentAnswerSaveFailed()).toBe(false);
+
+  // Round-level failure notice MUST survive Q2's successful save
+  expect(store.roundSaveFailureCount()).toBe(1);
+  expect(store.storageNotice()).not.toBeNull();
+  expect(store.storageNotice() ?? "").toContain("本局有 1 条答题记录未能保存");
+  expect(store.storageNotice() ?? "").toContain("ERR_NSH_QUOTA_EXCEEDED");
+
+  // Completing the round preserves the round failure notice on JA-3; starting a new round resets it
+  await store.advanceQuiz({ autoPlay: false });
+  expect(store.quizSession()?.phase).toBe("complete");
+  expect(store.storageNotice() ?? "").toContain("本局有 1 条答题记录未能保存");
+
+  store.startQuizRound({ autoPlay: false });
+  expect(store.roundSaveFailureCount()).toBe(0);
+  expect(store.storageNotice()).toBeNull();
+
+  store.dispose();
+  vp.dispose();
+});
