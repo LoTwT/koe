@@ -1,6 +1,227 @@
 import { expect, open, test } from "nsh/test";
+import type { SyncResponse } from "./src/core/sync-types.ts";
 
-test("renders minimal koe shell", async () => {
-  const app = await open("./App.tsx");
-  expect(app.texts()).toContain("koe");
+const FORBIDDEN_ANXIETY_TERMS = [
+  "打卡",
+  "连胜",
+  "连续天数",
+  "火焰",
+  "欠账",
+  "逾期",
+  "红点",
+];
+
+test("App shell smoke test: renders JA/EN switch, 7px sync dot, and zero anti-anxiety copy", async () => {
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  expect(app.shows("id:koe-app-root")).toBe(true);
+  expect(app.shows("id:mobile-top-bar")).toBe(true);
+  expect(app.shows("id:channel-tab-ja")).toBe(true);
+  expect(app.shows("id:channel-tab-en")).toBe(true);
+  expect(app.shows("id:sync-dot-trigger")).toBe(true);
+  expect(app.shows("id:ja-workspace")).toBe(true);
+  expect(app.shows("id:en-workspace")).toBe(false);
+
+  const dotLayout = app.layout("id:sync-dot-indicator");
+  expect(dotLayout).toBeDefined();
+  expect(dotLayout?.width).toBe(7);
+  expect(dotLayout?.height).toBe(7);
+
+  // Verify Paper Light surface background (#F8F8F7)
+  const rootStyle = app.viewStyle("id:koe-app-root");
+  expect(rootStyle?.backgroundColor?.toLowerCase()).toBe("#f8f8f7ff");
+
+  // Verify zero anxiety / streak / debt copy anywhere on screen
+  const allText = app.texts().join(" ");
+  expect(allText).toContain("koe");
+  expect(allText).toContain("日语");
+  expect(allText).toContain("英语");
+  for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
+    expect(allText).not.toContain(forbidden);
+  }
+});
+
+test("Dual-channel switch isolates workspaces and persists activeChannel across relaunch", async () => {
+  const app1 = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  expect(app1.shows("id:ja-workspace")).toBe(true);
+  await app1.press("id:channel-tab-en");
+
+  expect(app1.shows("id:en-workspace")).toBe(true);
+  expect(app1.shows("id:ja-workspace")).toBe(false);
+
+  await app1.waitUntil(() => app1.storage().settings !== undefined);
+  const persisted = app1.storage();
+  expect(JSON.parse(persisted.settings).activeChannel).toBe("en");
+
+  // Relaunch with persisted storage -> must land directly in EN channel.
+  const app2 = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: persisted,
+  });
+
+  await app2.waitFor("id:en-workspace");
+  expect(app2.shows("id:en-workspace")).toBe(true);
+  expect(app2.shows("id:ja-workspace")).toBe(false);
+});
+
+test("Q1 theme preference: follows system by default, locks Paper/Ink manually, and persists", async () => {
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  // Default: system (light -> Paper #F8F8F7)
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#f8f8f7ff");
+
+  // System switches to dark -> follows system to Ink (#131318)
+  await app.setColorScheme("dark");
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#131318ff");
+
+  // Open lightweight sync & theme settings drawer via the 7px dot
+  await app.press("id:sync-dot-trigger");
+  expect(app.shows("id:settings-drawer")).toBe(true);
+
+  // Verify drawer copy also has zero anxiety terms
+  const drawerText = app.texts().join(" ");
+  for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
+    expect(drawerText).not.toContain(forbidden);
+  }
+
+  // Lock to Paper Light even while OS is dark
+  await app.press("id:theme-mode-light");
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#f8f8f7ff");
+
+  // Lock to Ink Dark
+  await app.press("id:theme-mode-dark");
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#131318ff");
+
+  await app.waitUntil(
+    () =>
+      app.storage().settings !== undefined &&
+      JSON.parse(app.storage().settings).themePreference === "dark",
+  );
+
+  // Reopen under light OS scheme with saved dark preference -> stays Ink Dark
+  const savedStorage = app.storage();
+  const app2 = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: savedStorage,
+  });
+  await app2.waitUntil(
+    () =>
+      app2.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase() ===
+      "#131318ff",
+  );
+
+  // Return to system -> immediately follows light OS scheme back to Paper
+  await app2.press("id:sync-dot-trigger");
+  await app2.press("id:theme-mode-system");
+  expect(
+    app2.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#f8f8f7ff");
+});
+
+test("Responsive desktop shell (>=900px) renders 248px sidebar + workspace and syncs over POST /sync", async () => {
+  const app = await open("./App.tsx", {
+    width: 1024,
+    height: 768,
+    colorScheme: "light",
+    network: {
+      "POST https://koe-api.eruoo.dev/sync": (req) => {
+        expect(req.headers.authorization ?? req.headers.Authorization).toBe(
+          "Bearer koe-live-token",
+        );
+        return {
+          status: 200,
+          body: {
+            accepted_event_ids: [],
+            snapshots: [],
+            cursor: 42,
+            server_seq: 42,
+          } satisfies SyncResponse,
+        };
+      },
+    },
+  });
+
+  expect(app.shows("id:desktop-shell")).toBe(true);
+  expect(app.shows("id:desktop-sidebar")).toBe(true);
+  expect(app.shows("id:mobile-top-bar")).toBe(false);
+
+  const sidebarLayout = app.layout("id:desktop-sidebar");
+  expect(sidebarLayout?.width).toBe(248);
+
+  // Open drawer, enter token, trigger sync, verify cursor updates to seq #42
+  await app.press("id:sync-dot-trigger");
+  await app.type("id:sync-token-input", "koe-live-token");
+  await app.press("id:sync-now-button");
+
+  await app.waitUntil(() => app.texts().some((t) => t.includes("seq #42")));
+  expect(app.requests()).toHaveLength(1);
+  expect(app.requests()[0].url).toBe("https://koe-api.eruoo.dev/sync");
+
+  // Resize below 900px -> transitions to mobile top bar layout
+  await app.press("id:settings-drawer-close");
+  await app.setViewport(390, 844);
+  expect(app.shows("id:mobile-top-bar")).toBe(true);
+  expect(app.shows("id:desktop-sidebar")).toBe(false);
+});
+
+test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders label upcoming PRs honestly", async () => {
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    network: {
+      "POST *": () => ({
+        status: 500,
+        body: { error: "should not be called" },
+      }),
+    },
+  });
+
+  // R9: JA placeholder clearly labels upcoming PR-5 without overpromising audio controls.
+  const jaText = app.texts().join(" ");
+  expect(jaText).toContain("PR-5");
+  expect(jaText).not.toContain("日语工作台就绪");
+
+  await app.press("id:channel-tab-en");
+  const enText = app.texts().join(" ");
+  expect(enText).toContain("PR-7");
+  expect(enText).not.toContain("英语工作台就绪");
+
+  // R8: Attempting to configure koe-cdn.eruoo.dev as sync endpoint is rejected inline.
+  await app.press("id:sync-dot-trigger");
+  await app.clear("id:sync-endpoint-input");
+  await app.type("id:sync-endpoint-input", "https://koe-cdn.eruoo.dev");
+  await app.type("id:sync-token-input", "do-not-send-to-cdn");
+  await app.press("id:sync-now-button");
+
+  expect(app.shows("id:sync-config-message")).toBe(true);
+  expect(app.texts().join(" ")).toContain(
+    "同步节点仅允许 https://koe-api.eruoo.dev",
+  );
+  expect(app.requests()).toHaveLength(0);
 });
