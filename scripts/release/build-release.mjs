@@ -435,7 +435,26 @@ function stageWebTarget({ stageRoot, nshConfig, repoRoot, buildWebFn, quiet }) {
   return publishDir;
 }
 
-function validatePreservedManifestTargets({
+function sha256Hex(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+/**
+ * Capture and strictly validate the initial `release-manifest.json` baseline
+ * before staging or committing any target.
+ *
+ * Invariants:
+ * - If `release-manifest.json` exists, its JSON structure, `targets` array,
+ *   1-to-1 `targets <-> artifacts` parity, and canonical artifact paths are
+ *   ALWAYS validated before any early return.
+ * - For incremental builds (`unbuiltKeys.length > 0`), metadata (`appId`,
+ *   `version`, `build`) and every untouched target's directory safety, symlink
+ *   containment, byte size, and SHA-256 digest are verified against disk.
+ * - Returns an immutable baseline `{ existed, rawBytes, manifestHash, preservedArtifacts }`
+ *   that `publishReleaseTransaction` re-checks before commit so mid-build deletion
+ *   or tampering of `release-manifest.json` or untouched targets is always rejected.
+ */
+function captureInitialManifestBaseline({
   outDir,
   rebuiltTargets,
   nshConfig,
@@ -445,22 +464,27 @@ function validatePreservedManifestTargets({
   const check = lstatRegularFile(manifestPath, fsOps);
   if (!check.ok) {
     if (check.reason === "missing") {
-      return { hasManifest: false, preservedArtifacts: {} };
+      return {
+        existed: false,
+        rawBytes: null,
+        manifestHash: null,
+        preservedArtifacts: {},
+      };
     }
     throw new Error(
       `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} is ${check.reason}: ${manifestPath}`,
     );
   }
 
+  const rawBytes = fsOps.readFileSync(manifestPath);
+  const manifestHash = sha256Hex(rawBytes);
+
   let parsed;
   try {
-    parsed = JSON.parse(fsOps.readFileSync(manifestPath, "utf8"));
+    parsed = JSON.parse(rawBytes.toString("utf8"));
   } catch (err) {
-    if (rebuiltTargets.length === VALID_TARGETS.length) {
-      return { hasManifest: true, preservedArtifacts: {} };
-    }
     throw new Error(
-      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} is invalid JSON (${err?.message ?? err})`,
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} is invalid JSON (${err?.message ?? err})`,
     );
   }
 
@@ -472,38 +496,15 @@ function validatePreservedManifestTargets({
     typeof parsed.artifacts !== "object" ||
     Array.isArray(parsed.artifacts)
   ) {
-    if (rebuiltTargets.length === VALID_TARGETS.length) {
-      return { hasManifest: true, preservedArtifacts: {} };
-    }
     throw new Error(
-      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} has invalid structure`,
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} has invalid structure`,
     );
   }
 
-  const rebuiltSet = new Set(rebuiltTargets);
-  const existingKeys = Object.keys(parsed.artifacts);
-  const unbuiltKeys = existingKeys.filter((k) => !rebuiltSet.has(k));
-
-  if (unbuiltKeys.length === 0) {
-    return { hasManifest: true, preservedArtifacts: {} };
-  }
-
-  // Incremental build with preserved targets: strictly verify manifest metadata,
-  // targets<->artifacts parity, symlink containment, and exact byte/SHA-256 parity
-  // for every untouched target before touching `<outDir>`.
-  if (
-    parsed.appId !== nshConfig.id ||
-    parsed.version !== nshConfig.version ||
-    parsed.build !== nshConfig.build
-  ) {
-    throw new Error(
-      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} metadata (${parsed.appId} ${parsed.version}/${parsed.build}) does not match current nsh.json (${nshConfig.id} ${nshConfig.version}/${nshConfig.build}); rebuild with --target all`,
-    );
-  }
-
+  // Always enforce strict `targets <-> artifacts` 1-to-1 parity before any early return.
   if (!Array.isArray(parsed.targets) || parsed.targets.length === 0) {
     throw new Error(
-      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} has invalid "targets" array`,
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} has invalid "targets" array`,
     );
   }
   const declaredTargetsSet = new Set();
@@ -514,41 +515,69 @@ function validatePreservedManifestTargets({
       declaredTargetsSet.has(t)
     ) {
       throw new Error(
-        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} contains invalid or duplicate target ${JSON.stringify(t)}`,
+        `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} contains invalid or duplicate target ${JSON.stringify(t)}`,
       );
     }
     declaredTargetsSet.add(t);
   }
+
+  const existingKeys = Object.keys(parsed.artifacts);
   for (const k of existingKeys) {
     if (!VALID_TARGETS.includes(k) || !declaredTargetsSet.has(k)) {
       throw new Error(
-        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} artifacts key "${k}" does not match targets`,
+        `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} artifacts key "${k}" does not match targets`,
+      );
+    }
+    const entry = parsed.artifacts[k];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(
+        `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} has invalid artifacts.${k} entry`,
+      );
+    }
+    if (
+      !isCanonicalRelativePosixPath(entry.path) ||
+      entry.path !== TARGET_ARTIFACT_REL_PATHS[k]
+    ) {
+      throw new Error(
+        `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} has invalid path for artifacts.${k}: ${JSON.stringify(entry.path)}`,
       );
     }
   }
   for (const t of declaredTargetsSet) {
     if (!Object.hasOwn(parsed.artifacts, t)) {
       throw new Error(
-        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} target "${t}" is missing from artifacts`,
+        `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} target "${t}" is missing from artifacts`,
       );
     }
+  }
+
+  const rebuiltSet = new Set(rebuiltTargets);
+  const unbuiltKeys = existingKeys.filter((k) => !rebuiltSet.has(k));
+
+  if (unbuiltKeys.length === 0) {
+    return {
+      existed: true,
+      rawBytes,
+      manifestHash,
+      preservedArtifacts: {},
+    };
+  }
+
+  // Incremental build with preserved targets: strictly verify manifest metadata,
+  // symlink containment, and exact byte/SHA-256 parity for every untouched target.
+  if (
+    parsed.appId !== nshConfig.id ||
+    parsed.version !== nshConfig.version ||
+    parsed.build !== nshConfig.build
+  ) {
+    throw new Error(
+      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} metadata (${parsed.appId} ${parsed.version}/${parsed.build}) does not match current nsh.json (${nshConfig.id} ${nshConfig.version}/${nshConfig.build}); rebuild with --target all`,
+    );
   }
 
   const preservedArtifacts = {};
   for (const target of unbuiltKeys) {
     const entry = parsed.artifacts[target];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new Error(
-        `Refusing incremental release: invalid manifest entry for untouched target "${target}"`,
-      );
-    }
-    const expectedRel = TARGET_ARTIFACT_REL_PATHS[target];
-    if (!isCanonicalRelativePosixPath(entry.path) || entry.path !== expectedRel) {
-      throw new Error(
-        `Refusing incremental release: untouched target "${target}" has invalid manifest path ${JSON.stringify(entry.path)}`,
-      );
-    }
-
     const subdirSafety = checkTargetReleaseDirSafety(
       path.join(outDir, target),
       target,
@@ -601,7 +630,98 @@ function validatePreservedManifestTargets({
     };
   }
 
-  return { hasManifest: true, preservedArtifacts };
+  return {
+    existed: true,
+    rawBytes,
+    manifestHash,
+    preservedArtifacts,
+  };
+}
+
+/**
+ * Re-verify the live `outDir` manifest and every preserved target against the
+ * pinned `baseline` captured before staging/preparation.
+ */
+function verifyAgainstManifestBaseline({ outDir, baseline, fsOps = fs }) {
+  const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+  const check = lstatRegularFile(manifestPath, fsOps);
+
+  if (!baseline.existed) {
+    if (check.reason !== "missing") {
+      throw new Error(
+        `Refusing release publish: ${RELEASE_MANIFEST_FILE} appeared unexpectedly during publish preparation`,
+      );
+    }
+    return {};
+  }
+
+  if (!check.ok) {
+    throw new Error(
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} disappeared or became invalid (${check.reason}) during publish preparation`,
+    );
+  }
+
+  const currentBytes = fsOps.readFileSync(manifestPath);
+  const currentHash = sha256Hex(currentBytes);
+  if (
+    currentHash !== baseline.manifestHash ||
+    !currentBytes.equals(baseline.rawBytes)
+  ) {
+    throw new Error(
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} was modified during publish preparation`,
+    );
+  }
+
+  for (const [target, expectedEntry] of Object.entries(
+    baseline.preservedArtifacts,
+  )) {
+    const subdirSafety = checkTargetReleaseDirSafety(
+      path.join(outDir, target),
+      target,
+      fsOps,
+    );
+    if (!subdirSafety.safe) {
+      throw new Error(
+        `Refusing release publish: preserved target "${target}" failed directory safety check during commit preparation: ${subdirSafety.reason}`,
+      );
+    }
+
+    const contained = resolveContainedNoSymlinkPath(
+      outDir,
+      expectedEntry.path,
+      fsOps,
+    );
+    if (!contained.ok) {
+      throw new Error(
+        `Refusing release publish: preserved target "${target}" failed path containment check (${contained.code}): ${contained.reason}`,
+      );
+    }
+
+    let actual;
+    try {
+      actual = computeArtifactDigest(contained.fullPath, {
+        rootDir: outDir,
+        fsOps,
+      });
+    } catch (err) {
+      throw new Error(
+        `Refusing release publish: failed to digest preserved target "${target}": ${err?.message ?? err}`,
+      );
+    }
+
+    if (
+      expectedEntry.kind !== actual.kind ||
+      expectedEntry.sizeBytes !== actual.sizeBytes ||
+      expectedEntry.fileCount !== actual.fileCount ||
+      expectedEntry.sha256 !== actual.sha256
+    ) {
+      throw new Error(
+        `Refusing release publish: preserved target "${target}" (${expectedEntry.path}) changed during publish preparation (expected sha256=${expectedEntry.sha256}, actual sha256=${actual.sha256})`,
+      );
+    }
+  }
+
+  return baseline.preservedArtifacts;
 }
 
 /**
@@ -625,6 +745,7 @@ export function publishReleaseTransaction({
   targets,
   stagedByTarget,
   nshConfig,
+  initialManifestBaseline,
   fsOps = fs,
 }) {
   const rootSafety = checkTargetReleaseDirSafety(outDir, "root", fsOps);
@@ -636,13 +757,23 @@ export function publishReleaseTransaction({
   const outDirWasNonEmptyInitially =
     outDirExistedInitially && fsOps.readdirSync(outDir).length > 0;
 
-  // Validate untouched targets against existing manifest before touching anything.
-  validatePreservedManifestTargets({
-    outDir,
-    rebuiltTargets: targets,
-    nshConfig,
-    fsOps,
-  });
+  // Use caller-pinned baseline (captured before staging) when provided, and
+  // verify it right away before mutating `<outDir>` with any staging entries.
+  const manifestBaseline =
+    initialManifestBaseline ??
+    captureInitialManifestBaseline({
+      outDir,
+      rebuiltTargets: targets,
+      nshConfig,
+      fsOps,
+    });
+  if (initialManifestBaseline) {
+    verifyAgainstManifestBaseline({
+      outDir,
+      baseline: manifestBaseline,
+      fsOps,
+    });
+  }
 
   const rootMarkerPath = path.join(outDir, MANAGED_RELEASE_MARKER_FILE);
   const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
@@ -781,13 +912,11 @@ export function publishReleaseTransaction({
       }
     }
 
-    const preservedRes = validatePreservedManifestTargets({
+    preservedArtifacts = verifyAgainstManifestBaseline({
       outDir,
-      rebuiltTargets: targets,
-      nshConfig,
+      baseline: manifestBaseline,
       fsOps,
     });
-    preservedArtifacts = preservedRes.preservedArtifacts;
 
     for (const plan of targetPlans) {
       const preSwapSafety = checkTargetReleaseDirSafety(
@@ -1054,7 +1183,7 @@ export function buildRelease(options = {}) {
       throw new Error(targetSafety.reason);
     }
   }
-  validatePreservedManifestTargets({
+  const initialManifestBaseline = captureInitialManifestBaseline({
     outDir,
     rebuiltTargets: targets,
     nshConfig,
@@ -1094,6 +1223,7 @@ export function buildRelease(options = {}) {
       targets,
       stagedByTarget,
       nshConfig,
+      initialManifestBaseline,
       fsOps,
     });
 

@@ -1346,3 +1346,300 @@ describe("Round 1 Review Regressions (R1-R5)", () => {
     }
   });
 });
+
+describe("Round 2 Review Regressions (R1 & R2)", () => {
+  it("R1 Round 2: scans artifact tree BEFORE verifyWebDir, plutil, and codesign (zero external reads / zero tool calls)", () => {
+    const sandbox = makeTempDir("koe-rel-r1-round2-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const externalDir = path.join(sandbox, "external");
+      fs.mkdirSync(externalDir, { recursive: true });
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // 1. Replace web/koe/index.html with a relative symlink pointing outside release root.
+      const outsideHtml = path.join(externalDir, "outside-index.html");
+      fs.writeFileSync(outsideHtml, "<!doctype html><title>outside</title>", "utf8");
+      const webIndexPath = path.join(outDir, "web", "koe", "index.html");
+      const originalIndexBuf = fs.readFileSync(webIndexPath);
+      fs.unlinkSync(webIndexPath);
+      fs.symlinkSync(
+        path.relative(path.dirname(webIndexPath), outsideHtml),
+        webIndexPath,
+      );
+
+      let verifyWebDirCalls = 0;
+      const resWeb = verifyRelease(outDir, {
+        target: "web",
+        execCmd: createMockExecCmd(),
+        aapt2Bin: "/mock/aapt2",
+        verifyWebDirFn: () => {
+          verifyWebDirCalls += 1;
+          return { ok: true, errors: [], summary: {} };
+        },
+      });
+      assert.equal(resWeb.ok, false);
+      assert.equal(
+        verifyWebDirCalls,
+        0,
+        "verifyWebDir must never be invoked when web/koe/index.html is an escaping symlink",
+      );
+      assert.ok(
+        resWeb.errors.some(
+          (e) => e.includes("[web]") && e.includes("escapes artifact root"),
+        ),
+        `Expected [web] escaping symlink error, got: ${resWeb.errors.join("; ")}`,
+      );
+
+      // Restore web/koe/index.html.
+      fs.unlinkSync(webIndexPath);
+      fs.writeFileSync(webIndexPath, originalIndexBuf);
+
+      // 2. Place an escaping relative symlink inside macos/koe.app -> plutil & codesign MUST NOT run!
+      const outsideSecret = path.join(externalDir, "secret.txt");
+      fs.writeFileSync(outsideSecret, "top-secret", "utf8");
+      const macContents = path.join(outDir, "macos", "koe.app", "Contents");
+      const macEscapeLink = path.join(macContents, "escape.txt");
+      fs.symlinkSync(
+        path.relative(macContents, outsideSecret),
+        macEscapeLink,
+      );
+
+      let plutilCalls = 0;
+      let codesignCalls = 0;
+      const countingExec = (cmd, args) => {
+        if (cmd === "plutil") plutilCalls += 1;
+        if (cmd === "codesign") codesignCalls += 1;
+        return createMockExecCmd()(cmd, args);
+      };
+
+      const resMac = verifyRelease(outDir, {
+        target: "macos",
+        execCmd: countingExec,
+      });
+      assert.equal(resMac.ok, false);
+      assert.equal(
+        plutilCalls,
+        0,
+        "plutil must not be invoked when macOS .app contains an escaping symlink",
+      );
+      assert.equal(
+        codesignCalls,
+        0,
+        "codesign must not be invoked when macOS .app contains an escaping symlink",
+      );
+      assert.ok(
+        resMac.errors.some(
+          (e) => e.includes("[macos]") && e.includes("escapes artifact root"),
+        ),
+        `Expected [macos] escaping symlink error, got: ${resMac.errors.join("; ")}`,
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("R2 Round 2: rejects broken targets<->artifacts parity, mid-build manifest deletion, and mid-build APK+manifest tampering", () => {
+    const sandbox = makeTempDir("koe-rel-r2-round2-");
+    try {
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      // Positive baseline: fresh directory with no existing manifest succeeds cleanly.
+      const freshOut = path.join(sandbox, "fresh-release");
+      const freshBuilt = buildRelease({
+        target: "all",
+        outDir: freshOut,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+      assert.deepEqual(freshBuilt.targets, ["macos", "android", "web"]);
+      assert.equal(
+        verifyRelease(freshOut, {
+          target: "all",
+          execCmd: createMockExecCmd(),
+          aapt2Bin: "/mock/aapt2",
+        }).ok,
+        true,
+      );
+
+      // Scenario 1: 3-target manifest keeps `targets` (3 entries) but drops `artifacts.macos` & `artifacts.android`.
+      {
+        const outDir = path.join(sandbox, "case-1-broken-parity");
+        buildRelease({ target: "all", outDir, runNsh, buildWebFn, quiet: true });
+
+        const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+        const broken = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        delete broken.artifacts.macos;
+        delete broken.artifacts.android;
+        const brokenText = `${JSON.stringify(broken, null, 2)}\n`;
+        fs.writeFileSync(manifestPath, brokenText, "utf8");
+
+        const webIndexPath = path.join(outDir, "web", "koe", "index.html");
+        const origWebHtml = fs.readFileSync(webIndexPath, "utf8");
+
+        assert.throws(
+          () =>
+            buildRelease({
+              target: "web",
+              outDir,
+              runNsh,
+              buildWebFn,
+              quiet: true,
+            }),
+          /missing from artifacts/i,
+        );
+        // Must not overwrite broken manifest into a web-only manifest.
+        assert.equal(fs.readFileSync(manifestPath, "utf8"), brokenText);
+        assert.equal(fs.readFileSync(webIndexPath, "utf8"), origWebHtml);
+      }
+
+      // Scenario 2: During Web staging, attacker modifies APK and deletes release-manifest.json.
+      {
+        const outDir = path.join(sandbox, "case-2-midbuild-delete");
+        buildRelease({ target: "all", outDir, runNsh, buildWebFn, quiet: true });
+
+        const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+        const webPrefetchPath = path.join(
+          outDir,
+          "web",
+          "koe",
+          "nsh-prefetch.0123456789.js",
+        );
+        const origPrefetch = fs.readFileSync(webPrefetchPath, "utf8");
+
+        assert.throws(
+          () =>
+            buildRelease({
+              target: "web",
+              outDir,
+              runNsh,
+              buildWebFn: (opts) => {
+                const built = buildWebFn(opts);
+                fs.writeFileSync(
+                  path.join(built.siteDir, "nsh-prefetch.0123456789.js"),
+                  'export const tag = "new-web";\n',
+                  "utf8",
+                );
+                // Tamper APK + delete original manifest mid-build!
+                fs.appendFileSync(path.join(outDir, "android", "koe.apk"), "EVIL");
+                fs.unlinkSync(manifestPath);
+                return built;
+              },
+              quiet: true,
+            }),
+          /disappeared or became invalid/i,
+        );
+
+        assert.equal(fs.readFileSync(webPrefetchPath, "utf8"), origPrefetch);
+        assert.equal(fs.existsSync(manifestPath), false);
+        assert.deepEqual(
+          fs
+            .readdirSync(outDir)
+            .filter((n) => n.startsWith(".koe-release-ready") || n.startsWith(".koe-release-backup")),
+          [],
+        );
+      }
+
+      // Scenario 3: During Web staging, attacker modifies APK AND rewrites release-manifest.json with the new APK digest.
+      {
+        const outDir = path.join(sandbox, "case-3-midbuild-rewrite");
+        buildRelease({ target: "all", outDir, runNsh, buildWebFn, quiet: true });
+
+        const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+        const webPrefetchPath = path.join(
+          outDir,
+          "web",
+          "koe",
+          "nsh-prefetch.0123456789.js",
+        );
+        const origPrefetch = fs.readFileSync(webPrefetchPath, "utf8");
+
+        assert.throws(
+          () =>
+            buildRelease({
+              target: "web",
+              outDir,
+              runNsh,
+              buildWebFn: (opts) => {
+                const built = buildWebFn(opts);
+                fs.writeFileSync(
+                  path.join(built.siteDir, "nsh-prefetch.0123456789.js"),
+                  'export const tag = "new-web";\n',
+                  "utf8",
+                );
+                // Tamper APK AND rewrite release-manifest.json with the tampered APK's new digest!
+                const apkPath = path.join(outDir, "android", "koe.apk");
+                fs.appendFileSync(apkPath, "EVIL_REWRITTEN");
+                const newDigest = computeArtifactDigest(apkPath);
+                const rewritten = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+                rewritten.artifacts.android.sizeBytes = newDigest.sizeBytes;
+                rewritten.artifacts.android.sha256 = newDigest.sha256;
+                fs.writeFileSync(
+                  manifestPath,
+                  `${JSON.stringify(rewritten, null, 2)}\n`,
+                  "utf8",
+                );
+                return built;
+              },
+              quiet: true,
+            }),
+          /was modified during publish preparation/i,
+        );
+
+        // Must refuse to publish new web build or accept tampered manifest.
+        assert.equal(fs.readFileSync(webPrefetchPath, "utf8"), origPrefetch);
+        assert.deepEqual(
+          fs
+            .readdirSync(outDir)
+            .filter((n) => n.startsWith(".koe-release-ready") || n.startsWith(".koe-release-backup")),
+          [],
+        );
+      }
+
+      // Scenario 4: Fresh build where an external release-manifest.json appears mid-build -> rejected!
+      {
+        const outDir = path.join(sandbox, "case-4-appeared-midbuild");
+        assert.throws(
+          () =>
+            buildRelease({
+              target: "web",
+              outDir,
+              runNsh,
+              buildWebFn: (opts) => {
+                const built = buildWebFn(opts);
+                fs.mkdirSync(outDir, { recursive: true });
+                fs.writeFileSync(
+                  path.join(outDir, MANAGED_RELEASE_MARKER_FILE),
+                  createManagedMarkerContent({
+                    scope: "root",
+                    appId: KOE_APP_ID,
+                    version: NSH_CONFIG.version,
+                    build: NSH_CONFIG.build,
+                  }),
+                  "utf8",
+                );
+                fs.writeFileSync(
+                  path.join(outDir, RELEASE_MANIFEST_FILE),
+                  "{}\n",
+                  "utf8",
+                );
+                return built;
+              },
+              quiet: true,
+            }),
+          /appeared unexpectedly/i,
+        );
+      }
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});

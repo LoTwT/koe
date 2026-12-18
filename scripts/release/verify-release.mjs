@@ -267,34 +267,95 @@ export function parseAapt2Badging(output) {
 }
 
 /**
+ * Pre-flight artifact containment + full tree safety scan + deterministic digest.
+ * Always runs BEFORE invoking any platform tool (`plutil`, `codesign`, `aapt2`)
+ * or `verifyWebDir()`, so an escaping symlink inside an artifact can never be
+ * read by external tools or verifiers.
+ *
+ * @param {string} releaseDir
+ * @param {"macos" | "android" | "web"} target
+ * @param {"file" | "directory"} expectedKind
+ * @param {Map<string, ReturnType<typeof computeArtifactDigest>> | undefined} digestCache
+ */
+function inspectAndDigestTargetArtifact(
+  releaseDir,
+  target,
+  expectedKind,
+  digestCache,
+) {
+  const relPath = TARGET_ARTIFACT_REL_PATHS[target];
+  const contained = resolveContainedNoSymlinkPath(releaseDir, relPath);
+  if (!contained.ok) {
+    return {
+      ok: false,
+      error: `[${target}] Missing or invalid artifact path (${contained.code}): ${contained.reason}`,
+    };
+  }
+  if (expectedKind === "directory" && !contained.stat.isDirectory()) {
+    return {
+      ok: false,
+      error: `[${target}] Expected real directory for ${contained.fullPath}`,
+    };
+  }
+  if (expectedKind === "file" && !contained.stat.isFile()) {
+    return {
+      ok: false,
+      error: `[${target}] Expected regular file for ${contained.fullPath}`,
+    };
+  }
+
+  let digest = digestCache?.get(relPath) ?? null;
+  if (digest === null) {
+    try {
+      digest = computeArtifactDigest(contained.fullPath, {
+        rootDir: releaseDir,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        error: `[${target}] Artifact tree safety/digest check failed for ${contained.fullPath}: ${err?.message ?? err}`,
+      };
+    }
+    digestCache?.set(relPath, digest);
+  }
+
+  return {
+    ok: true,
+    fullPath: contained.fullPath,
+    stat: contained.stat,
+    digest,
+  };
+}
+
+/**
  * Verify macOS `.app` bundle structure, `Info.plist`, executable binary, and `codesign`.
  *
  * @param {string} releaseDir
- * @param {{ nshConfig: ReturnType<typeof readNshConfig>; execCmd?: typeof defaultExecCmd }} options
+ * @param {{
+ *   nshConfig: ReturnType<typeof readNshConfig>;
+ *   execCmd?: typeof defaultExecCmd;
+ *   digestCache?: Map<string, ReturnType<typeof computeArtifactDigest>>;
+ * }} options
  */
 export function verifyMacosRelease(releaseDir, options) {
-  const { nshConfig, execCmd = defaultExecCmd } = options;
+  const { nshConfig, execCmd = defaultExecCmd, digestCache } = options;
   const errors = [];
-  const containedApp = resolveContainedNoSymlinkPath(
+  const inspected = inspectAndDigestTargetArtifact(
     releaseDir,
-    TARGET_ARTIFACT_REL_PATHS.macos,
+    "macos",
+    "directory",
+    digestCache,
   );
-  if (!containedApp.ok) {
+  if (!inspected.ok) {
     return {
       ok: false,
-      errors: [`[macos] Invalid macOS app bundle path: ${containedApp.reason}`],
-      summary: null,
-    };
-  }
-  if (!containedApp.stat.isDirectory()) {
-    return {
-      ok: false,
-      errors: [`[macos] Expected real directory for ${containedApp.fullPath}`],
+      errors: [inspected.error],
       summary: null,
     };
   }
 
-  const appPath = containedApp.fullPath;
+  const appPath = inspected.fullPath;
+  const { sizeBytes, fileCount } = inspected.digest;
   const contentsCheck = resolveContainedNoSymlinkPath(appPath, "Contents");
   if (!contentsCheck.ok || !contentsCheck.stat.isDirectory()) {
     errors.push(
@@ -448,18 +509,6 @@ export function verifyMacosRelease(releaseDir, options) {
     codesignOk = true;
   }
 
-  let sizeBytes = 0;
-  let fileCount = 0;
-  try {
-    const digest = computeArtifactDigest(appPath, { rootDir: releaseDir });
-    sizeBytes = digest.sizeBytes;
-    fileCount = digest.fileCount;
-  } catch (err) {
-    errors.push(
-      `[macos] Failed to traverse app bundle ${appPath}: ${err?.message ?? err}`,
-    );
-  }
-
   return {
     ok: errors.length === 0,
     errors,
@@ -485,6 +534,7 @@ export function verifyMacosRelease(releaseDir, options) {
  *   execCmd?: typeof defaultExecCmd;
  *   env?: NodeJS.ProcessEnv;
  *   aapt2Bin?: string;
+ *   digestCache?: Map<string, ReturnType<typeof computeArtifactDigest>>;
  * }} options
  */
 export function verifyAndroidRelease(releaseDir, options) {
@@ -493,30 +543,24 @@ export function verifyAndroidRelease(releaseDir, options) {
     execCmd = defaultExecCmd,
     env = process.env,
     aapt2Bin,
+    digestCache,
   } = options;
   const errors = [];
-  const containedApk = resolveContainedNoSymlinkPath(
+  const inspected = inspectAndDigestTargetArtifact(
     releaseDir,
-    TARGET_ARTIFACT_REL_PATHS.android,
+    "android",
+    "file",
+    digestCache,
   );
-  if (!containedApk.ok) {
+  if (!inspected.ok) {
     return {
       ok: false,
-      errors: [`[android] Missing or invalid APK: ${containedApk.reason}`],
+      errors: [inspected.error],
       summary: null,
     };
   }
-  if (!containedApk.stat.isFile()) {
-    return {
-      ok: false,
-      errors: [
-        `[android] Missing or invalid APK (not-a-regular-file): ${containedApk.fullPath}`,
-      ],
-      summary: null,
-    };
-  }
-  const apkPath = containedApk.fullPath;
-  if (containedApk.stat.size <= 0) {
+  const apkPath = inspected.fullPath;
+  if (inspected.digest.sizeBytes <= 0) {
     return {
       ok: false,
       errors: [`[android] APK file is empty (0 bytes): ${apkPath}`],
@@ -603,7 +647,7 @@ export function verifyAndroidRelease(releaseDir, options) {
     errors,
     summary: {
       apkPath,
-      sizeBytes: containedApk.stat.size,
+      sizeBytes: inspected.digest.sizeBytes,
       aapt2Bin: resolvedAapt2,
       packageName: badging.packageName,
       versionName: badging.versionName,
@@ -616,44 +660,35 @@ export function verifyAndroidRelease(releaseDir, options) {
 }
 
 /**
- * Verify Web PWA output by delegating to `scripts/web/verify-web.mjs`.
+ * Verify Web PWA output by delegating to `scripts/web/verify-web.mjs`
+ * ONLY after verifying full path containment and symlink safety across the entire tree.
  *
  * @param {string} releaseDir
+ * @param {{
+ *   digestCache?: Map<string, ReturnType<typeof computeArtifactDigest>>;
+ *   verifyWebDirFn?: typeof verifyWebDir;
+ * }} [options]
  */
-export function verifyWebRelease(releaseDir) {
-  const containedSite = resolveContainedNoSymlinkPath(
+export function verifyWebRelease(releaseDir, options = {}) {
+  const { digestCache, verifyWebDirFn = verifyWebDir } = options;
+  const inspected = inspectAndDigestTargetArtifact(
     releaseDir,
-    TARGET_ARTIFACT_REL_PATHS.web,
+    "web",
+    "directory",
+    digestCache,
   );
-  if (!containedSite.ok) {
+  if (!inspected.ok) {
     return {
       ok: false,
-      errors: [`[web] Invalid Web PWA directory path: ${containedSite.reason}`],
+      errors: [inspected.error],
       summary: null,
     };
   }
-  if (!containedSite.stat.isDirectory()) {
-    return {
-      ok: false,
-      errors: [`[web] Expected real directory for ${containedSite.fullPath}`],
-      summary: null,
-    };
-  }
-  const siteDir = containedSite.fullPath;
 
-  const webRes = verifyWebDir(siteDir);
+  const siteDir = inspected.fullPath;
+  const { sizeBytes, fileCount } = inspected.digest;
+  const webRes = verifyWebDirFn(siteDir);
   const errors = webRes.errors.map((e) => `[web] ${e}`);
-  let sizeBytes = 0;
-  let fileCount = 0;
-  try {
-    const digest = computeArtifactDigest(siteDir, { rootDir: releaseDir });
-    sizeBytes = digest.sizeBytes;
-    fileCount = digest.fileCount;
-  } catch (err) {
-    errors.push(
-      `[web] Failed to traverse Web PWA directory ${siteDir}: ${err?.message ?? err}`,
-    );
-  }
   return {
     ok: errors.length === 0,
     errors,
@@ -676,7 +711,7 @@ export function verifyWebRelease(releaseDir) {
  * @param {{ targets: string[]; nshConfig: ReturnType<typeof readNshConfig> }} options
  */
 export function verifyReleaseManifest(releaseDir, options) {
-  const { targets, nshConfig } = options;
+  const { targets, nshConfig, digestCache } = options;
   const manifestPath = path.join(releaseDir, RELEASE_MANIFEST_FILE);
 
   const fileCheck = lstatRegularFile(manifestPath);
@@ -831,16 +866,19 @@ export function verifyReleaseManifest(releaseDir, options) {
       continue;
     }
 
-    let digest;
-    try {
-      digest = computeArtifactDigest(contained.fullPath, {
-        rootDir: resolvedReleaseDir,
-      });
-    } catch (err) {
-      errors.push(
-        `[manifest] failed to digest artifact "${targetKey}" (${entry.path}): ${err?.message ?? err}`,
-      );
-      continue;
+    let digest = digestCache?.get(entry.path) ?? null;
+    if (digest === null) {
+      try {
+        digest = computeArtifactDigest(contained.fullPath, {
+          rootDir: resolvedReleaseDir,
+        });
+      } catch (err) {
+        errors.push(
+          `[manifest] failed to digest artifact "${targetKey}" (${entry.path}): ${err?.message ?? err}`,
+        );
+        continue;
+      }
+      digestCache?.set(entry.path, digest);
     }
 
     if (entry.kind !== undefined && entry.kind !== digest.kind) {
@@ -942,11 +980,14 @@ export function verifyRelease(releaseDir, options = {}) {
     manifestVerified: false,
   };
 
+  const digestCache = new Map();
+
   for (const target of targets) {
     if (target === "macos") {
       const res = verifyMacosRelease(resolvedDir, {
         nshConfig,
         execCmd: options.execCmd,
+        digestCache,
       });
       errors.push(...res.errors);
       summary.macos = res.summary;
@@ -956,11 +997,15 @@ export function verifyRelease(releaseDir, options = {}) {
         execCmd: options.execCmd,
         env: options.env,
         aapt2Bin: options.aapt2Bin,
+        digestCache,
       });
       errors.push(...res.errors);
       summary.android = res.summary;
     } else if (target === "web") {
-      const res = verifyWebRelease(resolvedDir);
+      const res = verifyWebRelease(resolvedDir, {
+        digestCache,
+        verifyWebDirFn: options.verifyWebDirFn,
+      });
       errors.push(...res.errors);
       summary.web = res.summary;
     }
@@ -969,6 +1014,7 @@ export function verifyRelease(releaseDir, options = {}) {
   const manifestRes = verifyReleaseManifest(resolvedDir, {
     targets,
     nshConfig,
+    digestCache,
   });
   errors.push(...manifestRes.errors);
   summary.manifestVerified = manifestRes.present && manifestRes.ok;
