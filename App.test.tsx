@@ -189,7 +189,7 @@ test("Responsive desktop shell (>=900px) renders 248px sidebar + workspace and s
   expect(app.shows("id:desktop-sidebar")).toBe(false);
 });
 
-test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders label upcoming PRs honestly", async () => {
+test("Regression R8 & R9: settings drawer rejects CDN sync node, JA slot renders live PR-5 workspace, and EN placeholder labels PR-7 honestly", async () => {
   const app = await open("./App.tsx", {
     width: 390,
     height: 844,
@@ -202,10 +202,13 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
     },
   });
 
-  // R9: JA placeholder clearly labels upcoming PR-5 without overpromising audio controls.
+  // PR-5 JA slot is now wired: 5x10 chart, positive lit count, and 5-sound quick quiz CTA render live.
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.shows("id:ja-start-quiz-btn")).toBe(true);
   const jaText = app.texts().join(" ");
-  expect(jaText).toContain("PR-5");
-  expect(jaText).not.toContain("日语工作台就绪");
+  expect(jaText).toContain("46 平假名清音图鉴");
+  expect(jaText).toContain("开始 1 分钟 5 音快刷");
+  expect(jaText).not.toContain("待接入");
 
   await app.press("id:channel-tab-en");
   const enText = app.texts().join(" ");
@@ -224,4 +227,18 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
     "同步节点仅允许 https://koe-api.eruoo.dev",
   );
   expect(app.requests()).toHaveLength(0);
+});
+
+test("App shell smoke test: desktop JA slot renders isolated sidebar extra and dual-column studio", async () => {
+  const app = await open("./App.tsx", {
+    width: 1180,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  expect(app.shows("id:desktop-sidebar")).toBe(true);
+  expect(app.shows("id:ja-sidebar-extra")).toBe(true);
+  expect(app.shows("id:ja-desktop-studio")).toBe(true);
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
 });
