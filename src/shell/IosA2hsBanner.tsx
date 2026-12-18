@@ -27,12 +27,17 @@ interface GlobalWebLike {
   };
 }
 
+const NON_SAFARI_IOS_UA_PATTERN =
+  /(?:CriOS|FxiOS|EdgiOS|OPiOS|OPT\/|YaBrowser|DuckDuckGo|MicroMessenger|Weibo|QQ\/|MQQBrowser|Line\/|FBAN|FBAV|FBIOS|Instagram|Twitter|TikTok|BytedanceWebview|DingTalk|AlipayClient|UCBrowser|Quark|baiduboxapp|GSA\/)/i;
+
 /**
  * Pure, runtime-safe detector for iOS / iPadOS Safari running in a non-standalone
  * browser tab (where Safari ITP 7-day storage eviction applies).
  *
- * Safely returns `false` in QuickJS, macOS desktop, Android, standalone PWA, or
- * any environment without `navigator` without ever throwing.
+ * Strictly excludes non-Safari iOS browsers (CriOS, FxiOS, EdgiOS, OPiOS, etc.),
+ * in-app WebViews (MicroMessenger, Weibo, QQ, Line, FBAN/FBAV, Instagram, etc.),
+ * QuickJS, macOS desktop, Android, standalone PWA, or any environment without
+ * `navigator` without ever throwing.
  */
 export function detectIosNonStandaloneWeb(env?: IosA2hsDetectionEnv): boolean {
   try {
@@ -90,6 +95,12 @@ export function detectIosNonStandaloneWeb(env?: IosA2hsDetectionEnv): boolean {
     const isIpadOsDesktop =
       (platform === "MacIntel" || /Macintosh/i.test(ua)) && maxTouchPoints > 1;
     if (!isIosUa && !isIpadOsDesktop) {
+      return false;
+    }
+
+    // R5: Strictly require Safari browser token and exclude non-Safari iOS
+    // browsers and in-app WebViews.
+    if (!/Safari\//i.test(ua) || NON_SAFARI_IOS_UA_PATTERN.test(ua)) {
       return false;
     }
 
@@ -204,7 +215,7 @@ export function IosA2hsBanner(props: IosA2hsBannerProps) {
                 color: theme().surface.textSecondary,
               }}
             >
-              轻点 Safari「分享 → 添加到主屏幕」，可豁免 7 天存储清理并保持离线数据与锁屏播放稳定。
+              轻点 Safari「分享 → 添加到主屏幕」，可豁免 Safari 7 天存储清理，让本地离线数据与练习记录更稳妥。
             </Text>
           </View>
 

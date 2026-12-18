@@ -190,8 +190,8 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       selectedId.set(next.selectedSegmentId);
     }
   });
-  // R2: Hydrate once on cold start; responsive remounts reuse hydrated store.
-  void store.ensureHydrated();
+  // R2 / R4: Hydrate once on cold start without ever emitting unhandled rejections.
+  void store.ensureHydrated().catch(() => undefined);
 
   // Desktop-EN keyboard shortcuts strictly scoped to active desktop EN workspace.
   // Automatically unbound when settings drawer is open, viewport < 900px,

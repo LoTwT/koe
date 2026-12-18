@@ -59,7 +59,9 @@ export function EnVaultView(props: EnVaultViewProps) {
     }
     store.stopVaultPlayback();
     store.clearVaultPlaybackNotice();
-    store.clearVocabNotice();
+    if (state().vocabLoadError === null) {
+      store.clearVocabNotice();
+    }
     selectedEntityId.set(null);
     lastFeedback.set(null);
     filter.set(nextFilter);
@@ -78,21 +80,33 @@ export function EnVaultView(props: EnVaultViewProps) {
       store.stopVaultPlayback();
     }
     store.clearVaultPlaybackNotice();
-    store.clearVocabNotice();
+    if (state().vocabLoadError === null) {
+      store.clearVocabNotice();
+    }
     lastFeedback.set(null);
     selectedEntityId.set(entityId);
   };
 
   const handlePlayContext = (entityId: string): void => {
-    store.clearVocabNotice();
+    if (state().vocabLoadError === null) {
+      store.clearVocabNotice();
+    }
     void store.playVocabContext(entityId);
+  };
+
+  const handleRetryLoad = (): void => {
+    lastFeedback.set(null);
+    void store.refreshVocabCount();
+    if (!state().hydrated) {
+      void store.ensureHydrated().catch(() => undefined);
+    }
   };
 
   const handleReview = async (
     entry: EnVaultEntry,
     rating: EnReviewRating,
   ): Promise<void> => {
-    if (state().reviewingEntityId === entry.entityId) {
+    if (entry.state.archived || state().reviewingEntityId === entry.entityId) {
       return;
     }
     lastFeedback.set(null);
@@ -252,7 +266,12 @@ export function EnVaultView(props: EnVaultViewProps) {
             color: theme().surface.text,
           }}
         >
-          {() => `已收藏 ${activeCount()} 词 · 可随时回听`}
+          {() =>
+            state().vocabLoadError !== null &&
+            Object.keys(state().vocabStates).length === 0
+              ? "本地词库读取受阻 · 请重试"
+              : `已收藏 ${activeCount()} 词 · 可随时回听`
+          }
         </Text>
         <Text
           style={{
@@ -415,6 +434,65 @@ export function EnVaultView(props: EnVaultViewProps) {
           const currentSelected = selectedEntityId();
 
           if (list.length === 0) {
+            if (s.vocabLoadError !== null) {
+              return (
+                <View
+                  testID="en-vault-load-error"
+                  style={{
+                    padding: t.spacing[5],
+                    borderRadius: t.radius.lg,
+                    backgroundColor: t.surface.surface,
+                    borderWidth: 1,
+                    borderColor: t.semantic.learningBorder,
+                    gap: t.spacing[3],
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: 600,
+                      color: t.surface.text,
+                    }}
+                  >
+                    暂时无法读取本地词库
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      lineHeight: 19,
+                      color: t.surface.textSecondary,
+                    }}
+                  >
+                    {s.vocabLoadError}
+                  </Text>
+                  <View
+                    testID="en-vault-retry-load-btn"
+                    role="button"
+                    accessibilityLabel="重新读取本地词库"
+                    onPress={handleRetryLoad}
+                    style={{
+                      alignSelf: "flex-start",
+                      height: 36,
+                      paddingHorizontal: t.spacing[4],
+                      borderRadius: t.radius.md,
+                      backgroundColor: t.channel.accentFill,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: t.channel.accentOn,
+                      }}
+                    >
+                      重新读取词库
+                    </Text>
+                  </View>
+                </View>
+              );
+            }
             return (
               <View
                 testID="en-vault-empty"
@@ -613,65 +691,83 @@ export function EnVaultView(props: EnVaultViewProps) {
                       gap: t.spacing[3],
                     }}
                   >
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        color: t.surface.textMuted,
-                      }}
-                    >
-                      按此刻的熟悉感温和记录（用于安排下次建议回听间隔）
-                    </Text>
-
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        flexWrap: "wrap",
-                        gap: t.spacing[2],
-                      }}
-                    >
-                      {REVIEW_RATING_BUTTONS.map((btn) => (
-                        <View
-                          testID={btn.testID}
-                          role="button"
-                          accessibilityLabel={btn.label}
-                          accessibilityState={{ disabled: isBusy }}
-                          onPress={() => void handleReview(entry, btn.rating)}
+                    <If
+                      when={!entry.state.archived}
+                      else={
+                        <Text
+                          testID={`en-vault-archived-hint-${entry.entityId}`}
                           style={{
-                            flex: 1,
-                            minWidth: 74,
-                            height: 38,
-                            paddingHorizontal: t.spacing[2],
-                            borderRadius: t.radius.md,
-                            borderWidth: 1,
-                            borderColor:
-                              btn.rating === "good" || btn.rating === "easy"
-                                ? t.channel.accentBorder
-                                : t.surface.borderStrong,
-                            backgroundColor: isBusy
-                              ? t.surface.fill
-                              : btn.rating === "good" || btn.rating === "easy"
-                                ? t.channel.accentSoft
-                                : t.surface.bg,
-                            alignItems: "center",
-                            justifyContent: "center",
+                            fontSize: 12,
+                            lineHeight: 18,
+                            color: t.surface.textMuted,
                           }}
                         >
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 600,
-                              color: isBusy
-                                ? t.surface.textMuted
-                                : btn.rating === "good" || btn.rating === "easy"
-                                  ? t.channel.accent
-                                  : t.surface.text,
-                            }}
-                          >
-                            {btn.label}
-                          </Text>
+                          该词条已归档，恢复到活跃词库后可继续温和回听与记录。
+                        </Text>
+                      }
+                    >
+                      <View style={{ gap: t.spacing[2] }}>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: t.surface.textMuted,
+                          }}
+                        >
+                          按此刻的熟悉感温和记录（用于安排下次建议回听间隔）
+                        </Text>
+
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            gap: t.spacing[2],
+                          }}
+                        >
+                          {REVIEW_RATING_BUTTONS.map((btn) => (
+                            <View
+                              testID={btn.testID}
+                              role="button"
+                              accessibilityLabel={btn.label}
+                              accessibilityState={{ disabled: isBusy }}
+                              onPress={() => void handleReview(entry, btn.rating)}
+                              style={{
+                                flex: 1,
+                                minWidth: 74,
+                                height: 38,
+                                paddingHorizontal: t.spacing[2],
+                                borderRadius: t.radius.md,
+                                borderWidth: 1,
+                                borderColor:
+                                  btn.rating === "good" || btn.rating === "easy"
+                                    ? t.channel.accentBorder
+                                    : t.surface.borderStrong,
+                                backgroundColor: isBusy
+                                  ? t.surface.fill
+                                  : btn.rating === "good" || btn.rating === "easy"
+                                    ? t.channel.accentSoft
+                                    : t.surface.bg,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  color: isBusy
+                                    ? t.surface.textMuted
+                                    : btn.rating === "good" || btn.rating === "easy"
+                                      ? t.channel.accent
+                                      : t.surface.text,
+                                }}
+                              >
+                                {btn.label}
+                              </Text>
+                            </View>
+                          ))}
                         </View>
-                      ))}
-                    </View>
+                      </View>
+                    </If>
 
                     <View
                       style={{

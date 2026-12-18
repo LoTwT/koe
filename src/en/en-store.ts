@@ -193,6 +193,7 @@ export interface EnStoreState {
   readonly vocabStates: Readonly<Record<string, EnVocabState>>;
   readonly vocabCount: number;
   readonly vocabNotice: string | null;
+  readonly vocabLoadError: string | null;
   readonly collectingEntityId: string | null;
   readonly reviewingEntityId: string | null;
   readonly vaultPlaybackEntityId: string | null;
@@ -210,6 +211,11 @@ export interface EnStoreOptions {
   readonly seedLoader?: EnSeedLoader;
   readonly manifestPath?: string;
   readonly now?: () => number;
+  /** Optional monotonic wall-clock for playback timers (defaults to `Date.now`). */
+  readonly playbackNow?: () => number;
+  /** Optional timer hooks for deterministic tests (defaults to `setTimeout` / `clearTimeout`). */
+  readonly setTimer?: (callback: () => void, ms: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
 }
 
 export interface EnPlaybackErrorEvent {
@@ -576,6 +582,9 @@ export class EnStore {
   readonly seedLoader: EnSeedLoader;
   private readonly syncClient?: SyncClient;
   private readonly now: () => number;
+  private readonly playbackNow: () => number;
+  private readonly setTimer: (callback: () => void, ms: number) => unknown;
+  private readonly clearTimer: (handle: unknown) => void;
 
   private state: EnStoreState;
   private readonly listeners = new Set<(state: EnStoreState) => void>();
@@ -617,6 +626,10 @@ export class EnStore {
   private nextVaultPlayRequestToken = 0;
   private activeVaultPlayRequestToken = 0;
   private vaultPlaybackEndSec: number | null = null;
+  private vaultStopTimerHandle: unknown = null;
+  private vaultAnchorMediaSec: number | null = null;
+  private vaultAnchorWallMs: number | null = null;
+  private vaultPlaybackConfirmedPlaying = false;
   /**
    * Tracks the highest remote manifest commit sequence applied to this Store (R9.1).
    * Kept distinct from local `hydrate()` reads so a later-started local hydrate
@@ -631,6 +644,13 @@ export class EnStore {
     this.voicePlayer = options.voicePlayer;
     this.syncClient = options.syncClient;
     this.now = options.now ?? (() => Date.now());
+    this.playbackNow = options.playbackNow ?? (() => Date.now());
+    this.setTimer =
+      options.setTimer ?? ((cb, ms) => globalThis.setTimeout(cb, ms));
+    this.clearTimer =
+      options.clearTimer ??
+      ((handle) =>
+        globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.seedLoader =
       options.seedLoader ??
       createEnSeedLoader({
@@ -665,6 +685,7 @@ export class EnStore {
       vocabStates: {},
       vocabCount: 0,
       vocabNotice: null,
+      vocabLoadError: null,
       collectingEntityId: null,
       reviewingEntityId: null,
       vaultPlaybackEntityId: null,
@@ -799,6 +820,83 @@ export class EnStore {
     return s === "playing" || s === "loading" || s === "paused";
   }
 
+  private clearVaultStopTimer(): void {
+    if (this.vaultStopTimerHandle !== null) {
+      const handle = this.vaultStopTimerHandle;
+      this.vaultStopTimerHandle = null;
+      try {
+        this.clearTimer(handle);
+      } catch {
+        // Ignore timer teardown errors.
+      }
+    }
+  }
+
+  private estimateVaultMediaSec(): number {
+    if (
+      !this.vaultPlaybackConfirmedPlaying ||
+      this.vaultAnchorMediaSec === null ||
+      this.vaultAnchorWallMs === null
+    ) {
+      return this.vaultAnchorMediaSec ?? this.state.currentTimeSec;
+    }
+    const elapsedWallSec = Math.max(
+      0,
+      (this.playbackNow() - this.vaultAnchorWallMs) / 1000,
+    );
+    return this.vaultAnchorMediaSec + elapsedWallSec * this.state.playbackRate;
+  }
+
+  private scheduleVaultSentenceStopTimer(
+    mediaSec: number,
+    requestToken: number,
+    playToken: number,
+    capturedSessionEpoch: number,
+  ): void {
+    this.clearVaultStopTimer();
+    if (
+      this.disposed ||
+      this.state.stage !== "vault" ||
+      this.vaultPlaybackEndSec === null ||
+      !this.vaultPlaybackConfirmedPlaying ||
+      this.activeVaultPlayRequestToken !== requestToken ||
+      this.activeOwnedPlayToken !== playToken ||
+      this.sessionEpoch !== capturedSessionEpoch
+    ) {
+      return;
+    }
+
+    this.vaultAnchorMediaSec = mediaSec;
+    this.vaultAnchorWallMs = this.playbackNow();
+
+    const remainingMediaSec = this.vaultPlaybackEndSec - mediaSec;
+    if (remainingMediaSec <= 0) {
+      this.stopVaultPlayback();
+      return;
+    }
+
+    const rate =
+      Number.isFinite(this.state.playbackRate) && this.state.playbackRate > 0
+        ? this.state.playbackRate
+        : 1.0;
+    const delayMs = Math.max(1, Math.ceil((remainingMediaSec / rate) * 1000));
+
+    this.vaultStopTimerHandle = this.setTimer(() => {
+      this.vaultStopTimerHandle = null;
+      if (
+        this.disposed ||
+        this.state.stage !== "vault" ||
+        this.activeVaultPlayRequestToken !== requestToken ||
+        this.activeOwnedPlayToken !== playToken ||
+        this.sessionEpoch !== capturedSessionEpoch ||
+        !this.isOwnedPlaybackActive(this.voicePlayer.src)
+      ) {
+        return;
+      }
+      this.stopVaultPlayback();
+    }, delayMs);
+  }
+
   /**
    * Stops playback ONLY if EN currently owns the active `VoicePlayer` source,
    * and restores the shared player's default `1.0x` rate afterward so EN `0.85x`
@@ -807,6 +905,11 @@ export class EnStore {
    * is touched.
    */
   stopOwnedPlayback(): void {
+    this.clearVaultStopTimer();
+    this.vaultPlaybackConfirmedPlaying = false;
+    this.vaultAnchorMediaSec = null;
+    this.vaultAnchorWallMs = null;
+
     const ownedSrc = this.ownedPlaybackSrc;
     const hadOwnership =
       this.activeOwnedPlayToken !== null && ownedSrc !== null;
@@ -830,11 +933,24 @@ export class EnStore {
         }
         if (
           this.state.stage === "vault" &&
-          this.vaultPlaybackEndSec !== null &&
-          event.currentTime >= this.vaultPlaybackEndSec
+          this.vaultPlaybackEndSec !== null
         ) {
-          this.stopVaultPlayback();
-          return;
+          if (event.currentTime >= this.vaultPlaybackEndSec) {
+            this.stopVaultPlayback();
+            return;
+          }
+          if (
+            this.vaultPlaybackConfirmedPlaying &&
+            this.activeOwnedPlayToken !== null &&
+            this.ownedPlaybackSessionEpoch !== null
+          ) {
+            this.scheduleVaultSentenceStopTimer(
+              Math.max(0, event.currentTime),
+              this.activeVaultPlayRequestToken,
+              this.activeOwnedPlayToken,
+              this.ownedPlaybackSessionEpoch,
+            );
+          }
         }
         const nextDuration =
           Number.isFinite(event.duration) && event.duration > 0
@@ -890,6 +1006,10 @@ export class EnStore {
         if (ownedToken !== null) {
           this.emitOwnedPlaybackError(ownedToken, ownedSrc, currentStage);
         }
+        this.clearVaultStopTimer();
+        this.vaultPlaybackConfirmedPlaying = false;
+        this.vaultAnchorMediaSec = null;
+        this.vaultAnchorWallMs = null;
         this.activeOwnedPlayToken = null;
         this.ownedPlaybackSessionEpoch = null;
         this.ownedPlaybackSrc = null;
@@ -956,28 +1076,71 @@ export class EnStore {
     this.setState({ loadingSeedPack: true });
 
     try {
-      // R2.1: Read `en:blind_progress` through the same shared per-storage lock so
-      // a newly mounted Store automatically waits for any old Store's in-flight write.
-      // Vocab snapshots + outbox are read atomically inside `withOutboxLock` (following
-      // the strict `withOutboxLock -> withCardsLock` lock ordering invariant).
-      const vocabHydratePromise = this.readPersistedVocabProjectionQueued().then(
-        (projection) => {
-          // R3: Publish hydrated vocab projection immediately once storage read
-          // completes so UI & in-memory state reflect persisted entries even if
-          // `loadCatalog()` is still pending.
-          if (!this.disposed && projection.seq === this.vocabProjectionSeq) {
-            this.setState({
-              vocabStates: projection.vocabStates,
-              vocabCount: projection.vocabCount,
-            });
+      // R2.1 / R4: Isolate catalog, blind progress, and vocab projection reads
+      // so a transient storage failure never rejects ensureHydrated() unhandled,
+      // never overwrites existing projected vocab with empty state, and surfaces
+      // a clear retryable load error instead of pretending the vault is empty.
+      type HydrateVocabOutcome =
+        | {
+            readonly ok: true;
+            readonly vocabStates: Readonly<Record<string, EnVocabState>>;
+            readonly vocabCount: number;
+            readonly seq: number;
           }
-          return projection;
-        },
+        | {
+            readonly ok: false;
+            readonly code: string;
+            readonly message: string;
+          };
+
+      const vocabHydratePromise: Promise<HydrateVocabOutcome> =
+        this.readPersistedVocabProjectionQueued()
+          .then((projection): HydrateVocabOutcome => {
+            if (!this.disposed && projection.seq === this.vocabProjectionSeq) {
+              const clearPrevLoadNotice =
+                this.state.vocabLoadError !== null &&
+                this.state.vocabNotice === this.state.vocabLoadError;
+              this.setState({
+                vocabStates: projection.vocabStates,
+                vocabCount: projection.vocabCount,
+                vocabLoadError: null,
+                ...(clearPrevLoadNotice ? { vocabNotice: null } : {}),
+              });
+            }
+            return { ok: true, ...projection };
+          })
+          .catch((err): HydrateVocabOutcome => {
+            const code = extractErrorCode(err, "STORAGE_READ_ERROR");
+            const message = `读取本地待唤醒词库失败，已有本地数据未受影响，请稍后重试（${code}）`;
+            if (!this.disposed) {
+              this.setState({
+                vocabLoadError: message,
+                vocabNotice: message,
+              });
+            }
+            return { ok: false, code, message };
+          });
+
+      const catalogPromise = this.seedLoader
+        .loadCatalog()
+        .catch((): EnLoadedCatalog => ({
+          source: "builtin",
+          manifest: null,
+          segments: resolveBuiltinSegments(),
+          discardedCorruptCache: false,
+        }));
+
+      const progressPromise = readBlindProgressSerialized(this.storage).catch(
+        (): EnBlindProgressDocument => ({
+          schemaVersion: 1,
+          records: this.state.progressRecords,
+          lastSegmentId: this.state.selectedSegmentId || null,
+        }),
       );
 
-      const [catalog, progress, vocabProjection] = await Promise.all([
-        this.seedLoader.loadCatalog(),
-        readBlindProgressSerialized(this.storage),
+      const [catalog, progress, vocabOutcome] = await Promise.all([
+        catalogPromise,
+        progressPromise,
         vocabHydratePromise,
       ]);
 
@@ -985,10 +1148,12 @@ export class EnStore {
         return;
       }
 
-      // R3: Only apply hydrated vocab projection when no newer collectVocab() or
-      // refreshVocabCount() committed while `loadCatalog()` was still pending.
+      const vocabLoadedOk = vocabOutcome.ok;
+      // R3: Only apply hydrated vocab projection when read succeeded and no
+      // newer collectVocab() / reviewVocab() / refreshVocabCount() committed
+      // while `loadCatalog()` was still pending.
       const applyHydratedVocab =
-        vocabProjection.seq === this.vocabProjectionSeq;
+        vocabOutcome.ok && vocabOutcome.seq === this.vocabProjectionSeq;
       const mergedRecords: Readonly<Record<string, EnBlindSegmentRecord>> =
         this.progressMutationEpoch !== startProgressEpoch
           ? { ...progress.records, ...this.state.progressRecords }
@@ -999,12 +1164,13 @@ export class EnStore {
       // clear the active session — only finish non-catalog hydration fields.
       if (this.appliedRemoteCatalogSeq > startRemoteCatalogSeq) {
         this.setState({
-          hydrated: true,
+          ...(vocabLoadedOk ? { hydrated: true } : {}),
           progressRecords: mergedRecords,
           ...(applyHydratedVocab
             ? {
-                vocabStates: vocabProjection.vocabStates,
-                vocabCount: vocabProjection.vocabCount,
+                vocabStates: vocabOutcome.vocabStates,
+                vocabCount: vocabOutcome.vocabCount,
+                vocabLoadError: null,
               }
             : {}),
         });
@@ -1016,12 +1182,12 @@ export class EnStore {
         lastSegmentId: progress.lastSegmentId,
         ...(applyHydratedVocab
           ? {
-              vocabStates: vocabProjection.vocabStates,
-              vocabCount: vocabProjection.vocabCount,
+              vocabStates: vocabOutcome.vocabStates,
+              vocabCount: vocabOutcome.vocabCount,
             }
           : {}),
         preserveHomeSelection: this.sessionEpoch !== startSessionEpoch,
-        markHydrated: true,
+        markHydrated: vocabLoadedOk,
       });
     } finally {
       this.pendingCatalogOps = Math.max(0, this.pendingCatalogOps - 1);
@@ -1247,15 +1413,31 @@ export class EnStore {
     if (this.disposed) {
       return this.state.vocabCount;
     }
-    const projection = await this.readPersistedVocabProjectionQueued();
-    if (this.disposed) {
-      return this.state.vocabCount;
-    }
-    if (projection.seq === this.vocabProjectionSeq) {
-      this.setState({
-        vocabStates: projection.vocabStates,
-        vocabCount: projection.vocabCount,
-      });
+    try {
+      const projection = await this.readPersistedVocabProjectionQueued();
+      if (this.disposed) {
+        return this.state.vocabCount;
+      }
+      if (projection.seq === this.vocabProjectionSeq) {
+        const clearPrevLoadNotice =
+          this.state.vocabLoadError !== null &&
+          this.state.vocabNotice === this.state.vocabLoadError;
+        this.setState({
+          vocabStates: projection.vocabStates,
+          vocabCount: projection.vocabCount,
+          vocabLoadError: null,
+          ...(clearPrevLoadNotice ? { vocabNotice: null } : {}),
+        });
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        const code = extractErrorCode(err, "STORAGE_READ_ERROR");
+        const message = `读取本地待唤醒词库失败，已有本地数据未受影响，请稍后重试（${code}）`;
+        this.setState({
+          vocabLoadError: message,
+          vocabNotice: message,
+        });
+      }
     }
     return this.state.vocabCount;
   }
@@ -1370,6 +1552,7 @@ export class EnStore {
             this.setState({
               vocabStates: latestProjection.vocabStates,
               vocabCount: latestProjection.vocabCount,
+              vocabLoadError: null,
             });
           }
 
@@ -1602,10 +1785,12 @@ export class EnStore {
             this.setState({
               vocabStates: latestProjection.vocabStates,
               vocabCount: latestProjection.vocabCount,
+              vocabLoadError: null,
             });
           }
 
-          if (!Object.hasOwn(latestProjection.vocabStates, trimmedId)) {
+          const existingEntry = latestProjection.vocabStates[trimmedId];
+          if (!existingEntry) {
             const message = "待唤醒词库中未找到该词条，无法记录复习";
             this.setState({
               reviewingEntityId: null,
@@ -1615,6 +1800,20 @@ export class EnStore {
               ok: false,
               entityId: trimmedId,
               code: "VOCAB_NOT_FOUND",
+              message,
+            };
+          }
+
+          if (existingEntry.archived) {
+            const message = "该词条已归档，请先恢复到活跃词库后再记录复习";
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "VOCAB_ARCHIVED",
               message,
             };
           }
@@ -1813,6 +2012,7 @@ export class EnStore {
             this.setState({
               vocabStates: latestProjection.vocabStates,
               vocabCount: latestProjection.vocabCount,
+              vocabLoadError: null,
             });
           }
 
@@ -2005,11 +2205,11 @@ export class EnStore {
       loadingRevealAssets: false,
       activeBreakdown: null,
       activeWordTimings: null,
-      vocabNotice: null,
+      vocabNotice: this.state.vocabLoadError,
       vaultPlaybackEntityId: null,
       vaultPlaybackNotice: null,
     });
-    void this.refreshVocabCount().catch(() => undefined);
+    void this.refreshVocabCount();
   }
 
   closeVault(): void {
@@ -2110,6 +2310,15 @@ export class EnStore {
     this.activeVaultPlayRequestToken = requestToken;
     const capturedSessionEpoch = this.sessionEpoch;
 
+    // R3: Register active playback target & loading state synchronously BEFORE
+    // any async asset resolution so same-word re-click, switching words, or
+    // leaving vault cancels the in-flight load immediately.
+    this.setState({
+      vaultPlaybackEntityId: trimmedId,
+      vaultPlaybackNotice: null,
+      playbackState: "loading",
+    });
+
     const isStillValid = (): boolean =>
       !this.disposed &&
       this.activeVaultPlayRequestToken === requestToken &&
@@ -2167,6 +2376,7 @@ export class EnStore {
     if (!segment.audioUrl) {
       const message =
         "当前为离线内置段（音频尚未同步），可阅读原句语境并在静音环境中完成复习。";
+      this.activeVaultPlayRequestToken = 0;
       this.setState({
         vaultPlaybackEntityId: null,
         playbackState: "idle",
@@ -2189,6 +2399,9 @@ export class EnStore {
     this.ownedPlaybackSessionEpoch = capturedSessionEpoch;
     this.ownedPlaybackSrc = audioUrl;
     this.vaultPlaybackEndSec = span.endSec;
+    this.vaultPlaybackConfirmedPlaying = false;
+    this.vaultAnchorMediaSec = span.startSec;
+    this.vaultAnchorWallMs = null;
 
     this.setState({
       vaultPlaybackEntityId: trimmedId,
@@ -2215,6 +2428,21 @@ export class EnStore {
           message: "播放已取消",
         };
       }
+      // R2: Arm deterministic sentence-end stop timer ONLY after `play()`
+      // resolves and confirmed `"playing"`, so pending startup never triggers
+      // premature stop and low-frequency progress never overruns the sentence.
+      const startMediaSec =
+        Number.isFinite(this.voicePlayer.currentTime) &&
+        this.voicePlayer.currentTime >= span.startSec
+          ? this.voicePlayer.currentTime
+          : span.startSec;
+      this.vaultPlaybackConfirmedPlaying = true;
+      this.scheduleVaultSentenceStopTimer(
+        startMediaSec,
+        requestToken,
+        myPlayToken,
+        capturedSessionEpoch,
+      );
       return {
         ok: true,
         entityId: trimmedId,
@@ -2240,6 +2468,11 @@ export class EnStore {
       const message =
         "音频暂时无法播放，仍可查看原句语境并在静音环境中完成复习。";
       this.emitOwnedPlaybackError(myPlayToken, audioUrl, this.state.stage);
+      this.clearVaultStopTimer();
+      this.vaultPlaybackConfirmedPlaying = false;
+      this.vaultAnchorMediaSec = null;
+      this.vaultAnchorWallMs = null;
+      this.activeVaultPlayRequestToken = 0;
       this.activeOwnedPlayToken = null;
       this.ownedPlaybackSessionEpoch = null;
       this.ownedPlaybackSrc = null;
@@ -2725,9 +2958,27 @@ export class EnStore {
    * playback never inherits EN's `0.85x` speed.
    */
   setPlaybackRate(rate: EnPlaybackRate): void {
+    const mediaSecBeforeRateChange =
+      this.state.stage === "vault" && this.vaultPlaybackConfirmedPlaying
+        ? this.estimateVaultMediaSec()
+        : null;
     this.setState({ playbackRate: rate });
     if (this.hasActiveSharedPlayerOwnership()) {
       this.voicePlayer.setRate(rate);
+      if (
+        mediaSecBeforeRateChange !== null &&
+        this.state.stage === "vault" &&
+        this.vaultPlaybackConfirmedPlaying &&
+        this.activeOwnedPlayToken !== null &&
+        this.ownedPlaybackSessionEpoch !== null
+      ) {
+        this.scheduleVaultSentenceStopTimer(
+          mediaSecBeforeRateChange,
+          this.activeVaultPlayRequestToken,
+          this.activeOwnedPlayToken,
+          this.ownedPlaybackSessionEpoch,
+        );
+      }
     }
   }
 

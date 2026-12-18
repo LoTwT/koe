@@ -54,7 +54,7 @@ export function AppShell(props: AppShellProps = {}) {
   const store = props.store ?? createShellStore();
   const iosA2hsEligible = resolveIosA2hsEligible(props);
 
-  void store.hydrate();
+  void store.hydrate().catch(() => undefined);
 
   if (ownsStore) {
     cleanup(() => {

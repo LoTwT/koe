@@ -38,8 +38,8 @@ export function EnSidebarExtra(props: EnSidebarExtraProps) {
   const unsub = store.subscribe((next) => {
     state.set(next);
   });
-  // R2: Avoid redundant storage reads when shared EnStore is already hydrated.
-  void store.ensureHydrated();
+  // R2 / R4: Avoid redundant storage reads and never emit unhandled rejections.
+  void store.ensureHydrated().catch(() => undefined);
 
   cleanup(() => {
     unsub();

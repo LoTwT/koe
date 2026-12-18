@@ -733,13 +733,19 @@ test("SUP-1 Vault UI integration on real App.tsx: entries from Home/Sidebar/Reve
   expect(afterReviewText).toContain("已记录「slices」");
   expect(afterReviewText).toContain("建议");
 
-  // Archive "slices" -> moves to Archived tab; restore brings it back
+  // Archive "slices" -> moves to Archived tab; R1: archived detail hides 4-tier rating buttons
   await app.press("id:en-vault-archive-btn");
   await app.waitUntil(() => app.texts().join(" ").includes("已收藏 1 词 · 可随时回听"));
   await app.press("id:en-vault-filter-archived");
   await app.waitFor("id:en-vault-item-en:vocab:slices");
   await app.press("id:en-vault-select-en:vocab:slices");
   await app.waitFor("id:en-vault-archive-btn");
+  expect(app.shows("id:en-vault-rate-again")).toBe(false);
+  expect(app.shows("id:en-vault-rate-hard")).toBe(false);
+  expect(app.shows("id:en-vault-rate-good")).toBe(false);
+  expect(app.shows("id:en-vault-rate-easy")).toBe(false);
+  expect(app.shows("id:en-vault-archived-hint-en:vocab:slices")).toBe(true);
+  expect(app.shows("id:en-vault-play-en:vocab:slices")).toBe(true);
   await app.press("id:en-vault-archive-btn");
   await app.waitUntil(() => app.texts().join(" ").includes("已收藏 2 词 · 可随时回听"));
 
@@ -752,4 +758,501 @@ test("SUP-1 Vault UI integration on real App.tsx: entries from Home/Sidebar/Reve
   await app.waitFor("id:en-home-view");
   await app.press("id:en-sidebar-vault-btn");
   await app.waitFor("id:en-vault-view");
+});
+
+test("Regression R1: concurrent archive-then-review rejects rating archived entry with VOCAB_ARCHIVED and never enqueues review", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const { factory } = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: factory });
+
+  const store = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient,
+    now: () => 1_766_300_000_000,
+  });
+
+  await store.hydrate();
+  const seg = EN_SEED_SCRIPTS[0]!;
+  await store.collectVocab({
+    word: "slices",
+    lemma: "slices",
+    clipId: seg.id,
+    gloss: "切分、拆成小块",
+    context: seg.sentences[0]!,
+  });
+
+  // Submit archive and review concurrently -> serialized queue commits archive first, then rejects review
+  const [archiveRes, reviewRes] = await Promise.all([
+    store.setVocabArchived("en:vocab:slices", true),
+    store.reviewVocab("en:vocab:slices", "good"),
+  ]);
+
+  expect(archiveRes.ok).toBe(true);
+  expect(reviewRes.ok).toBe(false);
+  if (!reviewRes.ok) {
+    expect(reviewRes.code).toBe("VOCAB_ARCHIVED");
+  }
+
+  const entry = store.getState().vocabStates["en:vocab:slices"]!;
+  expect(entry.archived).toBe(true);
+  expect(entry.card.reps).toBe(0);
+  expect(store.getState().vocabNotice).toContain("已归档");
+
+  const outbox = await storage.readOutbox();
+  expect(outbox).toHaveLength(2);
+  expect(outbox.map((e) => e.kind)).toEqual([
+    "en_vocab_collect",
+    "en_vocab_archive",
+  ]);
+
+  store.dispose();
+});
+
+test("Regression R2: vault sentence playback arms stop timer only after play() confirms and stops accurately at 0.85x between progress ticks without affecting JA", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0]!;
+  const tokensS1 = tokenizeWords(seg0.sentences[1]!);
+  // Build aligned timings where sentence 1 spans exactly 9.00s -> 13.72s
+  const words: EnWordTimingsFile["words"][number][] = [];
+  let idx = 0;
+  for (let s = 0; s < seg0.sentences.length; s += 1) {
+    const toks = tokenizeWords(seg0.sentences[s]!);
+    if (s === 1) {
+      const spanMs = 4_720;
+      for (let i = 0; i < toks.length; i += 1) {
+        const startMs = 9_000 + Math.floor((i * spanMs) / toks.length);
+        const endMs =
+          i === toks.length - 1
+            ? 13_720
+            : 9_000 + Math.floor(((i + 1) * spanMs) / toks.length);
+        words.push({
+          index: idx++,
+          word: toks[i]!,
+          startMs,
+          endMs: Math.max(startMs, endMs),
+          sentenceIndex: s,
+        });
+      }
+    } else {
+      const baseMs = s === 0 ? 0 : 14_500;
+      for (let i = 0; i < toks.length; i += 1) {
+        const startMs = baseMs + i * 200;
+        words.push({
+          index: idx++,
+          word: toks[i]!,
+          startMs,
+          endMs: startMs + 180,
+          sentenceIndex: s,
+        });
+      }
+    }
+  }
+  const timings0: EnWordTimingsFile = {
+    segmentId: seg0.id,
+    alignedOnFormat: "m4a",
+    audioDurationMs: seg0.estimatedDurationSec * 1000,
+    words,
+  };
+  expect(tokensS1.length).toBeGreaterThan(0);
+
+  const manifest: EnSeedPackManifest = {
+    version: EN_SEED_PACK_SCHEMA_VERSION,
+    generatedAt: "2026-12-18T00:00:00.000Z",
+    totalSegments: 1,
+    segments: [
+      {
+        id: seg0.id,
+        order: seg0.order,
+        tier: seg0.tier,
+        title: seg0.title,
+        topic: seg0.topic,
+        durationSec: seg0.estimatedDurationSec,
+        sentenceCount: seg0.sentences.length,
+        wordCount: words.length,
+        audioPath: "en/hash0/audio.m4a",
+        timingsPath: "en/hash0/word_timings.json",
+        breakdownPath: "en/hash0/breakdown.json",
+        waveformPath: "en/hash0/waveform.json",
+      },
+    ],
+  };
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+    [timingsCacheKey(seg0.id)]: JSON.stringify(
+      createCachedAssetEnvelope(timings0, {
+        manifestVersion: manifest.version,
+        assetPath: "en/hash0/word_timings.json",
+      }),
+    ),
+  });
+
+  // Virtual timer + deferred play() promise harness
+  let virtualClockMs = 1_000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { cb: () => void; at: number }>();
+  const advanceTimers = (deltaMs: number): void => {
+    virtualClockMs += deltaMs;
+    while (true) {
+      let earliestId: number | null = null;
+      let earliestAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.at <= virtualClockMs && entry.at < earliestAt) {
+          earliestAt = entry.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) {
+        break;
+      }
+      const due = timers.get(earliestId)!;
+      timers.delete(earliestId);
+      due.cb();
+    }
+  };
+
+  let resolveDeferredPlay: (() => void) | null = null;
+  let deferNextPlay = true;
+  const { factory: baseFactory, records } = createMockAudioFactory();
+  const deferredFactory = (
+    src: string,
+    opts?: AudioPlayerOptions | null,
+  ): AudioPlayerLike => {
+    const inner = baseFactory(src, opts);
+    if (!deferNextPlay) {
+      return inner;
+    }
+    deferNextPlay = false;
+    return {
+      on: inner.on.bind(inner) as AudioPlayerLike["on"],
+      async play(): Promise<void> {
+        await new Promise<void>((resolve) => {
+          resolveDeferredPlay = resolve;
+        });
+        await inner.play();
+      },
+      preload: () => inner.preload(),
+      pause: () => inner.pause(),
+      seek: (sec) => inner.seek(sec),
+      get volume() {
+        return inner.volume;
+      },
+      set volume(v) {
+        inner.volume = v;
+      },
+      get rate() {
+        return inner.rate;
+      },
+      set rate(r) {
+        inner.rate = r;
+      },
+      get loop() {
+        return inner.loop;
+      },
+      set loop(l) {
+        inner.loop = l;
+      },
+      get currentTime() {
+        return inner.currentTime;
+      },
+      get duration() {
+        return inner.duration;
+      },
+      get state() {
+        return inner.state;
+      },
+      dispose: () => inner.dispose(),
+    };
+  };
+
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const seedLoader = createEnSeedLoader({ storage });
+  const voicePlayer = createVoicePlayer({ createPlayer: deferredFactory });
+  const store = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient,
+    seedLoader,
+    playbackNow: () => virtualClockMs,
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, at: virtualClockMs + ms });
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as number);
+    },
+  });
+
+  await store.hydrate();
+  await store.collectVocab({
+    word: "context",
+    lemma: "context",
+    clipId: seg0.id,
+    context: seg0.sentences[1]!,
+  });
+  store.openVault();
+  store.setPlaybackRate(0.85);
+
+  // 1. Pending startup: play() not yet resolved -> zero stop timers armed
+  const playPromise = store.playVocabContext("en:vocab:context");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(timers.size).toBe(0);
+  advanceTimers(10_000);
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:context");
+
+  // 2. Confirm playback -> timer armed; emit last progress 17ms before 13.72s
+  resolveDeferredPlay!();
+  const playRes = await playPromise;
+  expect(playRes.ok).toBe(true);
+  expect(timers.size).toBe(1);
+  expect(voicePlayer.state).toBe("playing");
+  expect(voicePlayer.rate).toBe(0.85);
+
+  records[0]!.emitProgress(13.703, seg0.estimatedDurationSec);
+  expect(voicePlayer.state).toBe("playing");
+  expect(timers.size).toBe(1);
+
+  // 3. Advance 25ms (< 160ms) without any further progress events -> exact stop & 1.0x reset
+  advanceTimers(25);
+  expect(voicePlayer.state).toBe("idle");
+  expect(voicePlayer.rate).toBe(1.0);
+  expect(records[0]!.disposed).toBe(true);
+  expect(store.getState().vaultPlaybackEntityId).toBeNull();
+  expect(timers.size).toBe(0);
+
+  // 4. Mid-sentence rate switch (0.85x -> 1.0x) recalculates remaining time & JA takeover is never stopped
+  store.setPlaybackRate(0.85);
+  const play2 = await store.playVocabContext("en:vocab:context");
+  expect(play2.ok).toBe(true);
+  advanceTimers(1_000); // 0.85s media elapsed -> 9.85s
+  store.setPlaybackRate(1.0);
+  expect(voicePlayer.rate).toBe(1.0);
+  // JA takes over VoicePlayer before timer fires -> timer must NOT touch JA
+  await voicePlayer.play("asset:/ja/a.m4a", { rate: 1.0 });
+  const jaRec = records[records.length - 1]!;
+  advanceTimers(10_000);
+  expect(jaRec.disposed).toBe(false);
+  expect(voicePlayer.src).toBe("asset:/ja/a.m4a");
+  expect(voicePlayer.state).toBe("playing");
+
+  store.dispose();
+  expect(timers.size).toBe(0);
+});
+
+test("Regression R3: cancelling same word or switching to another word while word_timings is loading prevents late playback", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0]!;
+  const seg1 = EN_SEED_SCRIPTS[1]!;
+  const timings0 = buildAlignedTimingsForSegment(0);
+
+  const manifest: EnSeedPackManifest = {
+    version: EN_SEED_PACK_SCHEMA_VERSION,
+    generatedAt: "2026-12-18T00:00:00.000Z",
+    totalSegments: 2,
+    segments: [
+      {
+        id: seg0.id,
+        order: seg0.order,
+        tier: seg0.tier,
+        title: seg0.title,
+        topic: seg0.topic,
+        durationSec: seg0.estimatedDurationSec,
+        sentenceCount: seg0.sentences.length,
+        wordCount: seg0.sentences.reduce(
+          (sum, s) => sum + tokenizeWords(s).length,
+          0,
+        ),
+        audioPath: "en/hash0/audio.m4a",
+        timingsPath: "en/hash0/word_timings.json",
+        breakdownPath: "en/hash0/breakdown.json",
+        waveformPath: "en/hash0/waveform.json",
+      },
+      {
+        id: seg1.id,
+        order: seg1.order,
+        tier: seg1.tier,
+        title: seg1.title,
+        topic: seg1.topic,
+        durationSec: seg1.estimatedDurationSec,
+        sentenceCount: seg1.sentences.length,
+        wordCount: seg1.sentences.reduce(
+          (sum, s) => sum + tokenizeWords(s).length,
+          0,
+        ),
+        audioPath: "en/hash1/audio.m4a",
+        timingsPath: "en/hash1/word_timings.json",
+        breakdownPath: "en/hash1/breakdown.json",
+        waveformPath: "en/hash1/waveform.json",
+      },
+    ],
+  };
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+  });
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const baseLoader = createEnSeedLoader({ storage });
+
+  const deferredResolvers: Array<(val: EnWordTimingsFile | null) => void> = [];
+  const customLoader = Object.assign(Object.create(Object.getPrototypeOf(baseLoader)), baseLoader, {
+    resolveSegmentWordTimings: async (
+      segment: { readonly id: string },
+    ): Promise<EnWordTimingsFile | null> => {
+      if (segment.id === seg0.id) {
+        return new Promise<EnWordTimingsFile | null>((resolve) => {
+          deferredResolvers.push(resolve);
+        });
+      }
+      return null;
+    },
+  });
+
+  const { factory, records } = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: factory });
+  const store = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient,
+    seedLoader: customLoader,
+  });
+
+  await store.hydrate();
+  await store.collectVocab({
+    word: "context",
+    lemma: "context",
+    clipId: seg0.id,
+    context: seg0.sentences[1]!,
+  });
+  await store.collectVocab({
+    word: "prefix",
+    lemma: "prefix",
+    clipId: seg1.id,
+    context: seg1.sentences[0]!,
+  });
+
+  store.openVault();
+
+  // Case 1: Same-word re-click during pending word_timings cancels immediately
+  const firstCall = store.playVocabContext("en:vocab:context");
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:context");
+  expect(store.getState().playbackState).toBe("loading");
+
+  const toggleStop = await store.playVocabContext("en:vocab:context");
+  expect(toggleStop).toEqual({
+    ok: true,
+    entityId: "en:vocab:context",
+    stopped: true,
+  });
+  expect(store.getState().vaultPlaybackEntityId).toBeNull();
+  expect(store.getState().playbackState).toBe("idle");
+
+  // Late resolution of first word_timings must NOT start audio
+  deferredResolvers.shift()!(timings0);
+  const firstResult = await firstCall;
+  expect(firstResult.ok).toBe(false);
+  if (!firstResult.ok) {
+    expect(firstResult.reason).toBe("cancelled");
+  }
+  expect(records).toHaveLength(0);
+
+  // Case 2: Switch to different word during pending word_timings cancels old and plays new cleanly
+  const secondCallA = store.playVocabContext("en:vocab:context");
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:context");
+
+  const playB = await store.playVocabContext("en:vocab:prefix");
+  expect(playB.ok).toBe(true);
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:prefix");
+  expect(records).toHaveLength(1);
+  expect(records[0]!.src).toBe("https://koe-cdn.eruoo.dev/en/hash1/audio.m4a");
+
+  // Late resolution of word A's timings must NOT clobber word B
+  deferredResolvers.shift()!(timings0);
+  const resA = await secondCallA;
+  expect(resA.ok).toBe(false);
+  if (!resA.ok) {
+    expect(resA.reason).toBe("cancelled");
+  }
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:prefix");
+  expect(records).toHaveLength(1);
+  expect(records[0]!.disposed).toBe(false);
+
+  store.dispose();
+});
+
+test("Regression R4: backend.keys() failure on cold start never rejects ensureHydrated, shows load error instead of empty vault, and recovers on retry", async () => {
+  // 1. Store-level cold-start fault injection + recovery
+  const backend = createMemoryBackend();
+  const storage1 = createKoeStorage({ backend });
+  const syncClient1 = createSyncClient({ storage: storage1 });
+  const { factory } = createMockAudioFactory();
+  const setupStore = createEnStore({
+    storage: storage1,
+    voicePlayer: createVoicePlayer({ createPlayer: factory }),
+    syncClient: syncClient1,
+  });
+  await setupStore.hydrate();
+  const seg = EN_SEED_SCRIPTS[0]!;
+  await setupStore.collectVocab({
+    word: "slices",
+    lemma: "slices",
+    clipId: seg.id,
+    gloss: "切分、拆成小块",
+    context: seg.sentences[0]!,
+  });
+  setupStore.dispose();
+
+  backend.failNextReads = true;
+  const storage2 = createKoeStorage({ backend });
+  const store2 = createEnStore({
+    storage: storage2,
+    voicePlayer: createVoicePlayer({ createPlayer: factory }),
+    syncClient: createSyncClient({ storage: storage2 }),
+  });
+
+  // ensureHydrated() must resolve cleanly without throwing
+  await store2.ensureHydrated();
+  expect(store2.getState().vocabLoadError).not.toBeNull();
+  expect(store2.getState().vocabNotice).not.toBeNull();
+
+  store2.openVault();
+  await store2.flushPendingVocabWrites();
+  expect(store2.getState().vocabLoadError).not.toBeNull();
+
+  // Heal backend and retry -> recovers persisted word cleanly
+  backend.failNextReads = false;
+  await store2.refreshVocabCount();
+  expect(store2.getState().vocabLoadError).toBeNull();
+  expect(store2.getState().vocabNotice).toBeNull();
+  expect(store2.getState().vocabCount).toBe(1);
+  expect(store2.getState().vocabStates["en:vocab:slices"]?.word).toBe("slices");
+  store2.dispose();
+
+  // 2. Real UI verification via EnVaultReadErrorHarness: never displays empty vault on read failure
+  const app = await open("./__fixtures__/EnVaultReadErrorHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  await app.waitFor("id:en-home-view");
+  await app.press("id:en-vocab-pill");
+  await app.waitFor("id:en-vault-view");
+  await app.waitFor("id:en-vault-load-error");
+
+  expect(app.shows("id:en-vault-empty")).toBe(false);
+  expect(app.shows("id:en-vault-retry-load-btn")).toBe(true);
+  const errorText = app.texts().join(" ");
+  expect(errorText).toContain("暂时无法读取本地词库");
+  expect(errorText).not.toContain("待唤醒词库还是空的");
+
+  // Heal storage and press retry -> persisted word loads immediately
+  await app.press("id:r4-heal-storage-btn");
+  await app.press("id:en-vault-retry-load-btn");
+  await app.waitFor("id:en-vault-item-en:vocab:slices");
+  expect(app.shows("id:en-vault-load-error")).toBe(false);
+  expect(app.texts().join(" ")).toContain("已收藏 1 词 · 可随时回听");
 });

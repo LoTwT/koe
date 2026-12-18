@@ -94,6 +94,42 @@ test("detectIosNonStandaloneWeb: accurate matrix and safe in QuickJS / non-iOS /
       },
     }),
   ).toBe(true);
+
+  // R5: Non-Safari iOS browsers & in-app WebViews must strictly return false
+  const nonSafariIosUAs = [
+    // Chrome on iOS (CriOS)
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/128.0.6613.98 Mobile/15E148 Safari/604.1",
+    // Firefox on iOS (FxiOS)
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/130.0 Mobile/15E148 Safari/605.1.15",
+    // Edge on iOS (EdgiOS)
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/128.0.2739.67 Mobile/15E148 Safari/605.1.15",
+    // Opera on iOS (OPiOS)
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) OPiOS/16.0.10 Mobile/15E148 Safari/605.1.15",
+    // WeChat in-app WebView (MicroMessenger)
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003237) NetType/WIFI Language/zh_CN Safari/604.1",
+    // Weibo in-app WebView
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Weibo (iPhone15,2) Safari/604.1",
+    // QQ in-app WebView
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 QQ/9.0.0 Safari/604.1",
+    // Line in-app WebView
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Line/14.0.0 Safari/604.1",
+    // Facebook / Instagram in-app WebViews
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/475.0] Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 340.0.0 Safari/604.1",
+    // Bare iOS WKWebView without Safari/ token
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+  ];
+  for (const ua of nonSafariIosUAs) {
+    expect(
+      detectIosNonStandaloneWeb({
+        userAgent: ua,
+        platform: "iPhone",
+        maxTouchPoints: 5,
+        standalone: false,
+        matchMedia: () => ({ matches: false }),
+      }),
+    ).toBe(false);
+  }
 });
 
 test("IosA2hsBanner: hidden when ineligible, visible when eligible, persists dismissal across relaunch", async () => {
@@ -116,6 +152,9 @@ test("IosA2hsBanner: hidden when ineligible, visible when eligible, persists dis
   const bannerText = iosApp1.texts().join(" ");
   expect(bannerText).toContain("建议添加到主屏幕");
   expect(bannerText).toContain("分享 → 添加到主屏幕");
+  expect(bannerText).toContain("豁免 Safari 7 天存储清理");
+  // R5: Must not over-promise unverified lock-screen playback stability
+  expect(bannerText).not.toContain("锁屏播放稳定");
   for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
     expect(bannerText).not.toContain(forbidden);
   }

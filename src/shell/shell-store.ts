@@ -161,10 +161,16 @@ export class ShellStore {
   }
 
   async refreshMetrics(): Promise<void> {
-    const [usage, allSnapshots] = await Promise.all([
-      this.storage.estimateUsage(),
-      this.storage.getAllSnapshots(),
-    ]);
+    let usage: StorageUsage;
+    let allSnapshots: Awaited<ReturnType<KoeStorage["getAllSnapshots"]>>;
+    try {
+      [usage, allSnapshots] = await Promise.all([
+        this.storage.estimateUsage(),
+        this.storage.getAllSnapshots(),
+      ]);
+    } catch {
+      return;
+    }
 
     this.storageUsage.set(usage);
 
