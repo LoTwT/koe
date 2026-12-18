@@ -161,28 +161,23 @@ export class ShellStore {
   }
 
   async refreshMetrics(): Promise<void> {
-    const [usage, jaSnapshots, enSnapshots] = await Promise.all([
+    const [usage, allSnapshots] = await Promise.all([
       this.storage.estimateUsage(),
-      this.storage.getSnapshotsByChannel("ja"),
-      this.storage.getSnapshotsByChannel("en"),
+      this.storage.getAllSnapshots(),
     ]);
 
     this.storageUsage.set(usage);
 
     let litCount = 0;
-    for (const snap of jaSnapshots) {
+    let vocabCount = 0;
+    for (const snap of allSnapshots) {
       if (snap.channel === "ja" && snap.state?.status === "lit") {
         litCount += 1;
-      }
-    }
-    this.jaLitCount.set(litCount);
-
-    let vocabCount = 0;
-    for (const snap of enSnapshots) {
-      if (snap.channel === "en" && snap.state && !snap.state.archived) {
+      } else if (snap.channel === "en" && snap.state && !snap.state.archived) {
         vocabCount += 1;
       }
     }
+    this.jaLitCount.set(litCount);
     this.enVocabCount.set(vocabCount);
 
     if (usage.level === "critical") {

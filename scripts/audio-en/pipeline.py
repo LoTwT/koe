@@ -449,17 +449,15 @@ def align_m4a_with_mlx_whisper(
     }
 
 
-def synthesize_wav_with_kokoro(
-    text: str,
-    wav_path: Path,
-    *,
-    voice: str = DEFAULT_VOICE,
-    speed: float = 1.0,
-) -> None:
-    """Synthesize speech WAV locally using Kokoro-82M (via isolated uv run --with kokoro)."""
+_KOKORO_PIPELINES: dict[str, Any] = {}
+
+
+def get_kokoro_pipeline(lang_code: str = "a") -> Any:
+    """Return a cached Kokoro KPipeline instance keyed by lang_code to avoid per-segment re-init."""
+    cached = _KOKORO_PIPELINES.get(lang_code)
+    if cached is not None:
+        return cached
     try:
-        import numpy as np  # type: ignore[import-not-found]
-        import soundfile as sf  # type: ignore[import-not-found]
         from kokoro import KPipeline  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
@@ -468,8 +466,32 @@ def synthesize_wav_with_kokoro(
             "  uv run --with kokoro --with soundfile --with mlx-whisper --with numpy "
             "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>"
         ) from exc
+    pipeline = KPipeline(lang_code=lang_code)
+    _KOKORO_PIPELINES[lang_code] = pipeline
+    return pipeline
 
-    pipeline = KPipeline(lang_code="a")
+
+def synthesize_wav_with_kokoro(
+    text: str,
+    wav_path: Path,
+    *,
+    voice: str = DEFAULT_VOICE,
+    speed: float = 1.0,
+    lang_code: str = "a",
+) -> None:
+    """Synthesize speech WAV locally using Kokoro-82M (via isolated uv run --with kokoro)."""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        import soundfile as sf  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Kokoro TTS dependencies (kokoro, soundfile, numpy) are not available. "
+            "Run via isolated uv:\n"
+            "  uv run --with kokoro --with soundfile --with mlx-whisper --with numpy "
+            "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>"
+        ) from exc
+
+    pipeline = get_kokoro_pipeline(lang_code=lang_code)
     chunks: list[Any] = []
     for _, _, audio in pipeline(text, voice=voice, speed=speed):
         if audio is not None and len(audio) > 0:

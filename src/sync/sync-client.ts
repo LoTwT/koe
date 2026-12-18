@@ -1035,117 +1035,176 @@ export class SyncClient {
         };
       }
 
-      // 1. Merge downstream snapshots with strict monotonic watermark guard.
+      // 1 & 2. Atomically validate snapshot watermarks, persist snapshots, and trim
+      // accepted events from outbox inside one critical section following the strict
+      // lock order `withOutboxLock` -> `withCardsLock`.
+      //
+      // Commit boundary semantics:
+      // - Before `writeOutbox()` starts (including right after `putSnapshots()` returns),
+      //   any superseding `configure()` rolls back every written card bucket via
+      //   `KoeStorage`'s bucket-level rollback and aborts without touching `outbox`.
+      // - Any `writeOutbox()` quota failure or thrown error rolls back every written
+      //   card bucket in the same critical section; rollback errors propagate loudly.
+      // - Once `writeOutbox()` succeeds, `(snapshots, outbox)` are durably committed
+      //   together as the atomic commit point; if `configure()` arrived during
+      //   `writeOutbox()`, we record the committed counts and reconcile persisted state.
       const collapsed = collapseIncomingSnapshots(response.snapshots);
-      const snapshotsToWrite: EntitySnapshot[] = [];
+      const duplicateCollapsedCount = response.snapshots.length - collapsed.length;
 
-      for (const candidate of collapsed) {
-        if (isSuperseded()) {
-          return makeSupersededResult();
-        }
-        const existing = await this.storage.getSnapshot(candidate.entity_id);
-        if (shouldApplySnapshot(existing?.last_seq, candidate.last_seq)) {
-          snapshotsToWrite.push(candidate);
-        } else {
-          skippedStaleSnapshots += 1;
-        }
-      }
-      skippedStaleSnapshots += response.snapshots.length - collapsed.length;
-
-      if (isSuperseded()) {
-        return makeSupersededResult();
-      }
-
-      if (snapshotsToWrite.length > 0) {
-        const snapWrite = await this.storage.putSnapshots(snapshotsToWrite);
-        if (isSuperseded()) {
-          return makeSupersededResult();
-        }
-        if (!snapWrite.ok) {
-          const latestOutbox = await this.storage.readOutbox();
-          if (!setRunState({
-            status: "error",
-            cursor: currentCursor,
-            lastServerSeq: currentServerSeq,
-            pendingCount: latestOutbox.length,
-            lastError: snapWrite.error.message,
-            lastErrorCode: snapWrite.code,
-          })) {
-            return makeSupersededResult();
-          }
-          return {
-            ok: false,
-            status: "error",
-            batchesSent,
-            acceptedCount,
-            appliedSnapshots,
-            skippedStaleSnapshots,
-            pendingCount: latestOutbox.length,
-            cursor: currentCursor,
-            reason: snapWrite.error.message,
-            errorCode: snapWrite.code,
-          };
-        }
-        appliedSnapshots += snapWrite.writtenEntityIds.length;
-      }
-
-      if (isSuperseded()) {
-        return makeSupersededResult();
-      }
-
-      // 2. Serialized Outbox cleanup (R1 + R2): remove ONLY intersection(batch, accepted_event_ids).
-      const cleanupOutcome = await this.storage.withOutboxLock(async () => {
-        const latestOutbox = await this.storage.readOutbox();
-        if (isSuperseded()) {
-          return {
-            ok: "superseded" as const,
-            remainingCount: latestOutbox.length,
-            removedInBatch: 0,
-          };
-        }
-        let removedInBatch = 0;
-        const remainingOutbox: ReviewEvent[] = [];
-        for (const item of latestOutbox) {
-          if (
-            batchIdSet.has(item.event_id) &&
-            acceptedInBatchSet.has(item.event_id)
-          ) {
-            removedInBatch += 1;
-          } else {
-            remainingOutbox.push(item);
-          }
-        }
-        if (removedInBatch > 0) {
-          const outboxWrite = await this.storage.writeOutbox(remainingOutbox);
-          if (!outboxWrite.ok) {
+      const commitOutcome = await this.storage.withOutboxLock(() =>
+        this.storage.withCardsLock(async (cardsTx) => {
+          if (isSuperseded()) {
             return {
-              ok: false as const,
-              error: outboxWrite.error,
-              code: outboxWrite.code,
-              remainingCount: latestOutbox.length,
+              ok: "superseded" as const,
+              remainingCount: 0,
               removedInBatch: 0,
+              appliedInBatch: 0,
+              skippedInBatch: 0,
             };
           }
-        }
-        return {
-          ok: true as const,
-          remainingCount: remainingOutbox.length,
-          removedInBatch,
-        };
-      });
 
-      if (cleanupOutcome.ok === "superseded" || isSuperseded()) {
+          const latestOutbox = await this.storage.readOutbox();
+          if (isSuperseded()) {
+            return {
+              ok: "superseded" as const,
+              remainingCount: latestOutbox.length,
+              removedInBatch: 0,
+              appliedInBatch: 0,
+              skippedInBatch: 0,
+            };
+          }
+
+          const snapshotsToWrite: EntitySnapshot[] = [];
+          let skippedInBatch = duplicateCollapsedCount;
+
+          for (const candidate of collapsed) {
+            if (isSuperseded()) {
+              return {
+                ok: "superseded" as const,
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch: 0,
+              };
+            }
+            const existing = await cardsTx.getSnapshot(candidate.entity_id);
+            if (shouldApplySnapshot(existing?.last_seq, candidate.last_seq)) {
+              snapshotsToWrite.push(candidate);
+            } else {
+              skippedInBatch += 1;
+            }
+          }
+
+          // Superseding check right before mutating card buckets.
+          if (isSuperseded()) {
+            return {
+              ok: "superseded" as const,
+              remainingCount: latestOutbox.length,
+              removedInBatch: 0,
+              appliedInBatch: 0,
+              skippedInBatch: 0,
+            };
+          }
+
+          let removedInBatch = 0;
+          const remainingOutbox: ReviewEvent[] = [];
+          for (const item of latestOutbox) {
+            if (
+              batchIdSet.has(item.event_id) &&
+              acceptedInBatchSet.has(item.event_id)
+            ) {
+              removedInBatch += 1;
+            } else {
+              remainingOutbox.push(item);
+            }
+          }
+
+          let appliedInBatch = 0;
+          let rollbackSnapshots: (() => Promise<void>) | null = null;
+          if (snapshotsToWrite.length > 0) {
+            const snapWrite = await cardsTx.putSnapshots(snapshotsToWrite);
+            if (!snapWrite.ok) {
+              // cardsTx.putSnapshots atomically rolled back any earlier buckets; outbox stays untouched.
+              return {
+                ok: false as const,
+                error: snapWrite.error,
+                code: snapWrite.code,
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
+            }
+            appliedInBatch = snapWrite.writtenEntityIds.length;
+            rollbackSnapshots = snapWrite.rollback;
+          }
+
+          // Re-check superseding AFTER putSnapshots() returns and BEFORE trimming outbox.
+          // If configuration changed during bucket writes, roll back every written bucket
+          // inside the same lock and leave outbox untouched.
+          if (isSuperseded()) {
+            if (rollbackSnapshots !== null) {
+              await rollbackSnapshots();
+            }
+            return {
+              ok: "superseded" as const,
+              remainingCount: latestOutbox.length,
+              removedInBatch: 0,
+              appliedInBatch: 0,
+              skippedInBatch: 0,
+            };
+          }
+
+          if (removedInBatch > 0) {
+            let outboxWrite;
+            try {
+              outboxWrite = await this.storage.writeOutbox(remainingOutbox);
+            } catch (err) {
+              if (rollbackSnapshots !== null) {
+                await rollbackSnapshots();
+              }
+              throw err;
+            }
+            if (!outboxWrite.ok) {
+              if (rollbackSnapshots !== null) {
+                await rollbackSnapshots();
+              }
+              return {
+                ok: false as const,
+                error: outboxWrite.error,
+                code: outboxWrite.code,
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
+            }
+          }
+
+          return {
+            ok: true as const,
+            remainingCount: remainingOutbox.length,
+            removedInBatch,
+            appliedInBatch,
+            skippedInBatch,
+          };
+        }),
+      );
+
+      skippedStaleSnapshots += commitOutcome.skippedInBatch;
+
+      if (commitOutcome.ok === "superseded") {
         return makeSupersededResult();
       }
 
-      if (!cleanupOutcome.ok) {
+      if (!commitOutcome.ok) {
         if (!setRunState({
           status: "error",
           cursor: currentCursor,
           lastServerSeq: currentServerSeq,
-          pendingCount: cleanupOutcome.remainingCount,
-          lastError: cleanupOutcome.error.message,
-          lastErrorCode: cleanupOutcome.code,
+          pendingCount: commitOutcome.remainingCount,
+          lastError: commitOutcome.error.message,
+          lastErrorCode: commitOutcome.code,
         })) {
           return makeSupersededResult();
         }
@@ -1156,14 +1215,19 @@ export class SyncClient {
           acceptedCount,
           appliedSnapshots,
           skippedStaleSnapshots,
-          pendingCount: cleanupOutcome.remainingCount,
+          pendingCount: commitOutcome.remainingCount,
           cursor: currentCursor,
-          reason: cleanupOutcome.error.message,
-          errorCode: cleanupOutcome.code,
+          reason: commitOutcome.error.message,
+          errorCode: commitOutcome.code,
         };
       }
 
-      acceptedCount += cleanupOutcome.removedInBatch;
+      appliedSnapshots += commitOutcome.appliedInBatch;
+      acceptedCount += commitOutcome.removedInBatch;
+
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
 
       // 3. Monotonically advance sync cursor inside meta lock (gaps allowed, never regresses).
       const syncedAt = this.now();
@@ -1242,7 +1306,7 @@ export class SyncClient {
         }
 
         // Guard against infinite loop if server accepted 0 events from a non-empty batch.
-        if (batch.length > 0 && cleanupOutcome.removedInBatch === 0) {
+        if (batch.length > 0 && commitOutcome.removedInBatch === 0) {
           const reason =
             "Sync server returned 0 accepted events for a non-empty batch";
           setRunState({

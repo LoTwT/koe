@@ -122,6 +122,8 @@ test("pack-r2.mjs artifact validation, upload ordering, and CLI dry-run zero-wri
     const subset = EN_SEED_SCRIPTS.slice(0, 2);
     const artifactsDir = join(tmpRoot, "artifacts");
 
+    // Environment dependency: requires macOS ffmpeg built with Apple AudioToolbox (`aac_at`)
+    // per the offline Mac audio pipeline contract in docs/design-plan.md Section 3.
     // Generate one real .m4a file with ffmpeg aac_at and reuse it cleanly for test fixtures.
     const sampleM4a = join(tmpRoot, "real-sample.m4a");
     execFileSync(
@@ -535,6 +537,8 @@ print(json.dumps({
       tsValidation.ok ? "" : `TS validation rejected Python alignment: ${JSON.stringify(tsValidation.errors)}`,
     );
 
+    // Environment dependency: `transcode_wav_to_m4a` defaults to macOS Apple AudioToolbox (`aac_at`)
+    // per the offline Mac audio pipeline contract in docs/design-plan.md Section 3.
     // Real ffmpeg transcode (WAV -> .m4a via aac_at) + ffprobe duration + waveform extraction -> TS validateWaveformFile
     const wavPath = join(tmpRoot, "tone.wav");
     const m4aPath = join(tmpRoot, "tone.m4a");
@@ -587,6 +591,38 @@ print(json.dumps({"segmentId": "en-01-what-tokens-really-cost", "barCount": len(
       true,
       wfValidation.ok ? "" : `TS validation rejected extracted waveform: ${JSON.stringify(wfValidation.errors)}`,
     );
+
+    // Verify Kokoro KPipeline caching by lang_code avoids per-segment re-initialization.
+    const cacheCheck = execFileSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `import importlib.util, sys, types
+spec = importlib.util.spec_from_file_location("en_pipeline", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["en_pipeline"] = mod
+spec.loader.exec_module(mod)
+created = []
+class FakeKPipeline:
+    def __init__(self, lang_code):
+        self.lang_code = lang_code
+        created.append(lang_code)
+fake_kokoro = types.ModuleType("kokoro")
+fake_kokoro.KPipeline = FakeKPipeline
+sys.modules["kokoro"] = fake_kokoro
+p1 = mod.get_kokoro_pipeline("a")
+p2 = mod.get_kokoro_pipeline("a")
+p3 = mod.get_kokoro_pipeline("b")
+assert p1 is p2, "same lang_code must reuse cached KPipeline instance"
+assert p1 is not p3, "different lang_code must instantiate a separate KPipeline"
+assert created == ["a", "b"], f"unexpected init calls: {created}"
+print("ok")`,
+        PIPELINE_SCRIPT,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(cacheCheck.trim(), "ok");
 
     // Safety guard: --upload combined with --dry-run or missing prod salt must fail cleanly without touching R2
     const uploadGuard = spawnSync(
