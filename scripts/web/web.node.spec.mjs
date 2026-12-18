@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 
 import {
   DEFAULT_MEDIA_TITLE,
@@ -14,10 +15,14 @@ import {
   installMediaSessionBridge,
 } from "../../web/media-session.js";
 import {
+  KOE_APP_ID,
+  MANAGED_BUILD_MARKER_FILE,
+  MANAGED_BUILD_MARKER_OWNER,
   REPO_ROOT,
   buildWeb,
   enhanceIndexHtml,
   parseArgs,
+  publishStagedSite,
   validateOutDir,
 } from "./build-web.mjs";
 import {
@@ -450,7 +455,7 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
     );
   });
 
-  it("R3 regression: interleaved host A/B dispose preserves B's handlers and restores prototypes cleanly", () => {
+  it("R3 regression: bidirectional host A/B dispose preserves or restores live owner and prototypes", () => {
     const mediaSession = createFakeMediaSession();
     function FakeAudioCtor() {}
     const originalProtoPlay = function origPlay() {
@@ -473,7 +478,7 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
     defaultHost.dispose();
     assert.equal(fakePlayer.playerElement, originalPlayerElement);
 
-    // Interleaved A then B with opt-in prototype wrap: A.dispose() must not wipe B.
+    // Direction 1 (dispose A then B): A.dispose() preserves B's handlers and hooks.
     const hostA = createHost(fakePlayer, {
       navigator: { mediaSession },
       document: undefined,
@@ -489,20 +494,62 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
 
     assert.equal(mediaSession.handlers.size, 5);
     hostA.dispose();
-
-    // B still owns all 5 action handlers and active hooks.
     assert.equal(mediaSession.handlers.size, 5);
     assert.notEqual(fakePlayer.playerElement, originalPlayerElement);
     assert.notEqual(FakeAudioCtor.prototype.play, originalProtoPlay);
 
-    // Disposing B cleanly clears handlers and restores BOTH playerElement & prototype.play.
     hostB.dispose();
+    assert.equal(mediaSession.handlers.size, 0);
+    assert.equal(fakePlayer.playerElement, originalPlayerElement);
+    assert.equal(FakeAudioCtor.prototype.play, originalProtoPlay);
+
+    // Direction 2 (dispose B then A): disposing newer B immediately restores surviving A's handlers.
+    const audioA = createFakeAudio("https://koe-cdn.eruoo.dev/en/host-a.m4a", 30);
+    const bridgeA = installMediaSessionBridge({
+      player: fakePlayer,
+      navigator: { mediaSession },
+      document: undefined,
+      MediaMetadata: FakeMediaMetadata,
+      HTMLAudioElement: FakeAudioCtor,
+      wrapAudioPrototype: true,
+    });
+    bridgeA.bindAudioElement(audioA);
+    audioA.play();
+    assert.equal(mediaSession.playbackState, "playing");
+
+    const bridgeB = installMediaSessionBridge({
+      player: fakePlayer,
+      navigator: { mediaSession },
+      document: undefined,
+      MediaMetadata: FakeMediaMetadata,
+      HTMLAudioElement: FakeAudioCtor,
+      wrapAudioPrototype: true,
+    });
+    assert.equal(mediaSession.handlers.size, 5);
+
+    // Dispose top-of-stack B first: A MUST immediately regain all 5 handlers & playback control!
+    bridgeB.dispose();
+    assert.equal(mediaSession.handlers.size, 5);
+    assert.equal(typeof mediaSession.handlers.get("play"), "function");
+    assert.equal(mediaSession.metadata.title, EN_MEDIA_TITLE);
+    assert.equal(mediaSession.playbackState, "playing");
+
+    mediaSession.trigger("pause");
+    assert.equal(audioA.paused, true);
+    assert.equal(mediaSession.playbackState, "paused");
+
+    mediaSession.trigger("play");
+    assert.equal(audioA.paused, false);
+    assert.equal(mediaSession.playbackState, "playing");
+
+    // Disposing final live owner A clears all handlers and restores originals.
+    bridgeA.dispose();
     assert.equal(mediaSession.handlers.size, 0);
     assert.equal(fakePlayer.playerElement, originalPlayerElement);
     assert.equal(FakeAudioCtor.prototype.play, originalProtoPlay);
   });
 
-  it("R4 regression: rejected play() never leaves 'playing' and async pause after stop never overwrites 'none'", async () => {
+  it("R4 regression: rejected play(), async pause after stop, and paused->play(pending)->stop->queued play race", async () => {
     const mediaSession = createFakeMediaSession();
 
     // 1. Rejected play() from paused state restores 'paused', never 'playing'.
@@ -524,7 +571,6 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
     });
 
     bridge.bindAudioElement(failingAudio);
-    // Simulate previously playing then paused track.
     failingAudio.paused = false;
     failingAudio.dispatch("playing");
     assert.equal(mediaSession.playbackState, "playing");
@@ -536,29 +582,68 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(mediaSession.playbackState, "paused");
 
-    // 2. Async pause firing after `stop` must NOT overwrite playbackState "none".
-    const delayedPauseAudio = createFakeAudio(
+    // 2. Full R4 race: paused -> play(pending, queued play event) -> stop -> queued play -> delayed pause + rejected play.
+    let rejectPendingPlay;
+    let queuedPlayEvent = null;
+    let queuedPauseEvent = null;
+    let raceMode = true;
+    const raceAudio = createFakeAudio(
       "https://koe-cdn.eruoo.dev/en/seg-04.m4a",
       18,
       {
+        onPlay(el) {
+          if (raceMode) {
+            queuedPlayEvent = () => el.dispatch("play");
+            return new Promise((_resolve, reject) => {
+              rejectPendingPlay = reject;
+            });
+          }
+          el.paused = false;
+          el.ended = false;
+          el.dispatch("play");
+          el.dispatch("playing");
+          return Promise.resolve();
+        },
         onPause(el) {
+          if (raceMode) {
+            queuedPauseEvent = () => el.dispatch("pause");
+            return;
+          }
           queueMicrotask(() => el.dispatch("pause"));
         },
       },
     );
-    bridge.bindAudioElement(delayedPauseAudio);
-    delayedPauseAudio.play();
+    bridge.bindAudioElement(raceAudio);
+    // Start in paused state.
+    raceAudio.paused = false;
+    raceAudio.dispatch("playing");
     assert.equal(mediaSession.playbackState, "playing");
+    raceAudio.paused = true;
+    raceAudio.dispatch("pause");
+    assert.equal(mediaSession.playbackState, "paused");
 
+    // Trigger play (pending promise + queued play event), then immediately stop.
+    mediaSession.trigger("play");
     mediaSession.trigger("stop");
     assert.equal(mediaSession.playbackState, "none");
+    assert.equal(raceAudio.paused, true);
+
+    // Deliver stale queued play event, then delayed pause event, then reject pending play promise.
+    assert.ok(queuedPlayEvent);
+    assert.ok(queuedPauseEvent);
+    queuedPlayEvent();
+    assert.equal(mediaSession.playbackState, "none");
+
+    queuedPauseEvent();
+    rejectPendingPlay(new Error("AbortError"));
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(mediaSession.playbackState, "none");
 
-    // Playing again after stop re-enables normal pause transitions.
-    delayedPauseAudio.play();
+    // Genuine play after stop resumes normal playing -> paused transitions.
+    raceMode = false;
+    raceAudio.play();
     assert.equal(mediaSession.playbackState, "playing");
-    delayedPauseAudio.pause();
+    raceAudio.pause();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(mediaSession.playbackState, "paused");
 
@@ -677,7 +762,7 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
     assert.throws(() => validateOutDir("--help", REPO_ROOT));
   });
 
-  it("R1 regression: protects unmanaged sentinel directory and preserves existing build on nsh failure", () => {
+  it("R1 regression: protects unmanaged & symlink-spoofed sentinel dirs, preserves existing build on nsh failure, and survives EXDEV + ENOSPC", () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-r1-"));
     try {
       // 1. Unmanaged sentinel directory must NEVER be deleted or overwritten.
@@ -696,14 +781,63 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       );
       assert.equal(fs.readFileSync(sentinelFile, "utf8"), "user-data");
 
-      // 2. Existing valid build must remain completely untouched when nsh fails.
+      // 2. R1-a: Symlinking index.html (and even marker) into an unmanaged sentinel dir must still be rejected.
+      const legitBuildDir = path.join(tmpBase, "legit-ref");
+      fs.mkdirSync(legitBuildDir, { recursive: true });
+      const legitIndex = path.join(legitBuildDir, "index.html");
+      const legitMarker = path.join(legitBuildDir, MANAGED_BUILD_MARKER_FILE);
+      fs.writeFileSync(
+        legitIndex,
+        `<!doctype html><script type="application/json" id="nsh-app">{"id":"${KOE_APP_ID}"}</script>`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        legitMarker,
+        JSON.stringify({
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        }),
+        "utf8",
+      );
+
+      const guardOut = path.join(tmpBase, "guard");
+      const guardSite = path.join(guardOut, "koe");
+      fs.mkdirSync(guardSite, { recursive: true });
+      const guardKeep = path.join(guardSite, "keep");
+      fs.writeFileSync(guardKeep, "precious", "utf8");
+      fs.symlinkSync(legitIndex, path.join(guardSite, "index.html"));
+
+      assert.throws(
+        () => buildWeb({ outDir: guardOut, quiet: true }),
+        /unmanaged directory/i,
+      );
+      assert.equal(fs.readFileSync(guardKeep, "utf8"), "precious");
+
+      // Even if someone also symlinks the managed marker file, lstatSync must reject it!
+      fs.symlinkSync(legitMarker, path.join(guardSite, MANAGED_BUILD_MARKER_FILE));
+      assert.throws(
+        () => buildWeb({ outDir: guardOut, quiet: true }),
+        /symlink/i,
+      );
+      assert.equal(fs.readFileSync(guardKeep, "utf8"), "precious");
+
+      // 3. Existing valid managed build must remain completely untouched when nsh fails.
       const failOut = path.join(tmpBase, "fail-preserve");
       const existingSite = path.join(failOut, "koe");
       fs.mkdirSync(existingSite, { recursive: true });
       const existingIndex = path.join(existingSite, "index.html");
-      const existingHtml =
-        '<!doctype html><script type="application/json" id="nsh-app">{"id":"dev.eruoo.koe"}</script>';
+      const existingHtml = `<!doctype html><script type="application/json" id="nsh-app">{"id":"${KOE_APP_ID}"}</script>`;
       fs.writeFileSync(existingIndex, existingHtml, "utf8");
+      fs.writeFileSync(
+        path.join(existingSite, MANAGED_BUILD_MARKER_FILE),
+        JSON.stringify({
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        }),
+        "utf8",
+      );
 
       const run = spawnSync(
         process.execPath,
@@ -716,6 +850,61 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       );
       assert.notEqual(run.status, 0);
       assert.equal(fs.readFileSync(existingIndex, "utf8"), existingHtml);
+
+      // 4. R1-b: EXDEV + mid-copy ENOSPC must leave original siteDir intact with zero temp remnants.
+      const exdevOut = path.join(tmpBase, "exdev-out");
+      const exdevSite = path.join(exdevOut, "koe");
+      const exdevStaged = path.join(tmpBase, "staged-new");
+      fs.mkdirSync(exdevSite, { recursive: true });
+      fs.mkdirSync(exdevStaged, { recursive: true });
+      fs.writeFileSync(path.join(exdevSite, "index.html"), existingHtml, "utf8");
+      fs.writeFileSync(
+        path.join(exdevSite, MANAGED_BUILD_MARKER_FILE),
+        JSON.stringify({
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(path.join(exdevSite, "original.txt"), "intact-v1", "utf8");
+      fs.writeFileSync(path.join(exdevStaged, "index.html"), "new-v2", "utf8");
+
+      const faultyFsOps = {
+        ...fs,
+        renameSync(src, dest) {
+          if (src === exdevStaged) {
+            const err = new Error("EXDEV: cross-device link not permitted");
+            err.code = "EXDEV";
+            throw err;
+          }
+          return fs.renameSync(src, dest);
+        },
+        cpSync(_src, dest) {
+          fs.mkdirSync(dest, { recursive: true });
+          fs.writeFileSync(path.join(dest, "partial.bin"), "half-written", "utf8");
+          const err = new Error("ENOSPC: no space left on device");
+          err.code = "ENOSPC";
+          throw err;
+        },
+      };
+
+      assert.throws(
+        () =>
+          publishStagedSite({
+            stagedSiteDir: exdevStaged,
+            outDir: exdevOut,
+            siteDir: exdevSite,
+            fsOps: faultyFsOps,
+          }),
+        /ENOSPC/,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(exdevSite, "original.txt"), "utf8"),
+        "intact-v1",
+      );
+      assert.equal(fs.existsSync(path.join(exdevSite, "partial.bin")), false);
+      assert.deepEqual(fs.readdirSync(exdevOut), ["koe"]);
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
@@ -848,6 +1037,63 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       assert.equal(noMetaCsp.ok, false);
       assert.ok(
         noMetaCsp.errors.some((e) => e.includes("Content-Security-Policy")),
+      );
+
+      // R6/R7 Round 2: commenting out nsh-start, manifest link, or meta CSP (with synced .gz/.br) must fail!
+      const writeIndexWithCompressed = (dir, html) => {
+        const p = path.join(dir, "index.html");
+        const buf = Buffer.from(html, "utf8");
+        fs.writeFileSync(p, buf);
+        if (fs.existsSync(`${p}.gz`)) {
+          fs.writeFileSync(`${p}.gz`, gzipSync(buf, { level: 9 }));
+        }
+        if (fs.existsSync(`${p}.br`)) {
+          fs.writeFileSync(`${p}.br`, brotliCompressSync(buf));
+        }
+      };
+
+      const commentedStart = withSabotage("commented-start", (dir) => {
+        const html = fs
+          .readFileSync(path.join(dir, "index.html"), "utf8")
+          .replace(
+            /(<script type="module" src="nsh-start\.[^"]+"><\/script>)/,
+            "<!-- $1 -->",
+          );
+        writeIndexWithCompressed(dir, html);
+      });
+      assert.equal(commentedStart.ok, false);
+      assert.ok(
+        commentedStart.errors.some((e) => e.includes("nsh-start")),
+        `Expected nsh-start error, got: ${commentedStart.errors.join("; ")}`,
+      );
+
+      const commentedManifest = withSabotage("commented-manifest", (dir) => {
+        const html = fs
+          .readFileSync(path.join(dir, "index.html"), "utf8")
+          .replace(/(<link rel="manifest" href="[^"]+">)/, "<!-- $1 -->");
+        writeIndexWithCompressed(dir, html);
+      });
+      assert.equal(commentedManifest.ok, false);
+      assert.ok(
+        commentedManifest.errors.some((e) => e.includes("manifest")),
+        `Expected manifest error, got: ${commentedManifest.errors.join("; ")}`,
+      );
+
+      const commentedMetaCsp = withSabotage("commented-meta-csp", (dir) => {
+        const html = fs
+          .readFileSync(path.join(dir, "index.html"), "utf8")
+          .replace(
+            /(<meta http-equiv="Content-Security-Policy"[^>]*>)/,
+            "<!-- $1 -->",
+          );
+        writeIndexWithCompressed(dir, html);
+      });
+      assert.equal(commentedMetaCsp.ok, false);
+      assert.ok(
+        commentedMetaCsp.errors.some((e) =>
+          e.includes("Content-Security-Policy"),
+        ),
+        `Expected meta CSP error, got: ${commentedMetaCsp.errors.join("; ")}`,
       );
 
       // Inline executable script + stale index.html.gz check

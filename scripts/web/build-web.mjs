@@ -9,9 +9,13 @@
  * - Builds and assembles everything inside an isolated temporary staging directory
  *   before touching the target output directory, so build failures never corrupt or
  *   delete existing files.
- * - Refuses to overwrite or delete an existing non-empty `<outDir>/koe` directory
- *   unless it is a verified koe web build directory (contains `index.html` with
- *   `#nsh-app` `id === "dev.eruoo.koe"`).
+ * - Writes a managed build marker (`.koe-web-build.json`) and verifies via `lstatSync`
+ *   (never following symlinks) that an existing non-empty `<outDir>/koe` directory,
+ *   its `.koe-web-build.json`, and its `index.html` are all genuine regular files
+ *   belonging to `dev.eruoo.koe` before allowing replacement.
+ * - Publishes via a unique same-filesystem staging directory inside `<outDir>` before
+ *   swapping `siteDir` with same-filesystem `renameSync`, so cross-device `EXDEV` +
+ *   mid-copy failures (e.g. `ENOSPC`) leave the existing `siteDir` completely untouched.
  */
 
 import { spawnSync } from "node:child_process";
@@ -27,6 +31,8 @@ const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 export const APP_OUTPUT_SUBDIR = "koe";
 export const KOE_APP_ID = "dev.eruoo.koe";
+export const MANAGED_BUILD_MARKER_FILE = ".koe-web-build.json";
+export const MANAGED_BUILD_MARKER_OWNER = "koe-build-web";
 
 const STRICT_META_CSP =
   "connect-src 'self' https://koe-api.eruoo.dev https://koe-cdn.eruoo.dev";
@@ -99,12 +105,16 @@ export function validateOutDir(rawValue, repoRoot = REPO_ROOT) {
 
   const parsedOut = path.parse(resolvedOut);
   if (resolvedOut === parsedOut.root) {
-    throw new Error(`Refusing filesystem root as output directory: ${resolvedOut}`);
+    throw new Error(
+      `Refusing filesystem root as output directory: ${resolvedOut}`,
+    );
   }
 
   const resolvedHome = resolveCanonicalPath(os.homedir());
   if (resolvedOut === resolvedHome) {
-    throw new Error(`Refusing home directory as output directory: ${resolvedOut}`);
+    throw new Error(
+      `Refusing home directory as output directory: ${resolvedOut}`,
+    );
   }
 
   if (isSameOrAncestorPath(resolvedOut, resolvedRepo)) {
@@ -143,9 +153,7 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     } else if (arg.startsWith("--out=")) {
       const value = arg.slice("--out=".length);
       if (!value || value.trim().startsWith("-")) {
-        throw new Error(
-          `Missing or invalid directory value in --out=${value}`,
-        );
+        throw new Error(`Missing or invalid directory value in --out=${value}`);
       }
       rawOut = value;
     } else {
@@ -165,18 +173,39 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
   return { outDir, showHelp: false };
 }
 
-/**
- * Determine whether an existing directory is safe to replace with a fresh koe Web build.
- * Only empty directories or previously generated koe builds (`index.html` containing
- * `#nsh-app` with `id === "dev.eruoo.koe"`) are eligible.
- *
- * @param {string} siteDir
- * @returns {{ safe: boolean; reason?: string }}
- */
-export function checkTargetSiteDirSafety(siteDir) {
+function lstatRegularFile(filePath, fsOps = fs) {
   let stat;
   try {
-    stat = fs.lstatSync(siteDir);
+    stat = fsOps.lstatSync(filePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: err?.message ?? String(err) };
+  }
+  if (stat.isSymbolicLink()) {
+    return { ok: false, reason: "symlink" };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, reason: "not-a-regular-file" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Determine whether an existing directory is safe to replace with a fresh koe Web build.
+ * Only empty directories or previously generated koe builds whose `.koe-web-build.json`
+ * marker AND `index.html` are genuine regular files (never symlinks) matching
+ * `dev.eruoo.koe` are eligible.
+ *
+ * @param {string} siteDir
+ * @param {typeof fs} [fsOps]
+ * @returns {{ safe: boolean; reason?: string }}
+ */
+export function checkTargetSiteDirSafety(siteDir, fsOps = fs) {
+  let stat;
+  try {
+    stat = fsOps.lstatSync(siteDir);
   } catch (err) {
     if (err && err.code === "ENOENT") {
       return { safe: true };
@@ -197,22 +226,53 @@ export function checkTargetSiteDirSafety(siteDir) {
     };
   }
 
-  const entries = fs.readdirSync(siteDir);
+  const entries = fsOps.readdirSync(siteDir);
   if (entries.length === 0) {
     return { safe: true };
   }
 
-  const indexPath = path.join(siteDir, "index.html");
-  if (!fs.existsSync(indexPath)) {
+  const markerPath = path.join(siteDir, MANAGED_BUILD_MARKER_FILE);
+  const markerCheck = lstatRegularFile(markerPath, fsOps);
+  if (!markerCheck.ok) {
     return {
       safe: false,
-      reason: `Refusing to overwrite non-empty unmanaged directory (missing koe index.html): ${siteDir}`,
+      reason: `Refusing to overwrite unmanaged directory (${MANAGED_BUILD_MARKER_FILE} is ${markerCheck.reason}): ${siteDir}`,
+    };
+  }
+
+  let marker;
+  try {
+    marker = JSON.parse(fsOps.readFileSync(markerPath, "utf8"));
+  } catch {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite unmanaged directory (invalid ${MANAGED_BUILD_MARKER_FILE}): ${siteDir}`,
+    };
+  }
+  if (
+    !marker ||
+    typeof marker !== "object" ||
+    marker.managedBy !== MANAGED_BUILD_MARKER_OWNER ||
+    marker.appId !== KOE_APP_ID
+  ) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite unmanaged directory (${MANAGED_BUILD_MARKER_FILE} mismatch): ${siteDir}`,
+    };
+  }
+
+  const indexPath = path.join(siteDir, "index.html");
+  const indexCheck = lstatRegularFile(indexPath, fsOps);
+  if (!indexCheck.ok) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite unmanaged directory (index.html is ${indexCheck.reason}): ${siteDir}`,
     };
   }
 
   let html;
   try {
-    html = fs.readFileSync(indexPath, "utf8");
+    html = fsOps.readFileSync(indexPath, "utf8");
   } catch {
     return {
       safe: false,
@@ -349,16 +409,94 @@ function syncCompressedVariants(filePath, contentBuffer) {
   }
 }
 
-function moveOrCopyDir(srcDir, destDir) {
+/**
+ * Safely publish a completed `stagedSiteDir` into `siteDir` (inside `outDir`).
+ *
+ * Always prepares a complete sibling directory (`readyDir`) on the target
+ * filesystem BEFORE touching `siteDir`. If cross-device copying fails mid-way
+ * (e.g. `EXDEV` followed by `ENOSPC`), only `readyDir` is cleaned up and the
+ * existing `siteDir` remains completely intact.
+ *
+ * @param {{ stagedSiteDir: string; outDir: string; siteDir: string; fsOps?: typeof fs }} params
+ */
+export function publishStagedSite({
+  stagedSiteDir,
+  outDir,
+  siteDir,
+  fsOps = fs,
+}) {
+  const safety = checkTargetSiteDirSafety(siteDir, fsOps);
+  if (!safety.safe) {
+    throw new Error(safety.reason);
+  }
+
+  fsOps.mkdirSync(outDir, { recursive: true });
+
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const readyDir = path.join(outDir, `.koe-web-ready-${nonce}`);
+  const backupDir = path.join(outDir, `.koe-web-backup-${nonce}`);
+
+  // Phase 1: materialize the full new site inside `outDir` (target filesystem)
+  // without touching `siteDir` yet.
   try {
-    fs.renameSync(srcDir, destDir);
-  } catch (err) {
-    if (err && err.code === "EXDEV") {
-      fs.cpSync(srcDir, destDir, { recursive: true, force: false, errorOnExist: true });
-      fs.rmSync(srcDir, { recursive: true, force: true });
-      return;
+    try {
+      fsOps.renameSync(stagedSiteDir, readyDir);
+    } catch (err) {
+      if (err && err.code === "EXDEV") {
+        fsOps.cpSync(stagedSiteDir, readyDir, {
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+        });
+        fsOps.rmSync(stagedSiteDir, { recursive: true, force: true });
+      } else {
+        throw err;
+      }
     }
-    throw err;
+  } catch (prepErr) {
+    try {
+      fsOps.rmSync(readyDir, { recursive: true, force: true });
+    } catch {
+      // Preserve primary preparation error.
+    }
+    throw prepErr;
+  }
+
+  // Phase 2: same-filesystem atomic swap (`siteDir -> backupDir`, `readyDir -> siteDir`).
+  const hadExisting = fsOps.existsSync(siteDir);
+  if (hadExisting) {
+    try {
+      fsOps.renameSync(siteDir, backupDir);
+    } catch (backupErr) {
+      try {
+        fsOps.rmSync(readyDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+      throw backupErr;
+    }
+  }
+
+  try {
+    fsOps.renameSync(readyDir, siteDir);
+  } catch (swapErr) {
+    if (hadExisting && fsOps.existsSync(backupDir) && !fsOps.existsSync(siteDir)) {
+      try {
+        fsOps.renameSync(backupDir, siteDir);
+      } catch {
+        // Preserve original swap error.
+      }
+    }
+    try {
+      fsOps.rmSync(readyDir, { recursive: true, force: true });
+    } catch {
+      // Preserve original swap error.
+    }
+    throw swapErr;
+  }
+
+  if (hadExisting && fsOps.existsSync(backupDir)) {
+    fsOps.rmSync(backupDir, { recursive: true, force: true });
   }
 }
 
@@ -466,46 +604,28 @@ export function buildWeb(options = {}) {
     fs.writeFileSync(stagedIndexPath, enhancedHtml, "utf8");
     syncCompressedVariants(stagedIndexPath, Buffer.from(enhancedHtml, "utf8"));
 
-    // Assemble manifest.webmanifest and Cloudflare Pages _headers inside staging dir.
+    // Assemble manifest.webmanifest, Cloudflare Pages _headers, and managed build marker.
     fs.writeFileSync(
       path.join(stagedSiteDir, "manifest.webmanifest"),
       manifestText,
       "utf8",
     );
     fs.copyFileSync(headersSrc, path.join(stagedSiteDir, "_headers"));
+    fs.writeFileSync(
+      path.join(stagedSiteDir, MANAGED_BUILD_MARKER_FILE),
+      `${JSON.stringify(
+        {
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
 
-    // Re-verify target directory safety immediately before swap.
-    const swapCheck = checkTargetSiteDirSafety(siteDir);
-    if (!swapCheck.safe) {
-      throw new Error(swapCheck.reason);
-    }
-
-    fs.mkdirSync(outDir, { recursive: true });
-
-    const nonce = crypto.randomBytes(6).toString("hex");
-    const backupDir = path.join(outDir, `.koe-web-backup-${nonce}`);
-    const hadExisting = fs.existsSync(siteDir);
-
-    if (hadExisting) {
-      fs.renameSync(siteDir, backupDir);
-    }
-
-    try {
-      moveOrCopyDir(stagedSiteDir, siteDir);
-    } catch (swapErr) {
-      if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(siteDir)) {
-        try {
-          fs.renameSync(backupDir, siteDir);
-        } catch {
-          // Preserve original error.
-        }
-      }
-      throw swapErr;
-    }
-
-    if (hadExisting && fs.existsSync(backupDir)) {
-      fs.rmSync(backupDir, { recursive: true, force: true });
-    }
+    publishStagedSite({ stagedSiteDir, outDir, siteDir });
 
     return {
       outDir,

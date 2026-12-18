@@ -738,20 +738,229 @@ export function validateManifest(text, options = {}) {
   };
 }
 
-function parseAttributes(tagOpen) {
-  const attrs = new Map();
-  const attrRegex =
-    /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  const spaceIdx = tagOpen.search(/\s/);
-  if (spaceIdx === -1) return attrs;
-  const body = tagOpen.slice(spaceIdx);
-  let match;
-  while ((match = attrRegex.exec(body)) !== null) {
-    const name = match[1].toLowerCase();
-    const value = match[2] ?? match[3] ?? match[4] ?? "";
-    attrs.set(name, value);
+function isAsciiSpace(ch) {
+  return (
+    ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f"
+  );
+}
+
+/**
+ * Lightweight lexical HTML scanner that properly distinguishes HTML comments
+ * (`<!-- ... -->`), raw-text `<script>` / `<style>` bodies, and real start tags
+ * with quoted/unquoted attributes.
+ *
+ * Ensures commented-out `<meta>`, `<link>`, or `<script>` tags are never
+ * mistaken for active document elements.
+ *
+ * @param {string} rawHtml
+ */
+export function scanHtmlDocument(rawHtml) {
+  const html = String(rawHtml).replace(/^\uFEFF/, "");
+  const len = html.length;
+  let i = 0;
+  let hasDoctype = false;
+  let sawFirstToken = false;
+
+  const elements = [];
+  const scripts = [];
+
+  function findRawEndTag(startIdx, closeTagName) {
+    const lowerClose = `</${closeTagName}`;
+    let pos = startIdx;
+    while (pos < len) {
+      const idx = html.indexOf("<", pos);
+      if (idx === -1) {
+        return { bodyEnd: len, nextIdx: len, closed: false };
+      }
+      if (
+        html.slice(idx, idx + lowerClose.length).toLowerCase() === lowerClose
+      ) {
+        let after = idx + lowerClose.length;
+        const boundary = html[after];
+        if (
+          boundary === ">" ||
+          boundary === "/" ||
+          (boundary !== undefined && isAsciiSpace(boundary))
+        ) {
+          while (after < len && html[after] !== ">") {
+            after += 1;
+          }
+          return {
+            bodyEnd: idx,
+            nextIdx: after < len ? after + 1 : len,
+            closed: after < len,
+          };
+        }
+      }
+      pos = idx + 1;
+    }
+    return { bodyEnd: len, nextIdx: len, closed: false };
   }
-  return attrs;
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      break;
+    }
+    if (!sawFirstToken) {
+      const leading = html.slice(i, lt).trim();
+      if (leading.length > 0) {
+        sawFirstToken = true;
+      }
+    }
+    i = lt;
+
+    // HTML comment: <!-- ... -->
+    if (html.startsWith("<!--", i)) {
+      const endComment = html.indexOf("-->", i + 4);
+      if (endComment === -1) {
+        i = len;
+        break;
+      }
+      i = endComment + 3;
+      continue;
+    }
+
+    // Doctype / declaration / CDATA / bogus comment: <! ... >
+    if (html[i + 1] === "!") {
+      const gt = html.indexOf(">", i + 2);
+      const declEnd = gt === -1 ? len : gt + 1;
+      const decl = html.slice(i, declEnd);
+      if (!sawFirstToken) {
+        sawFirstToken = true;
+        if (/^<!doctype\s+html(?:\s[^>]*)?>$/i.test(decl.trim())) {
+          hasDoctype = true;
+        }
+      }
+      i = declEnd;
+      continue;
+    }
+
+    // Processing instruction: <? ... >
+    if (html[i + 1] === "?") {
+      const gt = html.indexOf(">", i + 2);
+      i = gt === -1 ? len : gt + 1;
+      sawFirstToken = true;
+      continue;
+    }
+
+    // Closing tag: </ ... >
+    if (html[i + 1] === "/") {
+      const gt = html.indexOf(">", i + 2);
+      i = gt === -1 ? len : gt + 1;
+      sawFirstToken = true;
+      continue;
+    }
+
+    // Start tag: <tagName ... >
+    const firstChar = html[i + 1];
+    if (!firstChar || !/[A-Za-z]/.test(firstChar)) {
+      i += 1;
+      continue;
+    }
+
+    sawFirstToken = true;
+    let cursor = i + 1;
+    while (cursor < len && /[A-Za-z0-9:_-]/.test(html[cursor])) {
+      cursor += 1;
+    }
+    const tagName = html.slice(i + 1, cursor).toLowerCase();
+    const attrs = new Map();
+
+    // Parse attributes up to closing `>`
+    while (cursor < len) {
+      while (cursor < len && isAsciiSpace(html[cursor])) {
+        cursor += 1;
+      }
+      if (cursor >= len) {
+        break;
+      }
+      if (html[cursor] === ">") {
+        cursor += 1;
+        break;
+      }
+      if (html[cursor] === "/" && html[cursor + 1] === ">") {
+        cursor += 2;
+        break;
+      }
+      if (html[cursor] === "/") {
+        cursor += 1;
+        continue;
+      }
+
+      const nameStart = cursor;
+      while (
+        cursor < len &&
+        !isAsciiSpace(html[cursor]) &&
+        html[cursor] !== "=" &&
+        html[cursor] !== ">" &&
+        html[cursor] !== "/"
+      ) {
+        cursor += 1;
+      }
+      const attrName = html.slice(nameStart, cursor).toLowerCase();
+      if (!attrName) {
+        cursor += 1;
+        continue;
+      }
+
+      while (cursor < len && isAsciiSpace(html[cursor])) {
+        cursor += 1;
+      }
+
+      let attrValue = "";
+      if (html[cursor] === "=") {
+        cursor += 1;
+        while (cursor < len && isAsciiSpace(html[cursor])) {
+          cursor += 1;
+        }
+        const quote = html[cursor];
+        if (quote === '"' || quote === "'") {
+          cursor += 1;
+          const valStart = cursor;
+          const closeQuote = html.indexOf(quote, cursor);
+          if (closeQuote === -1) {
+            attrValue = html.slice(valStart);
+            cursor = len;
+          } else {
+            attrValue = html.slice(valStart, closeQuote);
+            cursor = closeQuote + 1;
+          }
+        } else {
+          const valStart = cursor;
+          while (
+            cursor < len &&
+            !isAsciiSpace(html[cursor]) &&
+            html[cursor] !== ">"
+          ) {
+            cursor += 1;
+          }
+          attrValue = html.slice(valStart, cursor);
+        }
+      }
+
+      if (!attrs.has(attrName)) {
+        attrs.set(attrName, attrValue);
+      }
+    }
+
+    elements.push({ tagName, attrs });
+    i = cursor;
+
+    if (tagName === "script" || tagName === "style") {
+      const rawEnd = findRawEndTag(i, tagName);
+      if (tagName === "script") {
+        scripts.push({
+          attrs,
+          body: html.slice(i, rawEnd.bodyEnd),
+          closed: rawEnd.closed,
+        });
+      }
+      i = rawEnd.nextIdx;
+    }
+  }
+
+  return { hasDoctype, elements, scripts };
 }
 
 function resolveLocalAsset(siteDir, refPath, label, errors) {
@@ -900,30 +1109,45 @@ export function validateIndexHtml(html, siteDir) {
   const errors = [];
   let appConfig = null;
   const entryModulePaths = [];
-  const content = String(html);
+  const scanned = scanHtmlDocument(html);
 
-  if (!/^\s*<!doctype\s+html>/i.test(content)) {
+  if (!scanned.hasDoctype) {
     errors.push("index.html must start with <!doctype html>");
   }
 
   // Reject inline event handlers (`onclick=`, `onload=`, etc.) and `javascript:` URLs
-  // outside JSON data blocks (`<script type="application/json">`).
-  const htmlWithoutJsonScripts = content.replace(
-    /<script\b[^>]*type=["']application\/json["'][^>]*>[\s\S]*?<\/script>/gi,
-    "",
-  );
-  if (/\s+on[a-z]+\s*=/i.test(htmlWithoutJsonScripts)) {
-    errors.push("index.html must not contain inline event handlers (violates CSP)");
-  }
-  if (/\bjavascript:/i.test(htmlWithoutJsonScripts)) {
-    errors.push('index.html must not contain "javascript:" URLs');
+  // on any real parsed HTML element (ignoring HTML comments and JSON script bodies).
+  const urlAttrNames = new Set([
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "xlink:href",
+    "data",
+    "poster",
+  ]);
+  for (const el of scanned.elements) {
+    for (const [attrName, attrVal] of el.attrs.entries()) {
+      if (/^on[a-z]+$/.test(attrName)) {
+        errors.push(
+          `index.html <${el.tagName}> must not contain inline event handler "${attrName}" (violates CSP)`,
+        );
+      }
+      if (
+        urlAttrNames.has(attrName) &&
+        /^\s*javascript:/i.test(attrVal)
+      ) {
+        errors.push(
+          `index.html <${el.tagName} ${attrName}> must not contain "javascript:" URL`,
+        );
+      }
+    }
   }
 
-  // Inspect all <meta> tags.
-  const metas = [];
-  for (const match of content.matchAll(/<meta\b[^>]*>/gi)) {
-    metas.push(parseAttributes(match[0]));
-  }
+  // Inspect all real (non-commented) <meta> tags.
+  const metas = scanned.elements
+    .filter((el) => el.tagName === "meta")
+    .map((el) => el.attrs);
 
   const findMetaByName = (name) =>
     metas.filter((m) => (m.get("name") ?? "").toLowerCase() === name);
@@ -1019,10 +1243,11 @@ export function validateIndexHtml(html, siteDir) {
     }
   }
 
-  // Inspect all <link> tags; require a manifest link with an explicit valid href.
+  // Inspect all real (non-commented) <link> tags; require a manifest link with valid href.
   let hasValidManifestLink = false;
-  for (const match of content.matchAll(/<link\b[^>]*>/gi)) {
-    const attrs = parseAttributes(match[0]);
+  for (const el of scanned.elements) {
+    if (el.tagName !== "link") continue;
+    const attrs = el.attrs;
     const rel = (attrs.get("rel") ?? "").toLowerCase();
     const hasHrefAttr = attrs.has("href");
     const href = attrs.get("href");
@@ -1063,21 +1288,22 @@ export function validateIndexHtml(html, siteDir) {
     );
   }
 
-  // Inspect all <script> tags: forbid executable inline scripts and verify nsh-start module.
+  // Inspect all real (non-commented) <script> tags: forbid executable inline scripts
+  // and verify nsh-start module + #nsh-app + #nsh-fetch.
   let hasNshApp = false;
   let hasNshFetch = false;
   let hasStartModuleScript = false;
 
-  for (const match of content.matchAll(
-    /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
-  )) {
-    const openTag = `<script${match[1]}>`;
-    const body = match[2];
-    const attrs = parseAttributes(openTag);
+  for (const script of scanned.scripts) {
+    const { attrs, body, closed } = script;
     const hasSrc = attrs.has("src");
     const src = attrs.get("src");
     const type = (attrs.get("type") ?? "").toLowerCase();
     const id = attrs.get("id") ?? "";
+
+    if (!closed) {
+      errors.push("index.html contains an unclosed <script> tag");
+    }
 
     if (hasSrc) {
       const resolved = resolveLocalAsset(siteDir, src, "<script src>", errors);
