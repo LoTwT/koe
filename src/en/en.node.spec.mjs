@@ -23,8 +23,17 @@ import {
   writeLocalBundle,
 } from "../../scripts/audio-en/pack-r2.mjs";
 import {
+  buildEnVocabEntityId,
+  buildWordTimeline,
+  createWhisperShadowingController,
+  createWordSyncEngine,
   EN_SEED_PACK_SCHEMA_VERSION,
   EN_SEED_SCRIPTS,
+  EN_WHISPER_PAUSE_MS,
+  findActiveWordIndex,
+  matchVocabNotesToWords,
+  normalizeVocabLemma,
+  projectEnVocabStates,
   toBreakdownFile,
   tokenizeWords,
   validateWaveformFile,
@@ -634,4 +643,183 @@ print("ok")`,
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("PR-8 Node purity: word-sync interpolation dedup, vocab lemma/projection, and whisper shadowing timer cleanup", () => {
+  const seg = EN_SEED_SCRIPTS[0];
+  const fallbackTimeline = buildWordTimeline({
+    segmentId: seg.id,
+    sentences: seg.sentences,
+    durationSec: seg.estimatedDurationSec,
+  });
+  assert.equal(fallbackTimeline.source, "estimated");
+  assert.equal(fallbackTimeline.sentences.length, seg.sentences.length);
+  assert.ok(fallbackTimeline.words.length >= 50);
+  for (let i = 1; i < fallbackTimeline.words.length; i += 1) {
+    assert.ok(
+      fallbackTimeline.words[i].startSec >= fallbackTimeline.words[i - 1].startSec,
+      "estimated timeline must be monotonically non-decreasing",
+    );
+  }
+
+  // Vocab matching covers both single words and multi-word phrases
+  const seg2 = EN_SEED_SCRIPTS[1];
+  const tl2 = buildWordTimeline({
+    segmentId: seg2.id,
+    sentences: seg2.sentences,
+    durationSec: seg2.estimatedDurationSec,
+  });
+  const noteMap = matchVocabNotesToWords(tl2.words, seg2.vocabNotes);
+  const matchedWords = new Set(Array.from(noteMap.values()).map((n) => n.word));
+  assert.ok(matchedWords.has("prefix"));
+  assert.ok(matchedWords.has("from scratch"));
+  assert.ok(matchedWords.has("bust the cache"));
+  assert.equal(normalizeVocabLemma("Bust the Cache!"), "bust-the-cache");
+  assert.equal(buildEnVocabEntityId("from scratch"), "en:vocab:from-scratch");
+
+  // WordSyncEngine: fires callback strictly on activeWordIndex transitions and cancels rAF on pause/dispose
+  let wallNow = 1000;
+  let nextHandle = 1;
+  const scheduled = new Map();
+  let cancelled = 0;
+  const changes = [];
+
+  const engine = createWordSyncEngine({
+    timeline: {
+      segmentId: "unit-sync",
+      durationSec: 4,
+      source: "aligned",
+      words: [
+        {
+          index: 0,
+          word: "alpha",
+          leadingPunct: "",
+          trailingPunct: "",
+          display: "alpha",
+          normalized: "alpha",
+          startSec: 0,
+          endSec: 1,
+          sentenceIndex: 0,
+          estimated: false,
+        },
+        {
+          index: 1,
+          word: "beta",
+          leadingPunct: "",
+          trailingPunct: ".",
+          display: "beta.",
+          normalized: "beta",
+          startSec: 1,
+          endSec: 2,
+          sentenceIndex: 0,
+          estimated: false,
+        },
+      ],
+      sentences: [],
+    },
+    onActiveWordChange: (w, s) => changes.push([w, s]),
+    now: () => wallNow,
+    scheduleFrame: (cb) => {
+      const id = nextHandle++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => {
+      if (scheduled.delete(id)) {
+        cancelled += 1;
+      }
+    },
+  });
+
+  engine.start(0, 1.0);
+  assert.deepEqual(changes, [[0, 0]]);
+  assert.equal(scheduled.size, 1);
+
+  // Tick 3 frames inside word 0 (0.2s, 0.5s, 0.9s) -> ZERO duplicate updates!
+  for (const deltaMs of [200, 300, 400]) {
+    wallNow += deltaMs;
+    const [id, cb] = Array.from(scheduled.entries())[0];
+    scheduled.delete(id);
+    cb(wallNow);
+  }
+  assert.deepEqual(changes, [[0, 0]]);
+
+  // Cross 1.0s boundary -> updates ONCE to word 1
+  wallNow += 200; // 1.1s
+  const [id1, cb1] = Array.from(scheduled.entries())[0];
+  scheduled.delete(id1);
+  cb1(wallNow);
+  assert.deepEqual(changes, [
+    [0, 0],
+    [1, 0],
+  ]);
+
+  engine.pause();
+  assert.equal(engine.hasScheduledFrame(), false);
+  assert.equal(scheduled.size, 0);
+  assert.ok(cancelled >= 1);
+  engine.dispose();
+  assert.equal(findActiveWordIndex(fallbackTimeline.words, 0), 0);
+
+  // Project EN vocab from authoritative snapshots + outbox without mutating snapshots
+  const projected = projectEnVocabStates(new Map(), [
+    {
+      event_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      device_id: "dev_node_test",
+      schema_version: 1,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:boilerplate",
+      kind: "en_vocab_collect",
+      payload: {
+        word: "boilerplate",
+        lemma: "boilerplate",
+        clip_id: seg.id,
+        gloss: "样板文本",
+        context: seg.sentences[2],
+      },
+      occurred_at: 1700000000000,
+    },
+  ]);
+  assert.equal(projected.size, 1);
+  assert.equal(projected.get("en:vocab:boilerplate")?.archived, false);
+
+  // WhisperShadowingController: default 3000ms pause, skipPause, and zero leaked timers on dispose
+  let timerClock = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const whisperEvents = [];
+  let pauseCalls = 0;
+  const ctrl = createWhisperShadowingController({
+    sentences: fallbackTimeline.sentences.slice(0, 2),
+    hasAudio: true,
+    onPlaySentence: () => {},
+    onPauseAudio: () => {
+      pauseCalls += 1;
+    },
+    onStateChange: (s) => whisperEvents.push(`${s.phase}:${s.sentenceIndex}`),
+    now: () => timerClock,
+    setTimer: (cb, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, at: timerClock + ms });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+  assert.equal(EN_WHISPER_PAUSE_MS, 3000);
+  ctrl.start(0);
+  assert.equal(ctrl.getState().phase, "playing_sentence");
+  ctrl.notifyMediaTime(fallbackTimeline.sentences[0].endSec);
+  assert.equal(ctrl.getState().phase, "pause_countdown");
+  assert.equal(ctrl.getState().pauseDurationMs, 3000);
+  assert.equal(pauseCalls, 1);
+  ctrl.skipPause();
+  assert.equal(ctrl.getState().phase, "playing_sentence");
+  assert.equal(ctrl.getState().sentenceIndex, 1);
+  ctrl.dispose();
+  assert.equal(ctrl.hasActiveTimers(), false);
+  assert.equal(timers.size, 0);
+  assert.ok(whisperEvents.length >= 3);
 });

@@ -1,4 +1,4 @@
-import { cleanup, signal, View, type Accessor, type JSX } from "nsh";
+import { cleanup, effect, keymap, signal, View, type Accessor, type JSX } from "nsh";
 import {
   createNetworkClient,
   type KoeNetworkClient,
@@ -21,7 +21,10 @@ import {
 } from "./en-store.ts";
 import { EnBlindView } from "./EnBlindView.tsx";
 import { EnHomeView } from "./EnHomeView.tsx";
-import { EnRevealPlaceholder } from "./EnRevealPlaceholder.tsx";
+import {
+  EnRevealView,
+  type EnRevealShortcutBridge,
+} from "./EnRevealView.tsx";
 import { EnSidebarExtra } from "./EnSidebarExtra.tsx";
 import {
   toBlindSegmentView,
@@ -30,6 +33,7 @@ import {
 } from "./seed-loader.ts";
 
 export interface EnRevealStepContext {
+  readonly store: EnStore;
   readonly segment: EnResolvedSegment;
   readonly record: EnBlindSegmentRecord | null;
   readonly outcome: EnBlindOutcome | null;
@@ -40,6 +44,8 @@ export interface EnRevealStepContext {
   readonly syncClient: SyncClient;
   readonly voicePlayer: VoicePlayer;
   readonly isDesktop: Accessor<boolean>;
+  readonly drawerOpen?: Accessor<boolean>;
+  readonly whisperPauseEnabled: Accessor<boolean>;
   readonly onBackToBlind: () => void;
   readonly onBackToQueue: () => void;
   readonly onNextSegment: () => void;
@@ -47,10 +53,14 @@ export interface EnRevealStepContext {
 
 export interface EnWorkspaceOptions {
   /**
-   * Extension point for PR-8 (`M3-en-reveal`) to mount word-synced reveal,
-   * contextual vocabulary saving, and +3s whisper shadowing.
+   * Optional override slot for Step 2/3 reveal view (used for tests or future extensions).
+   * When omitted, `EnRevealView` handles word-synced reveal, gloss collection, and +3s whisper shadowing.
    */
   readonly renderRevealStep?: (ctx: EnRevealStepContext) => JSX.Element;
+  readonly drawerOpen?: Accessor<boolean>;
+  readonly whisperPauseEnabled?: Accessor<boolean>;
+  readonly whisperPauseMs?: number;
+  readonly whisperSilentSentenceMs?: number;
   readonly networkClient?: KoeNetworkClient;
   readonly manifestPath?: string;
   readonly store?: EnStore;
@@ -60,6 +70,10 @@ export interface EnWorkspaceProps {
   readonly context: ChannelSlotContext;
   readonly store: EnStore;
   readonly renderRevealStep?: (ctx: EnRevealStepContext) => JSX.Element;
+  readonly drawerOpen?: Accessor<boolean>;
+  readonly whisperPauseEnabled?: Accessor<boolean>;
+  readonly whisperPauseMs?: number;
+  readonly whisperSilentSentenceMs?: number;
   readonly onMount?: () => () => void;
 }
 
@@ -147,12 +161,23 @@ function createMountTracker(
 }
 
 export function EnWorkspace(props: EnWorkspaceProps) {
-  const { context, store, renderRevealStep, onMount } = props;
+  const {
+    context,
+    store,
+    renderRevealStep,
+    drawerOpen,
+    whisperPauseMs,
+    whisperSilentSentenceMs,
+    onMount,
+  } = props;
+  const whisperPauseEnabled: Accessor<boolean> =
+    props.whisperPauseEnabled ?? (() => true);
   const initialState = store.getState();
   const state = signal<EnStoreState>(initialState);
   const stage = signal<EnWorkspaceStage>(initialState.stage);
   const selectedId = signal<string>(initialState.selectedSegmentId);
   const releaseMount = onMount?.();
+  let revealShortcutBridge: EnRevealShortcutBridge | null = null;
 
   const unsub = store.subscribe((next) => {
     state.set(next);
@@ -166,7 +191,80 @@ export function EnWorkspace(props: EnWorkspaceProps) {
   // R2: Hydrate once on cold start; responsive remounts reuse hydrated store.
   void store.ensureHydrated();
 
+  // Desktop-EN keyboard shortcuts strictly scoped to active desktop EN workspace.
+  // Automatically unbound when settings drawer is open, viewport < 900px,
+  // channel switches away from EN (unmount), or while editing any text input.
+  effect(() => {
+    if (!context.isDesktop() || drawerOpen?.()) {
+      return;
+    }
+
+    let unbind: (() => void) | null = null;
+    try {
+      unbind = keymap.bind(
+        {
+          space: () => {
+            const s = store.getState();
+            if (s.stage === "blind") {
+              void store.togglePlayPause();
+            } else if (s.stage === "reveal_ready") {
+              if (revealShortcutBridge) {
+                revealShortcutBridge.onSpace();
+              } else {
+                void store.togglePlayPause();
+              }
+            }
+          },
+          r: () => {
+            const s = store.getState();
+            if (s.stage === "blind") {
+              store.rewind3Seconds();
+            } else if (s.stage === "reveal_ready") {
+              if (revealShortcutBridge) {
+                revealShortcutBridge.onRewind();
+              } else {
+                store.rewind3Seconds();
+              }
+            }
+          },
+          s: () => {
+            const currentStage = store.getState().stage;
+            if (currentStage === "blind" || currentStage === "reveal_ready") {
+              store.togglePlaybackRate();
+            }
+          },
+          w: () => {
+            if (
+              store.getState().stage === "reveal_ready" &&
+              whisperPauseEnabled()
+            ) {
+              revealShortcutBridge?.onToggleWhisper();
+            }
+          },
+        },
+        {
+          when: "notEditing",
+          overFocused: "pointer",
+        },
+      );
+    } catch {
+      // Ignore if rendered outside a keymap-capable window host.
+      unbind = null;
+    }
+
+    return () => {
+      if (unbind) {
+        try {
+          unbind();
+        } catch {
+          // Idempotent cleanup.
+        }
+      }
+    };
+  });
+
   cleanup(() => {
+    revealShortcutBridge = null;
     unsub();
     releaseMount?.();
   });
@@ -236,6 +334,7 @@ export function EnWorkspace(props: EnWorkspaceProps) {
     const persisted = outcome ? outcome.persisted : record !== null;
 
     const revealCtx: EnRevealStepContext = {
+      store,
       segment: seg,
       record,
       outcome,
@@ -246,6 +345,8 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       syncClient: context.syncClient,
       voicePlayer: context.voicePlayer,
       isDesktop: context.isDesktop,
+      drawerOpen,
+      whisperPauseEnabled,
       onBackToBlind: () => store.reenterBlindStep(),
       onBackToQueue: () => store.returnToHome(),
       onNextSegment: () => store.goToNextSegment(),
@@ -256,7 +357,9 @@ export function EnWorkspace(props: EnWorkspaceProps) {
     }
 
     return (
-      <EnRevealPlaceholder
+      <EnRevealView
+        store={store}
+        state={state}
         segment={seg}
         record={record}
         outcome={outcome}
@@ -264,9 +367,15 @@ export function EnWorkspace(props: EnWorkspaceProps) {
         quotaNotice={snap.quotaNotice}
         theme={context.theme}
         isDesktop={context.isDesktop}
+        whisperPauseEnabled={whisperPauseEnabled}
         onBackToBlind={revealCtx.onBackToBlind}
         onBackToQueue={revealCtx.onBackToQueue}
         onNextSegment={revealCtx.onNextSegment}
+        registerShortcutBridge={(bridge) => {
+          revealShortcutBridge = bridge;
+        }}
+        whisperPauseMs={whisperPauseMs}
+        whisperSilentSentenceMs={whisperSilentSentenceMs}
       />
     );
   };
@@ -291,6 +400,10 @@ export function renderEnWorkspace(
       context={ctx}
       store={entry.store}
       renderRevealStep={options.renderRevealStep}
+      drawerOpen={options.drawerOpen}
+      whisperPauseEnabled={options.whisperPauseEnabled}
+      whisperPauseMs={options.whisperPauseMs}
+      whisperSilentSentenceMs={options.whisperSilentSentenceMs}
       onMount={createMountTracker(defaultStoreByStorage, ctx.storage, entry)}
     />
   );
@@ -329,6 +442,10 @@ export function createEnShellSlots(
           context={ctx}
           store={entry.store}
           renderRevealStep={options.renderRevealStep}
+          drawerOpen={options.drawerOpen}
+          whisperPauseEnabled={options.whisperPauseEnabled}
+          whisperPauseMs={options.whisperPauseMs}
+          whisperSilentSentenceMs={options.whisperSilentSentenceMs}
           onMount={createMountTracker(registry, ctx.storage, entry)}
         />
       );

@@ -103,111 +103,105 @@ export function EnBlindView(props: EnBlindViewProps) {
     return "完成上方步骤即可解锁 Step 2 揭晓与拆解";
   };
 
-  return (
-    <Scroll
-      testID="en-blind-view"
-      style={{ flex: 1 }}
-      contentStyle={{
-        padding: isDesktop() ? theme().spacing[6] : theme().spacing[4],
-        gap: theme().spacing[3],
+  const renderSubbar = () => (
+    <View
+      testID="en-blind-subbar"
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: theme().spacing[2],
       }}
     >
-      {/* Sub-bar: Back to Queue | Step 1 Badge | 0.85x / 1.0x Speed Toggle */}
       <View
-        testID="en-blind-subbar"
+        testID="en-blind-back"
+        role="button"
+        accessibilityLabel="返回队列"
+        onPress={() => store.returnToHome()}
         style={{
-          flexDirection: "row",
+          height: 36,
+          paddingHorizontal: theme().spacing[3],
+          borderRadius: theme().radius.md,
+          backgroundColor: theme().surface.surface,
+          borderWidth: 1,
+          borderColor: theme().surface.separator,
           alignItems: "center",
-          justifyContent: "space-between",
-          gap: theme().spacing[2],
+          justifyContent: "center",
         }}
       >
-        <View
-          testID="en-blind-back"
-          role="button"
-          accessibilityLabel="返回队列"
-          onPress={() => store.returnToHome()}
+        <Text
           style={{
-            height: 36,
-            paddingHorizontal: theme().spacing[3],
-            borderRadius: theme().radius.md,
-            backgroundColor: theme().surface.surface,
-            borderWidth: 1,
-            borderColor: theme().surface.separator,
-            alignItems: "center",
-            justifyContent: "center",
+            fontSize: 13,
+            fontWeight: 500,
+            color: theme().surface.textSecondary,
           }}
         >
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: 500,
-              color: theme().surface.textSecondary,
-            }}
-          >
-            ← 队列
-          </Text>
-        </View>
-
-        <View
-          style={{
-            paddingHorizontal: theme().spacing[3],
-            paddingVertical: 5,
-            borderRadius: theme().radius.sm,
-            backgroundColor: theme().channel.accentSoft,
-            borderWidth: 1,
-            borderColor: theme().channel.accentBorder,
-          }}
-        >
-          <Text
-            style={{
-              fontSize: 12,
-              fontWeight: 600,
-              color: theme().channel.accent,
-            }}
-          >
-            Step 1 / 3 · 盲听
-          </Text>
-        </View>
-
-        <View
-          testID="en-speed-toggle"
-          role="button"
-          accessibilityLabel="切换 0.85x 与 1.0x 原调语速"
-          onPress={() => store.togglePlaybackRate()}
-          style={{
-            height: 36,
-            paddingHorizontal: theme().spacing[3],
-            borderRadius: theme().radius.md,
-            borderWidth: 1,
-            borderColor:
-              state().playbackRate === 0.85
-                ? theme().channel.accentBorder
-                : theme().surface.borderStrong,
-            backgroundColor:
-              state().playbackRate === 0.85
-                ? theme().channel.accentSoft
-                : theme().surface.surface,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Text
-            testID="en-speed-value"
-            style={{
-              fontSize: 12,
-              fontWeight: 600,
-              color:
-                state().playbackRate === 0.85
-                  ? theme().channel.accent
-                  : theme().surface.text,
-            }}
-          >
-            {() => speedLabel()}
-          </Text>
-        </View>
+          ← 队列
+        </Text>
       </View>
 
+      <View
+        style={{
+          paddingHorizontal: theme().spacing[3],
+          paddingVertical: 5,
+          borderRadius: theme().radius.sm,
+          backgroundColor: theme().channel.accentSoft,
+          borderWidth: 1,
+          borderColor: theme().channel.accentBorder,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 12,
+            fontWeight: 600,
+            color: theme().channel.accent,
+          }}
+        >
+          Step 1 / 3 · 盲听
+        </Text>
+      </View>
+
+      <View
+        testID="en-speed-toggle"
+        role="button"
+        accessibilityLabel="切换 0.85x 与 1.0x 原调语速"
+        onPress={() => store.togglePlaybackRate()}
+        style={{
+          height: 36,
+          paddingHorizontal: theme().spacing[3],
+          borderRadius: theme().radius.md,
+          borderWidth: 1,
+          borderColor:
+            state().playbackRate === 0.85
+              ? theme().channel.accentBorder
+              : theme().surface.borderStrong,
+          backgroundColor:
+            state().playbackRate === 0.85
+              ? theme().channel.accentSoft
+              : theme().surface.surface,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Text
+          testID="en-speed-value"
+          style={{
+            fontSize: 12,
+            fontWeight: 600,
+            color:
+              state().playbackRate === 0.85
+                ? theme().channel.accent
+                : theme().surface.text,
+          }}
+        >
+          {() => speedLabel()}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const renderAcousticStage = () => (
+    <View>
       {/* Blind Acoustic Stage (Q3 Strict No-Spoiler Boundary: Title + Duration/Sentences + Static Waveform ONLY) */}
       {() => {
         const seg = segment();
@@ -453,7 +447,11 @@ export function EnBlindView(props: EnBlindViewProps) {
           </View>
         );
       }}
+    </View>
+  );
 
+  const renderAssessmentPanel = () => (
+    <View style={{ gap: theme().spacing[3] }}>
       {/* 3-Tier Post-Listening Self-Assessment (Zero Penalty; Gates Keyword Check per Q3/R1) */}
       <View
         testID="en-self-rating"
@@ -832,6 +830,108 @@ export function EnBlindView(props: EnBlindViewProps) {
           </Text>
         </If>
       </View>
-    </Scroll>
+    </View>
+  );
+
+  return (
+    <View testID="en-blind-view" style={{ flex: 1 }}>
+      <If
+        when={isDesktop()}
+        else={
+          <Scroll
+            style={{ flex: 1 }}
+            contentStyle={{
+              padding: theme().spacing[4],
+              gap: theme().spacing[3],
+            }}
+          >
+            {renderSubbar()}
+            {renderAcousticStage()}
+            {renderAssessmentPanel()}
+          </Scroll>
+        }
+      >
+        {/* Desktop-EN Dual-Column Blind Studio (>=900px, Q6 Scheme A + Strict Q3 Anti-Spoiler Right Pane) */}
+        <View
+          testID="en-blind-desktop-studio"
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            padding: theme().spacing[4],
+            gap: theme().spacing[4],
+          }}
+        >
+          <Scroll
+            testID="en-blind-desktop-left"
+            style={{ flex: 1.15, minWidth: 0 }}
+            contentStyle={{
+              gap: theme().spacing[3],
+              paddingBottom: theme().spacing[4],
+            }}
+          >
+            {renderSubbar()}
+            {renderAcousticStage()}
+            <View
+              testID="en-blind-shortcut-legend"
+              style={{
+                paddingHorizontal: theme().spacing[3],
+                paddingVertical: theme().spacing[2],
+                borderRadius: theme().radius.md,
+                backgroundColor: theme().surface.surface,
+                borderWidth: 1,
+                borderColor: theme().surface.separator,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  color: theme().surface.textMuted,
+                }}
+              >
+                桌面快捷键：Space 播放/暂停 · R -3s 倒退 · S 0.85x/1.0x 原调倍速
+              </Text>
+            </View>
+          </Scroll>
+
+          <Scroll
+            testID="en-blind-desktop-right"
+            style={{
+              flex: 0.85,
+              minWidth: 300,
+              backgroundColor: theme().surface.surface,
+              borderRadius: theme().radius.lg,
+              borderWidth: 1,
+              borderColor: theme().channel.accentBorder,
+            }}
+            contentStyle={{
+              padding: theme().spacing[4],
+              gap: theme().spacing[3],
+            }}
+          >
+            <View style={{ gap: 2 }}>
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: theme().channel.accent,
+                }}
+              >
+                盲听反馈面板（原文已隐藏）
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  lineHeight: 18,
+                  color: theme().surface.textMuted,
+                }}
+              >
+                盲听阶段不泄露原文、译文、生词与连读提示；完成自评与关键词小选后即刻解锁 Step 2 拆解。
+              </Text>
+            </View>
+            {renderAssessmentPanel()}
+          </Scroll>
+        </View>
+      </If>
+    </View>
   );
 }

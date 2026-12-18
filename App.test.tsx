@@ -281,3 +281,77 @@ test("App shell smoke test: desktop JA slot renders isolated sidebar extra, dual
   await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
   await app.waitUntil(() => app.storage().outbox !== undefined);
 });
+
+test("Desktop-EN full Step 1 -> Step 2 reveal loop, vocab outbox collect, and drawer/channel shortcut isolation on real App.tsx", async () => {
+  const app = await open("./App.tsx", {
+    width: 1024,
+    height: 768,
+    colorScheme: "light",
+  });
+
+  // Switch to EN channel on desktop
+  await app.press("id:channel-tab-en");
+  await app.waitFor("id:en-home-view");
+  await app.press("id:en-start-blind-btn");
+  await app.waitFor("id:en-blind-view");
+  expect(app.shows("id:en-blind-desktop-studio")).toBe(true);
+
+  // Desktop 'S' shortcut toggles rate 1.0x -> 0.85x
+  await app.keyboard.press("s");
+  await app.waitUntil(() => app.texts().includes("0.85x"));
+
+  // Drawer open without focusing input blocks desktop 'S' shortcut
+  await app.press("id:sync-dot-trigger");
+  expect(app.shows("id:settings-drawer")).toBe(true);
+  await app.keyboard.press("s");
+  expect(app.texts()).toContain("0.85x");
+  await app.press("id:settings-drawer-close");
+
+  // Complete Step 1 -> enter live Step 2/3 EN Reveal workbench
+  await app.press("id:en-rating-understood");
+  await app.waitFor("id:en-keyword-check");
+  await app.press("id:en-keyword-opt-0");
+  await app.press("id:en-enter-reveal-btn");
+
+  await app.waitFor("id:en-reveal-view");
+  expect(app.shows("id:en-reveal-desktop-studio")).toBe(true);
+  // R5: Offline built-in segment uses honest estimated-grid copy rather than claiming aligned exact seek
+  expect(app.texts().join(" ")).toContain("按句词估算定位");
+  expect(app.texts().join(" ")).not.toContain("点任意单词精准跳播复听");
+
+  // Collect curated vocab word -> enqueues EnVocabCollectEvent in outbox and updates sidebar count
+  await app.press("id:en-vocab-chip-0");
+  await app.waitFor("id:en-vocab-collect-btn");
+  await app.press("id:en-vocab-collect-btn");
+  await app.waitUntil(() => app.texts().includes("已在词库 ✓"));
+  await app.waitUntil(() => app.storage().outbox !== undefined);
+
+  const outbox = JSON.parse(app.storage().outbox);
+  expect(outbox).toHaveLength(1);
+  expect(outbox[0].channel).toBe("en");
+  expect(outbox[0].entity_type).toBe("en_vocab");
+  expect(outbox[0].kind).toBe("en_vocab_collect");
+  expect(outbox[0].entity_id).toBe("en:vocab:slices");
+  expect(outbox[0].payload.gloss).toBe("切分、拆成小块");
+
+  // R5: Non-curated word ("Most") omits optional gloss in persisted outbox event
+  await app.press("id:en-word-0");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("暂无精选释义（收藏时将保留原句语境）"),
+  );
+  await app.press("id:en-vocab-collect-btn");
+  await app.waitUntil(
+    () => JSON.parse(app.storage().outbox ?? "[]").length === 2,
+  );
+  const outboxAfterNonCurated = JSON.parse(app.storage().outbox);
+  expect(outboxAfterNonCurated[1].entity_id).toBe("en:vocab:most");
+  expect(outboxAfterNonCurated[1].payload.gloss).toBeUndefined();
+  expect(Object.hasOwn(outboxAfterNonCurated[1].payload, "gloss")).toBe(false);
+
+  // Desktop 'W' shortcut starts whisper shadowing; switching to JA unmounts and cleans up
+  await app.keyboard.press("w");
+  await app.waitFor("id:en-whisper-stop-btn");
+  await app.press("id:channel-tab-ja");
+  await app.waitFor("id:ja-workspace");
+  expect(app.shows("id:en-workspace")).toBe(false);
+});
