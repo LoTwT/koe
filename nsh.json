@@ -1,0 +1,15 @@
+{
+  "name": "koe",
+  "id": "dev.eruoo.koe",
+  "version": "0.1.0",
+  "build": 1,
+  "android": {
+    "targetSdk": 36
+  },
+  "capabilities": {
+    "audio": true,
+    "network": {
+      "hosts": ["koe-api.eruoo.dev", "koe-cdn.eruoo.dev"]
+    }
+  }
+}

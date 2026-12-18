@@ -1,0 +1,2 @@
+patchedDependencies:
+  ts-fsrs@5.3.1: patches/ts-fsrs@5.3.1.patch

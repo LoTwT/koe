@@ -1,0 +1,37 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+patchedDependencies:
+  ts-fsrs@5.3.1: a3ee4c2cb681ac807547d5bd0415b6d74b2f723c00f81b2a89e91de0c19cb04e
+
+importers:
+
+  .:
+    dependencies:
+      ts-fsrs:
+        specifier: 5.3.1
+        version: 5.3.1(patch_hash=a3ee4c2cb681ac807547d5bd0415b6d74b2f723c00f81b2a89e91de0c19cb04e)
+    devDependencies:
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
+packages:
+
+  ts-fsrs@5.3.1:
+    resolution: {integrity: sha512-PP3X4E014TX5QvteWxcrjqDkL8+NDiHhL4ACppejxSWansOndXpk/5EMljYlORRueDJL7ngL7YRC5RhBUhiJ3g==}
+    engines: {node: '>=20.0.0'}
+
+  typescript@5.9.3:
+    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
+snapshots:
+
+  ts-fsrs@5.3.1(patch_hash=a3ee4c2cb681ac807547d5bd0415b6d74b2f723c00f81b2a89e91de0c19cb04e): {}
+
+  typescript@5.9.3: {}
