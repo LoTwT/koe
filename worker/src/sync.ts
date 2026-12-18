@@ -32,6 +32,7 @@ import { replayEventsByEntity } from "../../src/core/replay.ts";
 import {
   advanceSyncCursor,
   areReviewEventsEqual,
+  MAX_SYNC_BATCH_SIZE,
   validateReviewEvent,
   validateSyncRequest,
   type EntitySnapshot,
@@ -44,6 +45,7 @@ import type { D1Database, D1PreparedStatement } from "./env.ts";
 
 export const DEFAULT_PENDING_RECOVERY_GRACE_MS = 5_000;
 const MAX_RECOVERY_ENTITIES_PER_PASS = 50;
+const MAX_JSON_NESTING_DEPTH = 64;
 
 const ALLOWED_REVIEW_EVENT_KEYS = new Set<string>([
   "event_id",
@@ -106,15 +108,150 @@ export type SyncExecutionResult =
     };
 
 function normalizeNumber(value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new RangeError("Non-finite numbers cannot be losslessly serialized in JSON");
+  }
   return Object.is(value, -0) ? 0 : value;
 }
 
-function canonicalizeValue(value: unknown): unknown {
+function isWellFormedUnicodeString(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) {
+        return false;
+      }
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return false;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function defineOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+type JsonSanitizeResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Recursively validates and canonicalizes an untrusted JSON value before shared
+ * validation or Phase 1 persistence:
+ * - Rejects non-finite numbers (`Infinity`, `-Infinity`, `NaN`, e.g. raw JSON `1e400`)
+ * - Normalizes `-0 -> 0` everywhere so `Object.is` matches SQLite/JSON round-trips
+ * - Strips `undefined` object properties, sorts keys deterministically, and uses
+ *   `Object.defineProperty` so own `"__proto__"` keys round-trip safely
+ * - Rejects non-JSON values (`bigint`, `function`, `symbol`, array `undefined`) and
+ *   excessive nesting depth
+ */
+function sanitizeJsonValue(
+  value: unknown,
+  path: string,
+  depth: number = 0,
+): JsonSanitizeResult {
+  if (depth > MAX_JSON_NESTING_DEPTH) {
+    return {
+      ok: false,
+      message: `${path} exceeds max JSON nesting depth of ${MAX_JSON_NESTING_DEPTH}`,
+    };
+  }
+  if (value === null || typeof value === "boolean") {
+    return { ok: true, value };
+  }
+  if (typeof value === "string") {
+    if (!isWellFormedUnicodeString(value)) {
+      return {
+        ok: false,
+        message: `${path} contains an unpaired UTF-16 surrogate`,
+      };
+    }
+    return { ok: true, value };
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return {
+        ok: false,
+        message: `${path} contains a non-finite number`,
+      };
+    }
+    return { ok: true, value: Object.is(value, -0) ? 0 : value };
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      if (value[i] === undefined) {
+        return {
+          ok: false,
+          message: `${path}[${i}] must not be undefined`,
+        };
+      }
+      const itemRes = sanitizeJsonValue(value[i], `${path}[${i}]`, depth + 1);
+      if (!itemRes.ok) {
+        return itemRes;
+      }
+      out.push(itemRes.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const key of keys) {
+      if (!isWellFormedUnicodeString(key)) {
+        return {
+          ok: false,
+          message: `${path} contains a property key with an unpaired UTF-16 surrogate`,
+        };
+      }
+      const prop = record[key];
+      if (prop === undefined) {
+        continue;
+      }
+      const propRes = sanitizeJsonValue(prop, `${path}.${key}`, depth + 1);
+      if (!propRes.ok) {
+        return propRes;
+      }
+      defineOwnDataProperty(out, key, propRes.value);
+    }
+    return { ok: true, value: out };
+  }
+  return {
+    ok: false,
+    message: `${path} contains unsupported JSON value type ${typeof value}`,
+  };
+}
+
+function canonicalizeValue(value: unknown, depth: number = 0): unknown {
+  if (depth > MAX_JSON_NESTING_DEPTH) {
+    throw new RangeError(`Value exceeds max JSON nesting depth of ${MAX_JSON_NESTING_DEPTH}`);
+  }
   if (typeof value === "number") {
     return normalizeNumber(value);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item));
+    return value.map((item) => {
+      if (item === undefined) {
+        throw new TypeError("Array elements must not be undefined in canonical JSON");
+      }
+      return canonicalizeValue(item, depth + 1);
+    });
   }
   if (typeof value === "object" && value !== null) {
     const record = value as Record<string, unknown>;
@@ -122,12 +259,19 @@ function canonicalizeValue(value: unknown): unknown {
     const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const key of keys) {
       if (record[key] !== undefined) {
-        sorted[key] = canonicalizeValue(record[key]);
+        defineOwnDataProperty(sorted, key, canonicalizeValue(record[key], depth + 1));
       }
     }
     return sorted;
   }
-  return value;
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return value;
+  }
+  throw new TypeError(`Unsupported value type in canonical JSON: ${typeof value}`);
 }
 
 export function canonicalJsonStringify(value: unknown): string {
@@ -136,9 +280,9 @@ export function canonicalJsonStringify(value: unknown): string {
 
 /**
  * Reconstructs a validated event into its exact 9-field canonical shape with
- * `-0 -> 0` numeric normalization and canonicalized payload so validation,
- * storage, SQL trigger comparison, and `areReviewEventsEqual` (which uses
- * `Object.is`) always operate on identical structures.
+ * `-0 -> 0` numeric normalization, finite-number enforcement, and canonicalized
+ * payload so validation, storage, SQL trigger comparison, and `areReviewEventsEqual`
+ * (which uses `Object.is`) always operate on identical structures.
  */
 export function canonicalizeReviewEvent(event: ReviewEvent): ReviewEvent {
   return {
@@ -155,24 +299,73 @@ export function canonicalizeReviewEvent(event: ReviewEvent): ReviewEvent {
 }
 
 /**
- * Validates an incoming sync request with `src/core`'s `validateSyncRequest`,
- * strictly rejects unknown top-level event fields with `400 INVALID_EVENT`,
- * and canonicalizes `-0 -> 0` and event shapes before Phase 1.
+ * Performs pre-validation JSON sanitization (rejecting non-finite numbers such as
+ * raw JSON `1e400`, normalizing `-0 -> 0` recursively, and rejecting unknown
+ * top-level event fields) BEFORE calling `src/core`'s `validateSyncRequest`,
+ * ensuring intra-batch duplicate detection, SQLite persistence, and post-Phase-1
+ * `Object.is` comparison are 100% consistent.
  */
 export function validateWorkerSyncRequest(
   input: unknown,
 ): ValidationResult<SyncRequest> {
-  const base = validateSyncRequest(input);
-  if (!base.ok) {
-    return base;
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return validateSyncRequest(input);
+  }
+  const raw = input as Record<string, unknown>;
+
+  if (
+    typeof raw.device_id !== "string" ||
+    raw.device_id.trim().length === 0
+  ) {
+    return validateSyncRequest(input);
+  }
+  if (!isWellFormedUnicodeString(raw.device_id)) {
+    return {
+      ok: false,
+      code: "INVALID_DEVICE_ID",
+      message: "SyncRequest.device_id contains an unpaired UTF-16 surrogate",
+    };
   }
 
-  const canonicalEvents: ReviewEvent[] = [];
-  for (let i = 0; i < base.value.events.length; i += 1) {
-    const event = base.value.events[i];
-    const record = event as unknown as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-      if (record[key] !== undefined && !ALLOWED_REVIEW_EVENT_KEYS.has(key)) {
+  const normalizedCursor =
+    typeof raw.cursor === "number" && Object.is(raw.cursor, -0) ? 0 : raw.cursor;
+  if (
+    typeof normalizedCursor !== "number" ||
+    !Number.isSafeInteger(normalizedCursor) ||
+    normalizedCursor < 0
+  ) {
+    return validateSyncRequest({
+      device_id: raw.device_id,
+      cursor: normalizedCursor,
+      events: raw.events,
+    });
+  }
+
+  if (!Array.isArray(raw.events) || raw.events.length > MAX_SYNC_BATCH_SIZE) {
+    return validateSyncRequest({
+      device_id: raw.device_id,
+      cursor: normalizedCursor,
+      events: raw.events,
+    });
+  }
+
+  const sanitizedEvents: unknown[] = [];
+  for (let i = 0; i < raw.events.length; i += 1) {
+    const rawEvent = raw.events[i];
+    if (
+      typeof rawEvent !== "object" ||
+      rawEvent === null ||
+      Array.isArray(rawEvent)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_EVENT",
+        message: `events[${i}]: Event must be an object`,
+      };
+    }
+    const eventRecord = rawEvent as Record<string, unknown>;
+    for (const key of Object.keys(eventRecord)) {
+      if (eventRecord[key] !== undefined && !ALLOWED_REVIEW_EVENT_KEYS.has(key)) {
         return {
           ok: false,
           code: "INVALID_EVENT",
@@ -180,15 +373,32 @@ export function validateWorkerSyncRequest(
         };
       }
     }
-    canonicalEvents.push(canonicalizeReviewEvent(event));
+    const sanitized = sanitizeJsonValue(eventRecord, `events[${i}]`);
+    if (!sanitized.ok) {
+      return {
+        ok: false,
+        code: "INVALID_EVENT",
+        message: sanitized.message,
+      };
+    }
+    sanitizedEvents.push(sanitized.value);
+  }
+
+  const validated = validateSyncRequest({
+    device_id: raw.device_id,
+    cursor: normalizedCursor,
+    events: sanitizedEvents,
+  });
+  if (!validated.ok) {
+    return validated;
   }
 
   return {
     ok: true,
     value: {
-      device_id: base.value.device_id,
-      cursor: normalizeNumber(base.value.cursor),
-      events: canonicalEvents,
+      device_id: validated.value.device_id,
+      cursor: normalizeNumber(validated.value.cursor),
+      events: validated.value.events.map(canonicalizeReviewEvent),
     },
   };
 }

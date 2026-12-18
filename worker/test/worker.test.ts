@@ -1174,6 +1174,168 @@ test("Regression R5: raw JSON -0 in cursor, occurred_at, and nested payload cano
   }
 });
 
+test("Regression R7: raw JSON overflow numbers (1e400 / -1e400) are rejected with 400 INVALID_EVENT and leave zero DB residue", async () => {
+  const { fixture, env } = createFixtureAndEnv();
+  try {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x99) });
+    const idValid = ulid(T0);
+    const idOverflowPos = ulid(T0 + 1_000);
+    const idOverflowNeg = ulid(T0 + 2_000);
+    const idOverflowTs = ulid(T0 + 3_000);
+
+    // 1. Two-event batch on empty DB: valid event + nested `1e400` (Infinity) -> 400 INVALID_EVENT, 0 DB rows.
+    const rawPosOverflow = `{"device_id":"mac-1","cursor":0,"events":[` +
+      `{"event_id":"${idValid}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r7-clean","kind":"ja_kana_listen","payload":{"source":"chart"},"occurred_at":${T0}},` +
+      `{"event_id":"${idOverflowPos}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r7-pos","kind":"ja_kana_quiz","payload":{"correct":true,"nested":{"big":1e400}},"occurred_at":${T0 + 1_000}}` +
+      `]}`;
+    const resPos = await callWorker(
+      syncRequest(null, { rawBody: rawPosOverflow }),
+      env,
+      { now: () => T0 },
+    );
+    assert.equal(resPos.status, 400);
+    const bodyPos = (await resPos.json()) as { error: { code: string } };
+    assert.equal(bodyPos.error.code, "INVALID_EVENT");
+
+    // 2. Nested `-1e400` (-Infinity) inside payload array -> 400 INVALID_EVENT.
+    const rawNegOverflow = `{"device_id":"mac-1","cursor":0,"events":[` +
+      `{"event_id":"${idOverflowNeg}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r7-neg","kind":"ja_kana_quiz","payload":{"correct":true,"arr":[-1e400]},"occurred_at":${T0 + 2_000}}` +
+      `]}`;
+    const resNeg = await callWorker(
+      syncRequest(null, { rawBody: rawNegOverflow }),
+      env,
+      { now: () => T0 + 100 },
+    );
+    assert.equal(resNeg.status, 400);
+    const bodyNeg = (await resNeg.json()) as { error: { code: string } };
+    assert.equal(bodyNeg.error.code, "INVALID_EVENT");
+
+    // 3. Overflow `occurred_at: 1e400` -> 400 INVALID_EVENT; overflow `cursor: 1e400` -> 400 INVALID_CURSOR.
+    const rawTsOverflow = `{"device_id":"mac-1","cursor":0,"events":[` +
+      `{"event_id":"${idOverflowTs}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r7-ts","kind":"ja_kana_listen","payload":{"source":"chart"},"occurred_at":1e400}` +
+      `]}`;
+    const resTs = await callWorker(
+      syncRequest(null, { rawBody: rawTsOverflow }),
+      env,
+      { now: () => T0 + 200 },
+    );
+    assert.equal(resTs.status, 400);
+    assert.equal(((await resTs.json()) as { error: { code: string } }).error.code, "INVALID_EVENT");
+
+    const resCursor = await callWorker(
+      syncRequest(null, { rawBody: `{"device_id":"mac-1","cursor":1e400,"events":[]}` }),
+      env,
+      { now: () => T0 + 300 },
+    );
+    assert.equal(resCursor.status, 400);
+    assert.equal(((await resCursor.json()) as { error: { code: string } }).error.code, "INVALID_CURSOR");
+
+    // 4. Lone UTF-16 surrogate in entity_id (not UTF-8 round-trippable in SQLite) -> 400 INVALID_EVENT, 0 DB rows.
+    const rawLoneSurrogate = `{"device_id":"mac-1","cursor":0,"events":[` +
+      `{"event_id":"${idOverflowTs}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:\\uD800","kind":"ja_kana_listen","payload":{"source":"chart"},"occurred_at":${T0 + 3_000}}` +
+      `]}`;
+    const resSurrogate = await callWorker(
+      syncRequest(null, { rawBody: rawLoneSurrogate }),
+      env,
+      { now: () => T0 + 350 },
+    );
+    assert.equal(resSurrogate.status, 400);
+    assert.equal(
+      ((await resSurrogate.json()) as { error: { code: string } }).error.code,
+      "INVALID_EVENT",
+    );
+
+    // Verify zero residual rows in review_events & entity_snapshots, even after recovery grace window.
+    const eventCount = fixture.raw
+      .prepare("SELECT COUNT(*) AS cnt FROM review_events")
+      .get() as { cnt: number };
+    const snapCount = fixture.raw
+      .prepare("SELECT COUNT(*) AS cnt FROM entity_snapshots")
+      .get() as { cnt: number };
+    assert.equal(Number(eventCount.cnt), 0);
+    assert.equal(Number(snapCount.cnt), 0);
+
+    const postGracePull = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 0, events: [] }),
+      env,
+      { now: () => T0 + 20_000 },
+    );
+    assert.equal(postGracePull.status, 200);
+    const postGraceBody = (await postGracePull.json()) as SyncResponse;
+    assert.deepEqual(postGraceBody.snapshots, []);
+    assert.equal(postGraceBody.cursor, 0);
+    assert.equal(postGraceBody.server_seq, 0);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("Regression R8: intra-batch duplicate event_id with 0 vs -0 in occurred_at and nested payload succeeds idempotently", async () => {
+  const { fixture, env } = createFixtureAndEnv();
+  try {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0xaa) });
+    const dupId = ulid(T0);
+    const conflictId = ulid(T0 + 1_000);
+    const protoId = ulid(T0 + 2_000);
+
+    // 1. Same event_id twice in one batch: one with +0, one with -0 in occurred_at and nested payload.
+    const rawIntraBatchDup = `{"device_id":"mac-1","cursor":0,"events":[` +
+      `{"event_id":"${dupId}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r8-dup","kind":"ja_kana_quiz","payload":{"correct":true,"meta":{"n":0,"arr":[0]}},"occurred_at":0},` +
+      `{"event_id":"${dupId}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r8-dup","kind":"ja_kana_quiz","payload":{"meta":{"arr":[-0],"n":-0},"correct":true},"occurred_at":-0}` +
+      `]}`;
+    const dupRes = await callWorker(
+      syncRequest(null, { rawBody: rawIntraBatchDup }),
+      env,
+      { now: () => T0 },
+    );
+    assert.equal(dupRes.status, 200);
+    const dupBody = (await dupRes.json()) as SyncResponse;
+    assert.deepEqual(dupBody.accepted_event_ids, [dupId]);
+    assert.equal(dupBody.snapshots.length, 1);
+    assert.equal(dupBody.snapshots[0].entity_id, "ja:r8-dup");
+    assert.equal(dupBody.cursor, 1);
+
+    const storedDupCount = fixture.raw
+      .prepare("SELECT COUNT(*) AS cnt FROM review_events WHERE event_id = ?")
+      .get(dupId) as { cnt: number };
+    assert.equal(Number(storedDupCount.cnt), 1);
+
+    // 2. Real intra-batch conflict (same event_id with differing semantic payload) still returns 400 CONFLICTING_EVENT_ID.
+    const rawRealConflict = `{"device_id":"mac-1","cursor":1,"events":[` +
+      `{"event_id":"${conflictId}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r8-conflict","kind":"ja_kana_quiz","payload":{"correct":true},"occurred_at":-0},` +
+      `{"event_id":"${conflictId}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r8-conflict","kind":"ja_kana_quiz","payload":{"correct":false},"occurred_at":0}` +
+      `]}`;
+    const conflictRes = await callWorker(
+      syncRequest(null, { rawBody: rawRealConflict }),
+      env,
+      { now: () => T0 + 100 },
+    );
+    assert.equal(conflictRes.status, 400);
+    assert.equal(
+      ((await conflictRes.json()) as { error: { code: string } }).error.code,
+      "CONFLICTING_EVENT_ID",
+    );
+    assert.equal(
+      fixture.raw.prepare("SELECT event_id FROM review_events WHERE event_id = ?").get(conflictId),
+      undefined,
+    );
+
+    // 3. Nested own `"__proto__"` key inside payload round-trips cleanly without prototype pollution or false 409.
+    const rawNestedProto = `{"device_id":"mac-1","cursor":1,"events":[` +
+      `{"event_id":"${protoId}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:r8-proto","kind":"ja_kana_quiz","payload":{"correct":true,"nested":{"__proto__":{"safe":1}}},"occurred_at":${T0 + 2_000}}` +
+      `]}`;
+    const protoRes = await callWorker(
+      syncRequest(null, { rawBody: rawNestedProto }),
+      env,
+      { now: () => T0 + 200 },
+    );
+    assert.equal(protoRes.status, 200);
+    assert.equal(({} as Record<string, unknown>).safe, undefined);
+  } finally {
+    fixture.close();
+  }
+});
+
 test("Regression R3: Bearer auth requires native crypto.subtle.timingSafeEqual (fail-closed 503 if missing/throwing) and supports dual-token rotation", async () => {
   const { fixture, env } = createFixtureAndEnv();
   try {
