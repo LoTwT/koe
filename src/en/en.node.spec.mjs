@@ -25,15 +25,20 @@ import {
 import {
   buildEnVocabEntityId,
   buildWordTimeline,
+  countArchivedVocab,
   createWhisperShadowingController,
   createWordSyncEngine,
   EN_SEED_PACK_SCHEMA_VERSION,
   EN_SEED_SCRIPTS,
   EN_WHISPER_PAUSE_MS,
   findActiveWordIndex,
+  formatGentleNextReviewHint,
+  locateVocabSentenceSpan,
   matchVocabNotesToWords,
   normalizeVocabLemma,
   projectEnVocabStates,
+  resolveBuiltinSegments,
+  selectEnVaultEntries,
   toBreakdownFile,
   tokenizeWords,
   validateWaveformFile,
@@ -822,4 +827,98 @@ test("PR-8 Node purity: word-sync interpolation dedup, vocab lemma/projection, a
   assert.equal(ctrl.hasActiveTimers(), false);
   assert.equal(timers.size, 0);
   assert.ok(whisperEvents.length >= 3);
+});
+
+test("PR-9 pure vault helpers: sentence span resolution, gentle FSRS interval copy, and active/archived filtering work cleanly in Node", () => {
+  const builtinSegments = resolveBuiltinSegments();
+  const seg = builtinSegments[0];
+  assert.ok(seg);
+
+  const projected = projectEnVocabStates(new Map(), [
+    {
+      event_id: "01J00000000000000000000101",
+      device_id: "dev-node",
+      schema_version: 1,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:context",
+      kind: "en_vocab_collect",
+      payload: {
+        word: "context",
+        lemma: "context",
+        clip_id: seg.id,
+        context: seg.script.sentences[1],
+      },
+      occurred_at: 1700000001000,
+    },
+    {
+      event_id: "01J00000000000000000000102",
+      device_id: "dev-node",
+      schema_version: 1,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:archived-word",
+      kind: "en_vocab_collect",
+      payload: {
+        word: "archived-word",
+        lemma: "archived-word",
+        clip_id: seg.id,
+        gloss: "已归档词",
+        context: seg.script.sentences[0],
+      },
+      occurred_at: 1700000002000,
+    },
+    {
+      event_id: "01J00000000000000000000103",
+      device_id: "dev-node",
+      schema_version: 1,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:archived-word",
+      kind: "en_vocab_archive",
+      payload: { archived: true },
+      occurred_at: 1700000003000,
+    },
+  ]);
+
+  const record = Object.fromEntries(projected.entries());
+  assert.equal(countArchivedVocab(record), 1);
+  const activeEntries = selectEnVaultEntries(record, builtinSegments, "active");
+  const archivedEntries = selectEnVaultEntries(
+    record,
+    builtinSegments,
+    "archived",
+  );
+  assert.equal(activeEntries.length, 1);
+  assert.equal(activeEntries[0].entityId, "en:vocab:context");
+  assert.equal(archivedEntries.length, 1);
+  assert.equal(archivedEntries[0].entityId, "en:vocab:archived-word");
+
+  const span = locateVocabSentenceSpan({
+    vocab: activeEntries[0].state,
+    segment: seg,
+  });
+  assert.equal(span.sentenceIndex, 1);
+  assert.equal(span.source, "estimated");
+  assert.ok(span.startSec > 0 && span.endSec > span.startSec);
+
+  const dayHint = formatGentleNextReviewHint(
+    {
+      ...activeEntries[0].state.card,
+      scheduled_days: 4,
+      due: "2026-12-22T00:00:00.000Z",
+    },
+    Date.parse("2026-12-18T00:00:00.000Z"),
+  );
+  assert.equal(dayHint, "建议 4 天后再听");
+
+  const minHint = formatGentleNextReviewHint(
+    {
+      ...activeEntries[0].state.card,
+      scheduled_days: 0,
+      due: "2026-12-18T00:10:00.000Z",
+    },
+    Date.parse("2026-12-18T00:00:00.000Z"),
+  );
+  assert.equal(minHint, "建议 10 分钟后再听");
 });

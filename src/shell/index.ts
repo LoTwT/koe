@@ -1,5 +1,12 @@
 export { AppShell, type AppShellProps } from "./AppShell.tsx";
 export {
+  detectIosNonStandaloneWeb,
+  IOS_A2HS_DISMISSED_STORAGE_KEY,
+  IosA2hsBanner,
+  type IosA2hsBannerProps,
+  type IosA2hsDetectionEnv,
+} from "./IosA2hsBanner.tsx";
+export {
   DefaultEnWorkspace,
   DefaultJaWorkspace,
   DefaultSidebarSummary,
