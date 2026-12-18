@@ -1,0 +1,55 @@
+# Cloudflare Pages headers for koe (https://koe.eruoo.dev)
+# Security headers apply globally; Cache-Control is scoped separately to avoid
+# duplicate headers or accidental immutable caching on unhashed entrypoints.
+# Every rule obeys Cloudflare Pages's single-wildcard (`*`) and unique `:param` grammar.
+
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://koe-api.eruoo.dev https://koe-cdn.eruoo.dev; media-src 'self' https://koe-cdn.eruoo.dev blob: data:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/*.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/manifest.webmanifest
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Content-hashed static assets emitted by `nsh package --target web`
+/app.:hash.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/host.:hash.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh.:hash.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh.:hash.wasm
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh-start.:hash.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh-prefetch.:hash.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh-page.:hash.css
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh-math.:hash.bin
+  Cache-Control: public, max-age=31536000, immutable
+
+/nsh-syntaxes.:hash.bin
+  Cache-Control: public, max-age=31536000, immutable
+
+/browser.:hash/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/facades/:name.:hash.js
+  Cache-Control: public, max-age=31536000, immutable

@@ -6,6 +6,9 @@
   "android": {
     "targetSdk": 36
   },
+  "web": {
+    "host": "web/media-session.js"
+  },
   "capabilities": {
     "audio": true,
     "network": {

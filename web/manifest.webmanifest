@@ -1,0 +1,13 @@
+{
+  "id": "dev.eruoo.koe",
+  "name": "koe",
+  "short_name": "koe",
+  "description": "koe — 英日双语听力与发音学习",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F8F8F7",
+  "theme_color": "#F8F8F7",
+  "icons": []
+}
