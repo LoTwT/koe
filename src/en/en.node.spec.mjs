@@ -262,6 +262,27 @@ test("pack-r2.mjs artifact validation, upload ordering, and CLI dry-run zero-wri
         }),
       /INVALID_AUDIO_FORMAT/,
     );
+
+    // Truncated mdat payload with intact +faststart moov header must fail real PCM decode verification.
+    const mdatOffset = origAudioBytes.indexOf(Buffer.from("mdat"));
+    assert.ok(mdatOffset > 0, "expected +faststart m4a fixture to contain mdat atom");
+    const truncatedMdat = origAudioBytes.subarray(0, Math.min(origAudioBytes.length - 1, mdatOffset + 16));
+    writeFileSync(audioPath0, truncatedMdat);
+    assert.throws(
+      () => probeM4aAudio(audioPath0),
+      /INVALID_AUDIO_FORMAT/,
+      "probeM4aAudio must reject truncated mdat payload behind intact moov header",
+    );
+    assert.throws(
+      () =>
+        packSeedPack({
+          scripts: subset,
+          version: "1.0.0",
+          salt: "unit-test-salt",
+          artifactsDir,
+        }),
+      /INVALID_AUDIO_FORMAT/,
+    );
     writeFileSync(audioPath0, origAudioBytes);
 
     // Tamper first segment's alignedOnFormat to "wav" and confirm packSeedPack rejects it.
@@ -299,6 +320,32 @@ test("pack-r2.mjs artifact validation, upload ordering, and CLI dry-run zero-wri
     );
     assert.equal(dryOutGuard.status, 1, "--dry-run --out-dir must fail");
     assert.equal(existsSync(dryOutDirTarget), false, "--dry-run must not create out-dir");
+
+    // CLI guard: missing/empty option values or another --flag masquerading as a value must fail before any side effect.
+    const flagAsValueCases = [
+      ["--version", "--dry-run"],
+      ["--export-scripts", "--dry-run"],
+      ["--out-dir", "--dry-run"],
+      ["--version"],
+      ["--salt", ""],
+      ["--salt", "   "],
+    ];
+    for (const cliArgs of flagAsValueCases) {
+      const res = spawnSync(process.execPath, [PACK_SCRIPT, ...cliArgs], {
+        cwd: tmpRoot,
+        encoding: "utf8",
+      });
+      assert.equal(
+        res.status,
+        1,
+        `pack-r2.mjs ${cliArgs.join(" ")} must fail cleanly with exit 1`,
+      );
+    }
+    assert.equal(
+      existsSync(join(tmpRoot, "--dry-run")),
+      false,
+      "CLI parser must never create a file or directory literally named --dry-run",
+    );
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }

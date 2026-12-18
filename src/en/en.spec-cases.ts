@@ -434,6 +434,57 @@ export function registerEnTestCases(
         "wrong word text and wrong sentence boundary must fail even when total word count matches",
       );
 
+      // Explicit expectedWordCount / expectedSentenceCount conflicting with options.sentences must fail.
+      const truncatedTimings = {
+        segmentId: "en-01-mini",
+        alignedOnFormat: "m4a" as const,
+        audioDurationMs: 1000,
+        words: [
+          { index: 0, word: "one", startMs: 0, endMs: 300, sentenceIndex: 0 },
+          { index: 1, word: "two", startMs: 350, endMs: 700, sentenceIndex: 1 },
+        ],
+      };
+      const conflictingWordCountOpt = validateWordTimings(truncatedTimings, {
+        sentences: ["one", "two three"],
+        expectedWordCount: 2,
+      });
+      assert(
+        !conflictingWordCountOpt.ok &&
+          conflictingWordCountOpt.errors.some((e) => e.code === "INVALID_OPTIONS"),
+        "conflicting expectedWordCount with options.sentences must fail with INVALID_OPTIONS",
+      );
+
+      const conflictingSentenceCountOpt = validateWordTimings(
+        {
+          segmentId: "en-01-mini",
+          alignedOnFormat: "m4a",
+          audioDurationMs: 1000,
+          words: [
+            { index: 0, word: "one", startMs: 0, endMs: 250, sentenceIndex: 0 },
+            { index: 1, word: "two", startMs: 300, endMs: 550, sentenceIndex: 1 },
+            { index: 2, word: "three", startMs: 600, endMs: 900, sentenceIndex: 1 },
+          ],
+        },
+        {
+          sentences: ["one", "two three"],
+          expectedSentenceCount: 3,
+        },
+      );
+      assert(
+        !conflictingSentenceCountOpt.ok &&
+          conflictingSentenceCountOpt.errors.some((e) => e.code === "INVALID_OPTIONS"),
+        "conflicting expectedSentenceCount with options.sentences must fail with INVALID_OPTIONS",
+      );
+
+      const missingTailWord = validateWordTimings(truncatedTimings, {
+        sentences: ["one", "two three"],
+      });
+      assert(
+        !missingTailWord.ok &&
+          missingTailWord.errors.some((e) => e.code === "WORD_COUNT_MISMATCH"),
+        "truncated timings missing trailing word from options.sentences must fail",
+      );
+
       // Malformed options defense (must return structured errors, never throw or hang).
       const malformedSentencesOpt = validateWordTimings(valid, {
         sentences: [null as unknown as string],

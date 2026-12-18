@@ -156,11 +156,63 @@ export function probeM4aAudio(audioFilePath) {
     );
   }
 
+  const durationMs = Math.max(1, Math.round(durationSec * 1000));
+
+  // Verify actual full PCM decodability (catches truncated mdat payloads behind intact +faststart moov headers).
+  const decodeSampleRate = 16000;
+  const decodeProc = spawnSync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-xerror",
+      "-i",
+      audioFilePath,
+      "-f",
+      "s16le",
+      "-ac",
+      "1",
+      "-ar",
+      String(decodeSampleRate),
+      "pipe:1",
+    ],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
+
+  if (decodeProc.error) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: ffmpeg failed to execute decode check for ${audioFilePath}: ${decodeProc.error.message}`,
+    );
+  }
+  const decodeStderr = Buffer.isBuffer(decodeProc.stderr)
+    ? decodeProc.stderr.toString("utf8").trim()
+    : String(decodeProc.stderr ?? "").trim();
+  if (decodeProc.status !== 0 || decodeStderr.length > 0) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: ffmpeg decode failed for ${audioFilePath} (exit ${decodeProc.status}): ${decodeStderr || "decode error"}`,
+    );
+  }
+
+  const pcmBytes = Buffer.isBuffer(decodeProc.stdout) ? decodeProc.stdout.length : 0;
+  const decodedSamples = Math.floor(pcmBytes / 2);
+  const decodedDurationMs = Math.round((decodedSamples / decodeSampleRate) * 1000);
+  if (decodedDurationMs <= 0) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: ffmpeg decoded zero audio samples from ${audioFilePath}`,
+    );
+  }
+  if (Math.abs(decodedDurationMs - durationMs) > MAX_DURATION_DRIFT_MS) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: decoded PCM duration (${decodedDurationMs}ms) diverges from container duration (${durationMs}ms) by > ${MAX_DURATION_DRIFT_MS}ms for ${audioFilePath}`,
+    );
+  }
+
   return {
     formatName,
     codecName: "aac",
     durationSec,
-    durationMs: Math.max(1, Math.round(durationSec * 1000)),
+    durationMs,
+    decodedDurationMs,
   };
 }
 
@@ -498,7 +550,16 @@ function nextArgValue(argv, index, flag) {
   if (index + 1 >= argv.length) {
     throw new Error(`Missing value for CLI option ${flag}`);
   }
-  return argv[index + 1];
+  const value = argv[index + 1];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Empty value for CLI option ${flag}`);
+  }
+  if (value.startsWith("--") || value === "-h") {
+    throw new Error(
+      `Missing value for CLI option ${flag} (unexpected flag ${JSON.stringify(value)})`,
+    );
+  }
+  return value;
 }
 
 function parseCliArgs(argv) {

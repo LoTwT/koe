@@ -792,6 +792,27 @@ export function validateWordTimings(
       }
       canonicalTokens = tokens;
       validatedSentencesCount = options.sentences.length;
+
+      if (
+        validatedExpectedWordCount !== undefined &&
+        validatedExpectedWordCount !== canonicalTokens.length
+      ) {
+        optionErrors.push({
+          code: "INVALID_OPTIONS",
+          path: "options.expectedWordCount",
+          message: `options.expectedWordCount (${validatedExpectedWordCount}) conflicts with options.sentences word count (${canonicalTokens.length})`,
+        });
+      }
+      if (
+        validatedExpectedSentenceCount !== undefined &&
+        validatedExpectedSentenceCount !== validatedSentencesCount
+      ) {
+        optionErrors.push({
+          code: "INVALID_OPTIONS",
+          path: "options.expectedSentenceCount",
+          message: `options.expectedSentenceCount (${validatedExpectedSentenceCount}) conflicts with options.sentences length (${validatedSentencesCount})`,
+        });
+      }
     }
   }
 
@@ -879,8 +900,9 @@ export function validateWordTimings(
   }
 
   const expectedWordCount =
-    validatedExpectedWordCount ??
-    (canonicalTokens !== undefined ? canonicalTokens.length : undefined);
+    canonicalTokens !== undefined
+      ? canonicalTokens.length
+      : validatedExpectedWordCount;
 
   if (
     expectedWordCount !== undefined &&
