@@ -1,4 +1,5 @@
 import { cleanup, mount } from "nsh";
+import { createEnShellSlots } from "./src/en/EnWorkspace.tsx";
 import { createJaAppShellSlots } from "./src/ja/index.ts";
 import {
   AppShell,
@@ -25,12 +26,14 @@ export function App(props: AppProps = {}) {
   const jaSlots = createJaAppShellSlots({
     drawerOpen: store.drawerOpen,
   });
+  const enSlots = createEnShellSlots();
 
   return (
     <AppShell
       store={store}
       slots={{
         ...jaSlots,
+        ...enSlots,
         ...props.slots,
       }}
     />
