@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { createHmac, timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -20,9 +20,16 @@ import worker, {
   buildR2AssetPath,
   buildR2CdnUrl,
   computeR2ContentHash,
+  handleFetch,
+  type HandleFetchOptions,
   type WorkerEnv,
 } from "../src/index.ts";
-import { D1_MAX_BOUND_PARAMS, SqliteD1Fixture } from "./d1-sqlite-fixture.ts";
+import {
+  D1_MAX_BOUND_PARAMS,
+  installNodeTimingSafeEqual,
+  SqliteD1Fixture,
+  type TimingSafeEqualGuard,
+} from "./d1-sqlite-fixture.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WORKER_ROOT = dirname(TEST_DIR);
@@ -32,6 +39,16 @@ const R2_CORS_PATH = join(WORKER_ROOT, "r2-cors.json");
 const PRIMARY_TOKEN = "koe-primary-secret-token-2026";
 const SECONDARY_TOKEN = "koe-secondary-rotation-token-2026";
 const T0 = Date.UTC(2026, 11, 18, 8, 0, 0, 0);
+
+let timingSafeGuard!: TimingSafeEqualGuard;
+
+before(() => {
+  timingSafeGuard = installNodeTimingSafeEqual();
+});
+
+after(() => {
+  timingSafeGuard.restore();
+});
 
 function fixedBytes(fill: number): (length: number) => Uint8Array {
   return (length: number) => new Uint8Array(length).fill(fill);
@@ -84,6 +101,14 @@ function syncRequest(
   });
 }
 
+function callWorker(
+  request: Request,
+  env: WorkerEnv,
+  options?: HandleFetchOptions,
+): Promise<Response> {
+  return options ? handleFetch(request, env, undefined, options) : worker.fetch(request, env);
+}
+
 test("worker/src runtime purity: zero node:* or nsh/* imports", () => {
   const srcDir = join(WORKER_ROOT, "src");
   const files = readdirSync(srcDir).filter((name) => name.endsWith(".ts"));
@@ -98,7 +123,7 @@ test("worker/src runtime purity: zero node:* or nsh/* imports", () => {
   }
 });
 
-test("D1 migration 0001_init.sql is idempotent and creates expected tables & indexes", () => {
+test("D1 migration 0001_init.sql is idempotent and creates expected tables, indexes, and triggers", () => {
   const fixture = new SqliteD1Fixture();
   try {
     fixture.applyMigrationFile(MIGRATION_PATH);
@@ -119,6 +144,13 @@ test("D1 migration 0001_init.sql is idempotent and creates expected tables & ind
     assert.ok(indexes.includes("idx_review_events_entity_order"));
     assert.ok(indexes.includes("idx_review_events_entity_seq"));
     assert.ok(indexes.includes("idx_entity_snapshots_last_seq"));
+
+    const triggers = fixture.raw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name ASC")
+      .all()
+      .map((r) => String(r.name));
+    assert.ok(triggers.includes("trg_review_events_conflict_guard"));
+    assert.ok(triggers.includes("trg_review_events_entity_type_guard"));
   } finally {
     fixture.close();
   }
@@ -290,7 +322,7 @@ test("POST /sync happy path: 2-batch budget, deterministic JA/EN replay, and inc
   }
 });
 
-test("POST /sync request validation: max 50 batch size succeeds under D1 100-param cap; invalid requests return 400", async () => {
+test("POST /sync request validation: max 50 batch size succeeds under D1 100-param cap; invalid requests & unknown top-level event fields (R4) return 400", async () => {
   const { fixture, env } = createFixtureAndEnv();
   try {
     const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x22) });
@@ -383,6 +415,38 @@ test("POST /sync request validation: max 50 batch size succeeds under D1 100-par
     assert.equal(hostileRes.status, 400);
     const hostileJson = (await hostileRes.json()) as { error: { code: string } };
     assert.equal(hostileJson.error.code, "INVALID_EVENT");
+
+    // Regression R4: brand-new event with unknown top-level field (e.g. `extra: 1`)
+    // must be rejected as 400 INVALID_EVENT, never inserted or misreported as 409.
+    const extraEventId = ulid(T0 + 1_100_000);
+    const extraFieldRes = await worker.fetch(
+      syncRequest({
+        device_id: "mac-1",
+        cursor: 0,
+        events: [
+          {
+            event_id: extraEventId,
+            device_id: "mac-1",
+            schema_version: SYNC_SCHEMA_VERSION,
+            channel: "ja",
+            entity_type: "ja_kana",
+            entity_id: "ja:extra-check",
+            kind: "ja_kana_listen",
+            payload: { source: "chart" },
+            occurred_at: T0 + 1_100_000,
+            extra: 1,
+          },
+        ],
+      }),
+      env,
+    );
+    assert.equal(extraFieldRes.status, 400);
+    const extraFieldJson = (await extraFieldRes.json()) as { error: { code: string } };
+    assert.equal(extraFieldJson.error.code, "INVALID_EVENT");
+    const extraStored = fixture.raw
+      .prepare("SELECT event_id FROM review_events WHERE event_id = ?")
+      .get(extraEventId);
+    assert.equal(extraStored, undefined);
   } finally {
     fixture.close();
   }
@@ -435,7 +499,7 @@ test("Idempotent retry keeps event_id in accepted_event_ids and advances cursor 
       .get() as { cnt: number };
     assert.equal(Number(countRow.cnt), 1);
 
-    // Next new event receives a gapped server_seq (e.g. 3 because INSERT OR IGNORE consumed seq 2).
+    // Next new event receives a gapped server_seq (e.g. 3 because ON CONFLICT DO NOTHING consumed seq 2).
     const event2: JaKanaEvent = {
       event_id: ulid(T0 + 5_000),
       device_id: "android-1",
@@ -474,7 +538,7 @@ test("Idempotent retry keeps event_id in accepted_event_ids and advances cursor 
   }
 });
 
-test("Cross-batch conflicting event_id is rejected with 409 and leaves no partial writes", async () => {
+test("Regression R1: cross-batch & mixed-batch conflicts roll back atomically inside Phase 1 without deleting concurrent accepted events", async () => {
   const { fixture, env } = createFixtureAndEnv();
   try {
     const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x44) });
@@ -511,8 +575,10 @@ test("Cross-batch conflicting event_id is rejected with 409 and leaves no partia
     assert.equal(conflict1Body.error.code, "CONFLICTING_EVENT_ID");
     assert.equal(conflict1Body.error.event_id, original.event_id);
 
-    // 2. Mixed batch [brandNewEvent, conflictingEvent] must reject AND clean up brandNewEvent.
-    const brandNew: JaKanaEvent = {
+    // 2. Mixed batch [newEventB, tamperedA] rolls back atomically inside SQLite Phase 1
+    // (zero compensating DELETE), so a concurrent Request B submitting newEventB can
+    // never observe an uncommitted write or lose its accepted event.
+    const eventB: JaKanaEvent = {
       event_id: ulid(T0 + 2_000),
       device_id: "mac-1",
       schema_version: SYNC_SCHEMA_VERSION,
@@ -523,19 +589,94 @@ test("Cross-batch conflicting event_id is rejected with 409 and leaves no partia
       payload: { source: "chart" },
       occurred_at: T0 + 2_000,
     };
-    const conflict2 = await worker.fetch(
-      syncRequest({ device_id: "mac-1", cursor: 1, events: [brandNew, tampered] }),
+
+    const executedSql: string[] = [];
+    const origPrepare = fixture.prepare.bind(fixture);
+    fixture.prepare = (query: string) => {
+      executedSql.push(query);
+      return origPrepare(query);
+    };
+
+    let releaseMixedPhase1!: () => void;
+    const mixedPausedBeforePhase1 = new Promise<void>((resolve) => {
+      let intercepted = false;
+      fixture.onBeforeBatch = async (ctx) => {
+        if (
+          !intercepted &&
+          ctx.statements.some((s) => s.params.includes(tampered.event_id))
+        ) {
+          intercepted = true;
+          resolve();
+          await new Promise<void>((resume) => {
+            releaseMixedPhase1 = resume;
+          });
+        }
+      };
+    });
+
+    const reqAPromise = worker.fetch(
+      syncRequest({ device_id: "mac-1", cursor: 1, events: [eventB, tampered] }),
       env,
     );
-    assert.equal(conflict2.status, 409);
+    await mixedPausedBeforePhase1;
 
-    const remainingIds = fixture.raw
+    // Concurrent Request B submits eventB cleanly while Request A is about to run Phase 1.
+    const reqBRes = await worker.fetch(
+      syncRequest({ device_id: "android-1", cursor: 0, events: [eventB] }),
+      env,
+    );
+    assert.equal(reqBRes.status, 200);
+    const reqBBody = (await reqBRes.json()) as SyncResponse;
+    assert.deepEqual(reqBBody.accepted_event_ids, [eventB.event_id]);
+
+    // Resume Request A: Phase 1 rolls back on `tampered`, returns 409, never deletes eventB.
+    releaseMixedPhase1();
+    const reqARes = await reqAPromise;
+    assert.equal(reqARes.status, 409);
+    const reqABody = (await reqARes.json()) as { error: { code: string } };
+    assert.equal(reqABody.error.code, "CONFLICTING_EVENT_ID");
+
+    // Verify ZERO DELETE statements were ever issued.
+    assert.equal(
+      executedSql.some((sql) => /^\s*DELETE\b/i.test(sql)),
+      false,
+      "Phase 1 must rely on transactional rollback, never compensating DELETE",
+    );
+
+    // Verify eventB and its snapshot are completely intact after Request A's 409!
+    const storedEventIds = fixture.raw
       .prepare("SELECT event_id FROM review_events ORDER BY server_seq ASC")
       .all()
       .map((r) => String(r.event_id));
-    assert.deepEqual(remainingIds, [original.event_id]);
+    assert.deepEqual(storedEventIds, [original.event_id, eventB.event_id]);
+    const snapO = fixture.raw
+      .prepare("SELECT entity_id FROM entity_snapshots WHERE entity_id = ?")
+      .get("ja:o") as { entity_id: string } | undefined;
+    assert.equal(snapO?.entity_id, "ja:o");
 
-    // 3. Entity type mismatch on existing entity_id must return 409 and clean up.
+    // 3. Pure mixed-batch rollback with no concurrent Request B leaves zero orphan rows.
+    const eventC: JaKanaEvent = {
+      event_id: ulid(T0 + 2_500),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:orphan-check",
+      kind: "ja_kana_listen",
+      payload: { source: "drill" },
+      occurred_at: T0 + 2_500,
+    };
+    const conflictOnly = await worker.fetch(
+      syncRequest({ device_id: "mac-1", cursor: 1, events: [eventC, tampered] }),
+      env,
+    );
+    assert.equal(conflictOnly.status, 409);
+    const orphanRow = fixture.raw
+      .prepare("SELECT event_id FROM review_events WHERE event_id = ?")
+      .get(eventC.event_id);
+    assert.equal(orphanRow, undefined);
+
+    // 4. Entity type mismatch on existing entity_id (new event_id) returns 409 and rolls back.
     const wrongType: EnVocabEvent = {
       event_id: ulid(T0 + 3_000),
       device_id: "mac-1",
@@ -548,24 +689,44 @@ test("Cross-batch conflicting event_id is rejected with 409 and leaves no partia
       occurred_at: T0 + 3_000,
     };
     const mismatchRes = await worker.fetch(
-      syncRequest({ device_id: "mac-1", cursor: 1, events: [wrongType] }),
+      syncRequest({ device_id: "mac-1", cursor: 1, events: [eventC, wrongType] }),
       env,
     );
     assert.equal(mismatchRes.status, 409);
     const mismatchBody = (await mismatchRes.json()) as { error: { code: string } };
     assert.equal(mismatchBody.error.code, "ENTITY_TYPE_MISMATCH");
 
-    const stillOnlyOriginal = fixture.raw
+    const stillStoredIds = fixture.raw
       .prepare("SELECT event_id FROM review_events ORDER BY server_seq ASC")
       .all()
       .map((r) => String(r.event_id));
-    assert.deepEqual(stillOnlyOriginal, [original.event_id]);
+    assert.deepEqual(stillStoredIds, [original.event_id, eventB.event_id]);
+
+    // 5. Duplicate event_id with altered channel/entity_type deterministically returns CONFLICTING_EVENT_ID.
+    const dupWrongType: EnVocabEvent = {
+      event_id: original.event_id,
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "ja:e",
+      kind: "en_vocab_collect",
+      payload: { word: "dup-conflict" },
+      occurred_at: T0,
+    };
+    const dupWrongTypeRes = await worker.fetch(
+      syncRequest({ device_id: "mac-1", cursor: 1, events: [dupWrongType] }),
+      env,
+    );
+    assert.equal(dupWrongTypeRes.status, 409);
+    const dupWrongTypeBody = (await dupWrongTypeRes.json()) as { error: { code: string } };
+    assert.equal(dupWrongTypeBody.error.code, "CONFLICTING_EVENT_ID");
   } finally {
     fixture.close();
   }
 });
 
-test("Out-of-order concurrent Phase 3 snapshot writes never overwrite newer last_seq watermark", async () => {
+test("Out-of-order concurrent Phase 3 snapshot writes for same entity never overwrite newer last_seq watermark", async () => {
   const { fixture, env } = createFixtureAndEnv();
   try {
     const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x55) });
@@ -595,8 +756,6 @@ test("Out-of-order concurrent Phase 3 snapshot writes never overwrite newer last
     let releaseReq1Phase3!: () => void;
     const req1PausedBeforePhase3 = new Promise<void>((resolve) => {
       fixture.onBeforeBatch = async (ctx) => {
-        // Batch #2 is Request 1's Phase 3 (upsert snapshot with last_seq = 1).
-        // Pause it so Request 2 completes Phase 1 + Phase 3 (last_seq = 2) first!
         if (ctx.batchIndex === 2) {
           resolve();
           await new Promise<void>((resume) => {
@@ -606,16 +765,18 @@ test("Out-of-order concurrent Phase 3 snapshot writes never overwrite newer last
       };
     });
 
-    const req1Promise = worker.fetch(
+    const req1Promise = callWorker(
       syncRequest({ device_id: "mac-1", cursor: 0, events: [event1] }),
       env,
+      { now: () => T0 },
     );
     await req1PausedBeforePhase3;
 
     // Request 2 runs completely while Request 1 is paused before Phase 3.
-    const req2Res = await worker.fetch(
+    const req2Res = await callWorker(
       syncRequest({ device_id: "android-1", cursor: 0, events: [event2] }),
       env,
+      { now: () => T0 + 10 },
     );
     assert.equal(req2Res.status, 200);
     const req2Body = (await req2Res.json()) as SyncResponse;
@@ -649,22 +810,294 @@ test("Out-of-order concurrent Phase 3 snapshot writes never overwrite newer last
   }
 });
 
-test("Bearer auth supports primary/secondary token rotation, rejects invalid/missing tokens with 401, and invokes crypto.subtle.timingSafeEqual when present", async () => {
+test("Regression R2a: cross-entity out-of-order Phase 3 completion holds safe cursor so no entity is permanently skipped", async () => {
   const { fixture, env } = createFixtureAndEnv();
   try {
-    // Primary token works
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x66) });
+    // First materialize an earlier entity `ja:z` at server_seq = 1 so we also verify
+    // safe partial advancement up to `< min_pending_seq`.
+    const eventZ: JaKanaEvent = {
+      event_id: ulid(T0),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:z",
+      kind: "ja_kana_listen",
+      payload: { source: "chart" },
+      occurred_at: T0,
+    };
+    const resZ = await callWorker(
+      syncRequest({ device_id: "mac-1", cursor: 0, events: [eventZ] }),
+      env,
+      { now: () => T0 },
+    );
+    assert.equal(resZ.status, 200);
+    assert.equal(((await resZ.json()) as SyncResponse).cursor, 1);
+
+    // Now Request A writes entity `ja:a` (server_seq = 2) and pauses before Phase 3.
+    const eventA: JaKanaEvent = {
+      event_id: ulid(T0 + 1_000),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:a",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0 + 1_000,
+    };
+    const eventB: JaKanaEvent = {
+      event_id: ulid(T0 + 2_000),
+      device_id: "android-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:b",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0 + 2_000,
+    };
+
+    let releaseReqAPhase3!: () => void;
+    const reqAPausedBeforePhase3 = new Promise<void>((resolve) => {
+      let paused = false;
+      fixture.onBeforeBatch = async (ctx) => {
+        if (
+          !paused &&
+          ctx.statements.some(
+            (s) =>
+              s.sql.includes("INSERT INTO entity_snapshots") &&
+              s.params[0] === "ja:a",
+          )
+        ) {
+          paused = true;
+          resolve();
+          await new Promise<void>((resume) => {
+            releaseReqAPhase3 = resume;
+          });
+        }
+      };
+    });
+
+    const reqAPromise = callWorker(
+      syncRequest({ device_id: "mac-1", cursor: 1, events: [eventA] }),
+      env,
+      { now: () => T0 + 1_000 },
+    );
+    await reqAPausedBeforePhase3;
+
+    // While Request A (server_seq = 2) is paused before Phase 3, Request B writes `ja:b` (server_seq = 3)
+    // and completes Phase 3. Safe downlink must advance cursor only to 1 (ja:z), NOT 3!
+    const reqBRes = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 0, events: [eventB] }),
+      env,
+      { now: () => T0 + 1_050 },
+    );
+    assert.equal(reqBRes.status, 200);
+    const reqBBody = (await reqBRes.json()) as SyncResponse;
+    assert.deepEqual(reqBBody.accepted_event_ids, [eventB.event_id]);
+    assert.deepEqual(
+      reqBBody.snapshots.map((s) => [s.entity_id, s.last_seq]),
+      [["ja:z", 1]],
+    );
+    assert.equal(reqBBody.cursor, 1);
+    assert.equal(reqBBody.server_seq, 3);
+
+    // Pull-only sync while Request A is still paused must obey the exact same safe cursor rule.
+    const midPull = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: reqBBody.cursor, events: [] }),
+      env,
+      { now: () => T0 + 1_100 },
+    );
+    assert.equal(midPull.status, 200);
+    const midPullBody = (await midPull.json()) as SyncResponse;
+    assert.deepEqual(midPullBody.snapshots, []);
+    assert.equal(midPullBody.cursor, 1);
+
+    // Resume Request A so `ja:a` (last_seq = 2) is materialized.
+    releaseReqAPhase3();
+    const reqARes = await reqAPromise;
+    assert.equal(reqARes.status, 200);
+
+    // Device B pulls from its previously returned cursor (1) -> receives BOTH ja:a(2) and ja:b(3)!
+    const finalPull = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: reqBBody.cursor, events: [] }),
+      env,
+      { now: () => T0 + 1_200 },
+    );
+    assert.equal(finalPull.status, 200);
+    const finalBody = (await finalPull.json()) as SyncResponse;
+    assert.deepEqual(
+      finalBody.snapshots.map((s) => [s.entity_id, s.last_seq]),
+      [
+        ["ja:a", 2],
+        ["ja:b", 3],
+      ],
+    );
+    assert.equal(finalBody.cursor, 3);
+    assert.equal(finalBody.server_seq, 3);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("Regression R2b: automatic recovery materializes orphaned Phase 3 failures on subsequent pull-only and upload syncs", async () => {
+  const { fixture, env } = createFixtureAndEnv();
+  try {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x77) });
+
+    // --- Part 1: Phase 3 failure recovered by pull-only sync ---
+    const eventA: JaKanaEvent = {
+      event_id: ulid(T0),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:recover-pull",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0,
+    };
+    const eventB: JaKanaEvent = {
+      event_id: ulid(T0 + 100),
+      device_id: "android-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:after-failure",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0 + 100,
+    };
+
+    // Inject transient D1 failure during Request A's Phase 3.
+    let failOnce = true;
+    fixture.onBeforeBatch = (ctx) => {
+      if (
+        failOnce &&
+        ctx.statements.some((s) => s.sql.includes("INSERT INTO entity_snapshots"))
+      ) {
+        failOnce = false;
+        throw new Error("Simulated D1 Phase 3 transient failure");
+      }
+    };
+
+    const failedRes = await callWorker(
+      syncRequest({ device_id: "mac-1", cursor: 0, events: [eventA] }),
+      env,
+      { now: () => T0 },
+    );
+    assert.equal(failedRes.status, 500);
+    // Event A is persisted in review_events, but has no snapshot yet.
+    const snapBefore = fixture.raw
+      .prepare("SELECT entity_id FROM entity_snapshots WHERE entity_id = ?")
+      .get("ja:recover-pull");
+    assert.equal(snapBefore, undefined);
+
+    // Another device uploads eventB immediately (within grace window): safe cursor stays 0.
+    const resB = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 0, events: [eventB] }),
+      env,
+      { now: () => T0 + 100 },
+    );
+    assert.equal(resB.status, 200);
+    const bodyB = (await resB.json()) as SyncResponse;
+    assert.deepEqual(bodyB.snapshots, []);
+    assert.equal(bodyB.cursor, 0);
+
+    // Once past the 5s recovery grace window, a pull-only sync recovers `ja:recover-pull`
+    // and unblocks both snapshots cleanly!
+    const pullRecovered = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 0, events: [] }),
+      env,
+      { now: () => T0 + 6_000 },
+    );
+    assert.equal(pullRecovered.status, 200);
+    const pullRecoveredBody = (await pullRecovered.json()) as SyncResponse;
+    assert.deepEqual(
+      pullRecoveredBody.snapshots.map((s) => [s.entity_id, s.last_seq]),
+      [
+        ["ja:recover-pull", 1],
+        ["ja:after-failure", 2],
+      ],
+    );
+    assert.equal(pullRecoveredBody.cursor, 2);
+
+    // --- Part 2: Phase 3 failure recovered by subsequent upload sync ---
+    const eventC: JaKanaEvent = {
+      event_id: ulid(T0 + 10_000),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:recover-upload",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0 + 10_000,
+    };
+    const eventD: JaKanaEvent = {
+      event_id: ulid(T0 + 16_000),
+      device_id: "android-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:triggers-upload-recovery",
+      kind: "ja_kana_listen",
+      payload: { source: "drill" },
+      occurred_at: T0 + 16_000,
+    };
+
+    failOnce = true;
+    const failedResC = await callWorker(
+      syncRequest({ device_id: "mac-1", cursor: 2, events: [eventC] }),
+      env,
+      { now: () => T0 + 10_000 },
+    );
+    assert.equal(failedResC.status, 500);
+
+    // Upload sync after grace window recovers `ja:recover-upload` AND persists `ja:triggers-upload-recovery`.
+    const uploadRecovered = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 2, events: [eventD] }),
+      env,
+      { now: () => T0 + 16_000 },
+    );
+    assert.equal(uploadRecovered.status, 200);
+    const uploadRecoveredBody = (await uploadRecovered.json()) as SyncResponse;
+    assert.deepEqual(uploadRecoveredBody.accepted_event_ids, [eventD.event_id]);
+    assert.deepEqual(
+      uploadRecoveredBody.snapshots.map((s) => [s.entity_id, s.last_seq]),
+      [
+        ["ja:recover-upload", 3],
+        ["ja:triggers-upload-recovery", 4],
+      ],
+    );
+    assert.equal(uploadRecoveredBody.cursor, 4);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("Regression R3: Bearer auth requires native crypto.subtle.timingSafeEqual (fail-closed 503 if missing/throwing) and supports dual-token rotation", async () => {
+  const { fixture, env } = createFixtureAndEnv();
+  try {
+    // Primary token works and evaluates all configured slots (no short-circuit)
+    timingSafeGuard.resetCallCount();
     const primaryRes = await worker.fetch(
       syncRequest({ device_id: "mac-1", cursor: 0, events: [] }, { token: PRIMARY_TOKEN }),
       env,
     );
     assert.equal(primaryRes.status, 200);
+    assert.equal(timingSafeGuard.callCount, 2);
 
-    // Secondary rotation token works
+    // Secondary rotation token works and evaluates all configured slots
+    timingSafeGuard.resetCallCount();
     const secondaryRes = await worker.fetch(
       syncRequest({ device_id: "mac-1", cursor: 0, events: [] }, { token: SECONDARY_TOKEN }),
       env,
     );
     assert.equal(secondaryRes.status, 200);
+    assert.equal(timingSafeGuard.callCount, 2);
 
     // Missing token -> 401
     const missingRes = await worker.fetch(
@@ -704,32 +1137,38 @@ test("Bearer auth supports primary/secondary token rotation, rejects invalid/mis
     );
     assert.equal(unconfiguredRes.status, 503);
 
-    // Simulate Cloudflare Workers `crypto.subtle.timingSafeEqual` and verify it is invoked.
-    let timingSafeCalls = 0;
+    // Missing native crypto.subtle.timingSafeEqual -> fail-closed 503 (even with valid token!)
     const subtle = crypto.subtle as SubtleCrypto & {
       timingSafeEqual?: (a: ArrayBufferView | ArrayBuffer, b: ArrayBufferView | ArrayBuffer) => boolean;
     };
-    const previous = subtle.timingSafeEqual;
-    subtle.timingSafeEqual = (a, b) => {
-      timingSafeCalls += 1;
-      const viewA = a instanceof ArrayBuffer ? new Uint8Array(a) : new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-      const viewB = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      return nodeTimingSafeEqual(viewA, viewB);
-    };
+    const savedImpl = subtle.timingSafeEqual;
     try {
-      const workersRes = await worker.fetch(
-        syncRequest({ device_id: "mac-1", cursor: 0, events: [] }, { token: SECONDARY_TOKEN }),
+      delete subtle.timingSafeEqual;
+      const missingNativeRes = await worker.fetch(
+        syncRequest({ device_id: "mac-1", cursor: 0, events: [] }, { token: PRIMARY_TOKEN }),
         env,
       );
-      assert.equal(workersRes.status, 200);
-      // Both primary and secondary slots must be evaluated (no short-circuit).
-      assert.equal(timingSafeCalls, 2);
+      assert.equal(missingNativeRes.status, 503);
+      const missingNativeBody = (await missingNativeRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(missingNativeBody.error.code, "TIMING_SAFE_EQUAL_UNAVAILABLE");
+
+      // Throwing native crypto.subtle.timingSafeEqual -> fail-closed 503
+      subtle.timingSafeEqual = () => {
+        throw new Error("Simulated SubtleCrypto.timingSafeEqual failure");
+      };
+      const throwingNativeRes = await worker.fetch(
+        syncRequest({ device_id: "mac-1", cursor: 0, events: [] }, { token: PRIMARY_TOKEN }),
+        env,
+      );
+      assert.equal(throwingNativeRes.status, 503);
+      const throwingNativeBody = (await throwingNativeRes.json()) as {
+        error: { code: string };
+      };
+      assert.equal(throwingNativeBody.error.code, "TIMING_SAFE_EQUAL_UNAVAILABLE");
     } finally {
-      if (previous === undefined) {
-        delete subtle.timingSafeEqual;
-      } else {
-        subtle.timingSafeEqual = previous;
-      }
+      subtle.timingSafeEqual = savedImpl;
     }
   } finally {
     fixture.close();

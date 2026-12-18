@@ -9,6 +9,7 @@
  *   tests can deterministically interleave concurrent multi-phase `/sync` requests.
  */
 
+import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type {
@@ -18,6 +19,56 @@ import type {
 } from "../src/env.ts";
 
 export const D1_MAX_BOUND_PARAMS = 100;
+
+export interface TimingSafeEqualGuard {
+  get callCount(): number;
+  resetCallCount(): void;
+  restore(): void;
+}
+
+/**
+ * Installs Node's native `crypto.timingSafeEqual` onto `crypto.subtle.timingSafeEqual`
+ * to emulate Cloudflare Workers' native runtime API during Node test runs.
+ */
+export function installNodeTimingSafeEqual(): TimingSafeEqualGuard {
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (
+      a: ArrayBufferView | ArrayBuffer,
+      b: ArrayBufferView | ArrayBuffer,
+    ) => boolean;
+  };
+  const previous = subtle.timingSafeEqual;
+  let calls = 0;
+
+  subtle.timingSafeEqual = (a, b) => {
+    calls += 1;
+    const viewA =
+      a instanceof ArrayBuffer
+        ? new Uint8Array(a)
+        : new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const viewB =
+      b instanceof ArrayBuffer
+        ? new Uint8Array(b)
+        : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    return nodeTimingSafeEqual(viewA, viewB);
+  };
+
+  return {
+    get callCount() {
+      return calls;
+    },
+    resetCallCount() {
+      calls = 0;
+    },
+    restore() {
+      if (previous === undefined) {
+        delete subtle.timingSafeEqual;
+      } else {
+        subtle.timingSafeEqual = previous;
+      }
+    },
+  };
+}
 
 export interface SqliteD1HookContext {
   readonly batchIndex: number;

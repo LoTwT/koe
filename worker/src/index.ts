@@ -7,11 +7,15 @@
  * - `OPTIONS *`: strict CORS preflight
  */
 
-import { SYNC_SCHEMA_VERSION, validateSyncRequest } from "../../src/core/sync-types.ts";
+import { SYNC_SCHEMA_VERSION } from "../../src/core/sync-types.ts";
 import { verifySyncAuthorization } from "./auth.ts";
 import { buildCorsHeaders, evaluateCorsOrigin } from "./cors.ts";
 import type { WorkerEnv, WorkerExecutionContext } from "./env.ts";
-import { executeThreePhaseSync } from "./sync.ts";
+import {
+  DEFAULT_PENDING_RECOVERY_GRACE_MS,
+  executeThreePhaseSync,
+  validateWorkerSyncRequest,
+} from "./sync.ts";
 
 export {
   buildR2AssetPath,
@@ -35,8 +39,12 @@ export {
   type CorsEvaluation,
 } from "./cors.ts";
 export {
+  canonicalizeReviewEvent,
   canonicalJsonStringify,
+  DEFAULT_PENDING_RECOVERY_GRACE_MS,
   executeThreePhaseSync,
+  validateWorkerSyncRequest,
+  type ExecuteSyncOptions,
   type SyncExecutionResult,
 } from "./sync.ts";
 export type {
@@ -49,6 +57,11 @@ export type {
   WorkerEnv,
   WorkerExecutionContext,
 } from "./env.ts";
+
+export interface HandleFetchOptions {
+  readonly now?: () => number;
+  readonly pendingRecoveryGraceMs?: number;
+}
 
 function jsonResponse(
   body: unknown,
@@ -94,7 +107,9 @@ export async function handleFetch(
   request: Request,
   env: WorkerEnv,
   _ctx?: WorkerExecutionContext,
+  options?: HandleFetchOptions,
 ): Promise<Response> {
+  const nowFn = options?.now ?? (() => Date.now());
   const cors = evaluateCorsOrigin(request, env);
   if (!cors.allowed) {
     return errorResponse(
@@ -138,7 +153,7 @@ export async function handleFetch(
         ok: true,
         service: "koe-api",
         schema_version: SYNC_SCHEMA_VERSION,
-        timestamp: Date.now(),
+        timestamp: nowFn(),
       },
       200,
       cors.origin,
@@ -183,7 +198,7 @@ export async function handleFetch(
       );
     }
 
-    const validated = validateSyncRequest(rawBody);
+    const validated = validateWorkerSyncRequest(rawBody);
     if (!validated.ok) {
       return errorResponse(
         400,
@@ -194,7 +209,11 @@ export async function handleFetch(
     }
 
     try {
-      const result = await executeThreePhaseSync(env.DB, validated.value);
+      const result = await executeThreePhaseSync(env.DB, validated.value, {
+        nowMs: nowFn(),
+        pendingRecoveryGraceMs:
+          options?.pendingRecoveryGraceMs ?? DEFAULT_PENDING_RECOVERY_GRACE_MS,
+      });
       if (!result.ok) {
         const details: Record<string, unknown> = {};
         if (result.event_id !== undefined) {

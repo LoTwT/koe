@@ -3,9 +3,9 @@
  * (`SYNC_TOKEN_PRIMARY` + optional `SYNC_TOKEN_SECONDARY`).
  *
  * Hashes both incoming and configured tokens with SHA-256 to a fixed 32-byte
- * digest before comparison so token length is never leaked, then compares
- * using `crypto.subtle.timingSafeEqual` (Cloudflare Workers native) with a
- * constant-time bitwise fallback for standard WebCrypto runtimes (e.g. Node).
+ * digest before comparison so token length is never leaked, then strictly
+ * requires native `crypto.subtle.timingSafeEqual` (fail-closed 503 if missing
+ * or throwing).
  */
 
 import type { WorkerEnv } from "./env.ts";
@@ -13,7 +13,10 @@ import type { WorkerEnv } from "./env.ts";
 const textEncoder = new TextEncoder();
 
 interface SubtleCryptoWithTimingSafeEqual extends SubtleCrypto {
-  timingSafeEqual?: (a: ArrayBufferView | ArrayBuffer, b: ArrayBufferView | ArrayBuffer) => boolean;
+  timingSafeEqual?: (
+    a: ArrayBufferView | ArrayBuffer,
+    b: ArrayBufferView | ArrayBuffer,
+  ) => boolean;
 }
 
 export type AuthCheckResult =
@@ -21,7 +24,10 @@ export type AuthCheckResult =
   | {
       readonly ok: false;
       readonly status: 401 | 503;
-      readonly code: "UNAUTHORIZED" | "AUTH_NOT_CONFIGURED";
+      readonly code:
+        | "UNAUTHORIZED"
+        | "AUTH_NOT_CONFIGURED"
+        | "TIMING_SAFE_EQUAL_UNAVAILABLE";
       readonly message: string;
     };
 
@@ -30,19 +36,19 @@ async function sha256Bytes(value: string): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+/**
+ * Compares two equal-length byte arrays via native `crypto.subtle.timingSafeEqual`.
+ * Fails closed (throws) when native `timingSafeEqual` is unavailable.
+ */
 export function timingSafeBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  const subtle = crypto.subtle as SubtleCryptoWithTimingSafeEqual;
+  if (typeof subtle.timingSafeEqual !== "function") {
+    throw new Error("Native crypto.subtle.timingSafeEqual is unavailable");
+  }
   if (a.byteLength !== b.byteLength) {
     return false;
   }
-  const subtle = crypto.subtle as SubtleCryptoWithTimingSafeEqual;
-  if (typeof subtle.timingSafeEqual === "function") {
-    return subtle.timingSafeEqual(a, b);
-  }
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i += 1) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
+  return Boolean(subtle.timingSafeEqual(a, b));
 }
 
 export function extractBearerToken(authorizationHeader: string | null): string | null {
@@ -81,6 +87,16 @@ export async function verifySyncAuthorization(
     };
   }
 
+  const subtle = crypto.subtle as SubtleCryptoWithTimingSafeEqual;
+  if (typeof subtle.timingSafeEqual !== "function") {
+    return {
+      ok: false,
+      status: 503,
+      code: "TIMING_SAFE_EQUAL_UNAVAILABLE",
+      message: "Native crypto.subtle.timingSafeEqual is unavailable in this runtime",
+    };
+  }
+
   const incomingToken = extractBearerToken(request.headers.get("Authorization"));
   if (incomingToken === null) {
     return {
@@ -97,7 +113,17 @@ export async function verifySyncAuthorization(
   // Evaluate every configured slot without early exit to avoid leaking slot index.
   for (const candidate of candidates) {
     const candidateDigest = await sha256Bytes(candidate.token);
-    const isMatch = timingSafeBytesEqual(incomingDigest, candidateDigest);
+    let isMatch: boolean;
+    try {
+      isMatch = timingSafeBytesEqual(incomingDigest, candidateDigest);
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        code: "TIMING_SAFE_EQUAL_UNAVAILABLE",
+        message: "Native crypto.subtle.timingSafeEqual failed during verification",
+      };
+    }
     if (isMatch && matchedSlot === null) {
       matchedSlot = candidate.slot;
     }
