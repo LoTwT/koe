@@ -1,4 +1,5 @@
 import {
+  batch,
   computed,
   signal,
   type Accessor,
@@ -9,12 +10,14 @@ import {
   createInitialJaKanaState,
   replayJaKanaEvents,
 } from "../core/ja-leitner.ts";
-import type {
-  JaKanaEvent,
-  JaKanaListenEvent,
-  JaKanaQuizEvent,
-  JaKanaSnapshot,
-  JaKanaState,
+import {
+  normalizeReviewEvents,
+  type JaKanaEvent,
+  type JaKanaListenEvent,
+  type JaKanaQuizEvent,
+  type JaKanaSnapshot,
+  type JaKanaState,
+  type ReviewEvent,
 } from "../core/sync-types.ts";
 import {
   createReviewEventFactory,
@@ -51,6 +54,13 @@ import {
 
 export type JaMobileView = "chart" | "quiz" | "complete";
 
+export type JaPlaybackState =
+  | "idle"
+  | "playing"
+  | "muted"
+  | "missing_asset"
+  | "error";
+
 export interface JaStoreOptions {
   readonly storage: KoeStorage;
   readonly syncClient: SyncClient;
@@ -72,7 +82,6 @@ export interface StartQuizRoundOptions {
 export interface RecordJaEventResult {
   readonly ok: boolean;
   readonly event?: JaKanaEvent;
-  readonly snapshot?: JaKanaSnapshot;
   readonly errorCode?: string;
 }
 
@@ -112,25 +121,71 @@ export function createVoicePlayerClipAdapter(
 }
 
 /**
- * Computes an optimistic local `JaKanaSnapshot` while preserving the remote sync
- * high-water mark (`last_seq`) so server sync remains strictly monotonic.
+ * Projects live 46-kana learning states by layering pending `ja_kana` Outbox events
+ * (sorted deterministically by `(occurred_at ASC, event_id ASC)`) on top of
+ * server-authoritative `cards:xx` snapshots without mutating persisted snapshots.
  */
-export function computeOptimisticJaSnapshot(
-  existing: JaKanaSnapshot | null,
-  event: JaKanaEvent,
-): JaKanaSnapshot {
-  if (existing === null) {
-    return replayJaKanaEvents(event.entity_id, [event], 0);
+export function projectJaKanaStates(
+  authoritativeSnapshots: ReadonlyMap<string, JaKanaSnapshot>,
+  outboxEvents: readonly ReviewEvent[],
+): Map<string, JaKanaState> {
+  const jaEvents: JaKanaEvent[] = [];
+  for (const event of outboxEvents) {
+    if (event.channel === "ja" && event.entity_type === "ja_kana") {
+      jaEvents.push(event);
+    }
   }
-  const nextState = applyJaKanaEvent(existing.state, event);
-  return {
-    channel: "ja",
-    entity_type: "ja_kana",
-    entity_id: existing.entity_id,
-    last_seq: existing.last_seq,
-    updated_at: Math.max(existing.updated_at, event.occurred_at),
-    state: nextState,
-  };
+
+  const ordered = jaEvents.length > 0 ? normalizeReviewEvents(jaEvents) : [];
+  const pendingByEntity = new Map<string, JaKanaEvent[]>();
+  for (const event of ordered) {
+    const list = pendingByEntity.get(event.entity_id);
+    if (list) {
+      list.push(event);
+    } else {
+      pendingByEntity.set(event.entity_id, [event]);
+    }
+  }
+
+  const projected = new Map<string, JaKanaState>();
+  for (const entry of JA_SEION_KANA) {
+    const baseSnap = authoritativeSnapshots.get(entry.id) ?? null;
+    const pending = pendingByEntity.get(entry.id);
+
+    if (!pending || pending.length === 0) {
+      projected.set(
+        entry.id,
+        baseSnap ? baseSnap.state : createInitialJaKanaState(),
+      );
+      continue;
+    }
+
+    if (baseSnap === null) {
+      projected.set(
+        entry.id,
+        replayJaKanaEvents(entry.id, pending, 0).state,
+      );
+      continue;
+    }
+
+    let nextState = baseSnap.state;
+    for (const event of pending) {
+      nextState = applyJaKanaEvent(nextState, event);
+    }
+    projected.set(entry.id, nextState);
+  }
+
+  return projected;
+}
+
+function filterJaOutboxEvents(events: readonly ReviewEvent[]): JaKanaEvent[] {
+  const result: JaKanaEvent[] = [];
+  for (const event of events) {
+    if (event.channel === "ja" && event.entity_type === "ja_kana") {
+      result.push(event);
+    }
+  }
+  return result;
 }
 
 export class JaStore {
@@ -139,15 +194,20 @@ export class JaStore {
   readonly voicePlayer: VoicePlayer;
   readonly audio: JaAudioService;
 
-  readonly snapshotsById: Signal<ReadonlyMap<string, JaKanaSnapshot>>;
+  readonly authoritativeSnapshotsById: Signal<
+    ReadonlyMap<string, JaKanaSnapshot>
+  >;
+  readonly pendingOutboxEvents: Signal<readonly JaKanaEvent[]>;
   readonly selectedKanaId: Signal<string>;
   readonly selectedWordId: Signal<string | null>;
   readonly hintMode: Signal<boolean>;
   readonly mobileView: Signal<JaMobileView>;
   readonly quizSession: Signal<JaQuizSessionState | null>;
   readonly lastAudioResult: Signal<JaAudioPlayResult | null>;
+  readonly playbackState: Signal<JaPlaybackState>;
   readonly activeAudioItemId: Signal<string | null>;
   readonly storageNotice: Signal<string | null>;
+  readonly lastAnswerSaveFailed: Signal<boolean>;
   readonly hydrated: Signal<boolean>;
 
   readonly kanaStateById: Accessor<ReadonlyMap<string, JaKanaState>>;
@@ -165,12 +225,17 @@ export class JaStore {
   private readonly unsubSync: () => void;
   private readonly unsubAudioEnd: () => void;
   private readonly unsubAudioError: () => void;
+  private readonly unsubAudioState: () => void;
 
-  private eventFactoryPromise: Promise<(input: ReviewEventInput) => JaKanaEvent> | null =
-    null;
+  private eventFactoryPromise: Promise<
+    (input: ReviewEventInput) => JaKanaEvent
+  > | null = null;
   private writeQueueTail: Promise<void> = Promise.resolve();
   private roundCounter = 0;
+  private audioOpSeq = 0;
   private hintUsedForCurrentQuestion = false;
+  private settlingQuiz = false;
+  private sawSyncing = false;
   private lastObservedSyncKey: string;
   private disposed = false;
 
@@ -186,26 +251,28 @@ export class JaStore {
       assets: options.assets,
     });
 
-    this.snapshotsById = signal<ReadonlyMap<string, JaKanaSnapshot>>(new Map());
+    this.authoritativeSnapshotsById = signal<
+      ReadonlyMap<string, JaKanaSnapshot>
+    >(new Map());
+    this.pendingOutboxEvents = signal<readonly JaKanaEvent[]>([]);
     this.selectedKanaId = signal<string>(JA_SEION_KANA[0].id);
     this.selectedWordId = signal<string | null>(null);
     this.hintMode = signal<boolean>(false);
     this.mobileView = signal<JaMobileView>("chart");
     this.quizSession = signal<JaQuizSessionState | null>(null);
     this.lastAudioResult = signal<JaAudioPlayResult | null>(null);
+    this.playbackState = signal<JaPlaybackState>("idle");
     this.activeAudioItemId = signal<string | null>(null);
     this.storageNotice = signal<string | null>(null);
+    this.lastAnswerSaveFailed = signal<boolean>(false);
     this.hydrated = signal<boolean>(false);
 
-    this.kanaStateById = computed(() => {
-      const snaps = this.snapshotsById();
-      const map = new Map<string, JaKanaState>();
-      for (const entry of JA_SEION_KANA) {
-        const snap = snaps.get(entry.id);
-        map.set(entry.id, snap ? snap.state : createInitialJaKanaState());
-      }
-      return map;
-    });
+    this.kanaStateById = computed(() =>
+      projectJaKanaStates(
+        this.authoritativeSnapshotsById(),
+        this.pendingOutboxEvents(),
+      ),
+    );
 
     this.litKanaIds = computed(() => collectLitKanaIds(this.kanaStateById()));
 
@@ -249,13 +316,19 @@ export class JaStore {
 
     const initialSync = this.syncClient.getState();
     this.lastObservedSyncKey = syncWatermarkKey(initialSync);
+    this.sawSyncing = initialSync.status === "syncing";
 
     this.unsubSync = this.syncClient.subscribe((nextSync) => {
       if (this.disposed) {
         return;
       }
+      if (nextSync.status === "syncing") {
+        this.sawSyncing = true;
+        return;
+      }
       const key = syncWatermarkKey(nextSync);
-      if (key !== this.lastObservedSyncKey) {
+      if (this.sawSyncing || key !== this.lastObservedSyncKey) {
+        this.sawSyncing = false;
         this.lastObservedSyncKey = key;
         void this.reloadFromStorage();
       }
@@ -263,13 +336,22 @@ export class JaStore {
 
     this.unsubAudioEnd = this.voicePlayer.onEnd(() => {
       if (!this.disposed) {
-        this.activeAudioItemId.set(null);
+        this.clearActivePlaybackIfStopped();
       }
     });
 
     this.unsubAudioError = this.voicePlayer.onError(() => {
       if (!this.disposed) {
-        this.activeAudioItemId.set(null);
+        this.clearActivePlaybackIfStopped();
+      }
+    });
+
+    this.unsubAudioState = this.voicePlayer.onStateChange((snap) => {
+      if (this.disposed) {
+        return;
+      }
+      if (snap.state === "idle" || snap.state === "ended") {
+        this.clearActivePlaybackIfStopped();
       }
     });
   }
@@ -284,28 +366,46 @@ export class JaStore {
     }
   }
 
-  private async readSnapshotsDirectly(): Promise<void> {
+  private async readPersistedProjectionDirectly(): Promise<void> {
     if (this.disposed) {
       return;
     }
-    const snapshots = await this.storage.getSnapshotsByChannel("ja");
+    // Acquire the outbox lock so authoritative snapshots and pending outbox events
+    // are read consistently without intersecting an in-flight outbox mutation.
+    const { snapshots, outbox } = await this.storage.withOutboxLock(
+      async () => {
+        const [jaSnapshots, rawOutbox] = await Promise.all([
+          this.storage.getSnapshotsByChannel("ja"),
+          this.storage.readOutbox(),
+        ]);
+        return { snapshots: jaSnapshots, outbox: rawOutbox };
+      },
+    );
     if (this.disposed) {
       return;
     }
-    const nextMap = new Map<string, JaKanaSnapshot>();
+
+    const nextSnaps = new Map<string, JaKanaSnapshot>();
     for (const snap of snapshots) {
       if (snap.channel === "ja" && snap.entity_type === "ja_kana") {
-        nextMap.set(snap.entity_id, snap);
+        nextSnaps.set(snap.entity_id, snap);
       }
     }
-    this.snapshotsById.set(nextMap);
+    const nextPending = filterJaOutboxEvents(outbox);
+
+    batch(() => {
+      this.authoritativeSnapshotsById.set(nextSnaps);
+      this.pendingOutboxEvents.set(nextPending);
+    });
   }
 
   reloadFromStorage(): Promise<void> {
     if (this.disposed) {
       return Promise.resolve();
     }
-    const task = this.writeQueueTail.then(() => this.readSnapshotsDirectly());
+    const task = this.writeQueueTail.then(() =>
+      this.readPersistedProjectionDirectly(),
+    );
     this.writeQueueTail = task.then(
       () => undefined,
       () => undefined,
@@ -325,11 +425,19 @@ export class JaStore {
     this.hintMode.set(enabled);
     this.audio.setMuted(enabled);
     if (enabled) {
+      this.audioOpSeq += 1;
       this.activeAudioItemId.set(null);
+      this.playbackState.set("muted");
       const session = this.quizSession();
-      if (session && session.phase === "question" && session.currentAnswer === null) {
+      if (
+        session &&
+        session.phase === "question" &&
+        session.currentAnswer === null
+      ) {
         this.hintUsedForCurrentQuestion = true;
       }
+    } else if (this.playbackState() === "muted") {
+      this.playbackState.set("idle");
     }
   }
 
@@ -346,6 +454,7 @@ export class JaStore {
   }> {
     const entry = JA_KANA_BY_ID.get(kanaId);
     if (!entry) {
+      this.stopAudio();
       return {
         audio: { ok: false, reason: "unknown_item", query: kanaId },
         eventResult: { ok: false, errorCode: "UNKNOWN_KANA" },
@@ -357,7 +466,7 @@ export class JaStore {
 
     const [audio, eventResult] = await Promise.all([
       this.playKanaAudioOnly(entry.id),
-      this.enqueueAndApplyEvent({
+      this.enqueueJaEvent({
         channel: "ja",
         entity_type: "ja_kana",
         entity_id: entry.id,
@@ -374,24 +483,19 @@ export class JaStore {
   }
 
   async playWord(wordIdOrKana: string): Promise<JaAudioPlayResult> {
+    const opSeq = this.beginExclusiveAudioOp();
     const res = await this.audio.playWord(wordIdOrKana);
-    if (!this.disposed) {
-      this.lastAudioResult.set(res);
-      if (res.ok) {
-        this.selectedWordId.set(res.itemId);
-        this.activeAudioItemId.set(res.itemId);
-      } else {
-        if (res.itemId) {
-          this.selectedWordId.set(res.itemId);
-        }
-        this.activeAudioItemId.set(null);
-      }
+    if (this.disposed || this.audioOpSeq !== opSeq) {
+      return res;
     }
+    this.applyAudioResult(res, true);
     return res;
   }
 
   startQuizRound(options: StartQuizRoundOptions = {}): JaQuizSessionState {
     const roundId = ++this.roundCounter;
+    this.settlingQuiz = false;
+    this.lastAnswerSaveFailed.set(false);
     const session = createQuizRound(this.kanaStateById(), {
       roundId,
       rng: this.rngFn,
@@ -431,7 +535,9 @@ export class JaStore {
     return this.playKanaAudioOnly(current.target.id);
   }
 
-  async answerQuizOption(optionIndex: number): Promise<RecordJaEventResult | null> {
+  async answerQuizOption(
+    optionIndex: number,
+  ): Promise<RecordJaEventResult | null> {
     const currentSession = this.quizSession();
     if (
       !currentSession ||
@@ -452,9 +558,10 @@ export class JaStore {
       return null;
     }
 
+    this.lastAnswerSaveFailed.set(false);
     this.quizSession.set(nextSession);
 
-    return this.enqueueAndApplyEvent({
+    const res = await this.enqueueJaEvent({
       channel: "ja",
       entity_type: "ja_kana",
       entity_id: outcome.target.id,
@@ -464,15 +571,62 @@ export class JaStore {
         hint_used: outcome.hintUsed,
       },
     });
+
+    if (!this.disposed && !res.ok) {
+      this.lastAnswerSaveFailed.set(true);
+    }
+
+    return res;
   }
 
-  advanceQuiz(options: { readonly autoPlay?: boolean } = {}): void {
+  async advanceQuiz(
+    options: { readonly autoPlay?: boolean } = {},
+  ): Promise<void> {
     const currentSession = this.quizSession();
     if (
       !currentSession ||
       currentSession.phase !== "question" ||
-      currentSession.currentAnswer === null
+      currentSession.currentAnswer === null ||
+      this.settlingQuiz
     ) {
+      return;
+    }
+
+    const isCompletingRound =
+      currentSession.currentIndex + 1 >= currentSession.questions.length;
+
+    if (isCompletingRound) {
+      // R3 invariant: await all queued persistence writes in this round before
+      // computing JA-3 mastery gains so failed enqueues never produce fake lit/unlock claims.
+      this.settlingQuiz = true;
+      try {
+        await this.flushPendingWrites();
+      } finally {
+        this.settlingQuiz = false;
+      }
+
+      if (this.disposed) {
+        return;
+      }
+      const latestSession = this.quizSession();
+      if (
+        !latestSession ||
+        latestSession.roundId !== currentSession.roundId ||
+        latestSession.phase !== "question" ||
+        latestSession.currentAnswer === null
+      ) {
+        return;
+      }
+
+      const completedSession = advanceQuizSession(
+        latestSession,
+        this.kanaStateById(),
+      );
+      this.hintUsedForCurrentQuestion = this.hintMode();
+      this.lastAnswerSaveFailed.set(false);
+      this.quizSession.set(completedSession);
+      this.stopAudio();
+      this.mobileView.set("complete");
       return;
     }
 
@@ -481,13 +635,8 @@ export class JaStore {
       this.kanaStateById(),
     );
     this.hintUsedForCurrentQuestion = this.hintMode();
+    this.lastAnswerSaveFailed.set(false);
     this.quizSession.set(nextSession);
-
-    if (nextSession.phase === "complete") {
-      this.stopAudio();
-      this.mobileView.set("complete");
-      return;
-    }
 
     if (options.autoPlay !== false) {
       const nextQuestion = nextSession.questions[nextSession.currentIndex];
@@ -503,9 +652,11 @@ export class JaStore {
   }
 
   stopAudio(): void {
+    this.audioOpSeq += 1;
     this.audio.stop();
     if (!this.disposed) {
       this.activeAudioItemId.set(null);
+      this.playbackState.set(this.hintMode() ? "muted" : "idle");
     }
   }
 
@@ -514,18 +665,71 @@ export class JaStore {
       return;
     }
     this.disposed = true;
+    this.audioOpSeq += 1;
     this.unsubSync();
     this.unsubAudioEnd();
     this.unsubAudioError();
+    this.unsubAudioState();
     this.audio.dispose();
   }
 
-  private async playKanaAudioOnly(kanaId: string): Promise<JaAudioPlayResult> {
-    const res = await this.audio.playKana(kanaId);
+  private beginExclusiveAudioOp(): number {
+    this.audioOpSeq += 1;
+    // R5 invariant: every new playback request (including muted / missing-asset paths)
+    // immediately invalidates and stops any previous active clip.
+    this.audio.stop();
     if (!this.disposed) {
-      this.lastAudioResult.set(res);
-      this.activeAudioItemId.set(res.ok ? res.itemId : null);
+      this.activeAudioItemId.set(null);
     }
+    return this.audioOpSeq;
+  }
+
+  private clearActivePlaybackIfStopped(): void {
+    this.activeAudioItemId.set(null);
+    if (this.playbackState() === "playing") {
+      this.playbackState.set(this.hintMode() ? "muted" : "idle");
+    }
+  }
+
+  private applyAudioResult(res: JaAudioPlayResult, isWord: boolean): void {
+    this.lastAudioResult.set(res);
+    if (res.ok) {
+      if (isWord) {
+        this.selectedWordId.set(res.itemId);
+      }
+      const vpState = this.voicePlayer.state;
+      if (vpState === "playing" || vpState === "loading") {
+        this.activeAudioItemId.set(res.itemId);
+        this.playbackState.set("playing");
+      } else {
+        this.activeAudioItemId.set(null);
+        this.playbackState.set(this.hintMode() ? "muted" : "idle");
+      }
+      return;
+    }
+
+    if (isWord && res.itemId) {
+      this.selectedWordId.set(res.itemId);
+    }
+    this.activeAudioItemId.set(null);
+    if (res.reason === "muted") {
+      this.playbackState.set("muted");
+    } else if (res.reason === "missing_asset") {
+      this.playbackState.set("missing_asset");
+    } else if (res.reason === "preempted" || res.reason === "disposed") {
+      this.playbackState.set(this.hintMode() ? "muted" : "idle");
+    } else {
+      this.playbackState.set("error");
+    }
+  }
+
+  private async playKanaAudioOnly(kanaId: string): Promise<JaAudioPlayResult> {
+    const opSeq = this.beginExclusiveAudioOp();
+    const res = await this.audio.playKana(kanaId);
+    if (this.disposed || this.audioOpSeq !== opSeq) {
+      return res;
+    }
+    this.applyAudioResult(res, false);
     return res;
   }
 
@@ -544,7 +748,7 @@ export class JaStore {
     return this.eventFactoryPromise;
   }
 
-  private enqueueAndApplyEvent(
+  private enqueueJaEvent(
     input:
       | {
           readonly channel: "ja";
@@ -563,82 +767,60 @@ export class JaStore {
   ): Promise<RecordJaEventResult> {
     const occurredAt = this.nowFn();
 
-    // Immediate in-memory optimistic preview so rapid UI interactions (e.g. Answer -> Enter)
-    // observe the updated kana status right away while persistence runs serialized below.
-    if (!this.disposed && this.hydrated()) {
-      const currentMap = this.snapshotsById();
-      const previewEvent = {
-        event_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        device_id: "preview",
-        schema_version: 1 as const,
-        channel: input.channel,
-        entity_type: input.entity_type,
-        entity_id: input.entity_id,
-        kind: input.kind,
-        payload: input.payload,
-        occurred_at: occurredAt,
-      } as JaKanaEvent;
-      const existingInMemory = currentMap.get(input.entity_id) ?? null;
-      const previewSnapshot = computeOptimisticJaSnapshot(
-        existingInMemory,
-        previewEvent,
-      );
-      const nextMap = new Map(currentMap);
-      nextMap.set(input.entity_id, previewSnapshot);
-      this.snapshotsById.set(nextMap);
-    }
-
-    const task = this.writeQueueTail.then(async (): Promise<RecordJaEventResult> => {
-      const buildEvent = await this.getEventFactory();
-      const event = buildEvent({
-        ...input,
-        occurred_at: occurredAt,
-      });
-
-      const enqueueRes = await this.syncClient.enqueueEvent(event);
-      if (!enqueueRes.ok) {
-        if (!this.disposed) {
-          this.storageNotice.set(
-            `本地存储空间不足，已保留原有进度（${enqueueRes.code}）`,
-          );
-          await this.readSnapshotsDirectly();
+    const task = this.writeQueueTail.then(
+      async (): Promise<RecordJaEventResult> => {
+        if (this.disposed) {
+          return { ok: false, errorCode: "DISPOSED" };
         }
-        return { ok: false, errorCode: enqueueRes.code };
-      }
 
-      const rawExisting = await this.storage.getSnapshot(event.entity_id);
-      const existing: JaKanaSnapshot | null =
-        rawExisting &&
-        rawExisting.channel === "ja" &&
-        rawExisting.entity_type === "ja_kana"
-          ? rawExisting
-          : null;
+        const buildEvent = await this.getEventFactory();
+        const event = buildEvent({
+          ...input,
+          occurred_at: occurredAt,
+        });
 
-      const nextSnapshot = computeOptimisticJaSnapshot(existing, event);
-      const writeRes = await this.storage.putSnapshot(nextSnapshot);
-      if (!writeRes.ok) {
-        if (!this.disposed) {
-          this.storageNotice.set(
-            `快照保存达到存储上限，已有数据已保留（${writeRes.code}）`,
-          );
-          await this.readSnapshotsDirectly();
+        let enqueueRes: Awaited<ReturnType<SyncClient["enqueueEvent"]>>;
+        try {
+          enqueueRes = await this.syncClient.enqueueEvent(event);
+        } catch (err) {
+          const code =
+            typeof err === "object" &&
+            err !== null &&
+            "code" in err &&
+            typeof (err as { code?: unknown }).code === "string"
+              ? (err as { code: string }).code
+              : "ENQUEUE_ERROR";
+          if (!this.disposed) {
+            this.storageNotice.set(
+              `进度保存失败，已保留原有进度（${code}）`,
+            );
+          }
+          return { ok: false, errorCode: code };
         }
-        return { ok: false, errorCode: writeRes.code };
-      }
 
-      if (!this.disposed) {
-        this.storageNotice.set(null);
-        const nextMap = new Map(this.snapshotsById());
-        nextMap.set(nextSnapshot.entity_id, nextSnapshot);
-        this.snapshotsById.set(nextMap);
-      }
+        if (!enqueueRes.ok) {
+          if (!this.disposed) {
+            this.storageNotice.set(
+              `进度保存失败：本地存储空间不足，已保留原有进度（${enqueueRes.code}）`,
+            );
+          }
+          return { ok: false, errorCode: enqueueRes.code };
+        }
 
-      return {
-        ok: true,
-        event,
-        snapshot: nextSnapshot,
-      };
-    });
+        if (!this.disposed) {
+          this.storageNotice.set(null);
+          const current = this.pendingOutboxEvents();
+          if (!current.some((e) => e.event_id === event.event_id)) {
+            this.pendingOutboxEvents.set([...current, event]);
+          }
+        }
+
+        return {
+          ok: true,
+          event,
+        };
+      },
+    );
 
     this.writeQueueTail = task.then(
       () => undefined,

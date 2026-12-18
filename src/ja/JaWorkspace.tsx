@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, Scroll, Text, View } from "nsh";
+import { cleanup, effect, keymap, Scroll, Text, View, type Accessor } from "nsh";
 import type {
   AppShellSlots,
   ChannelSlotContext,
@@ -15,6 +15,7 @@ import { JA_SEION_COUNT } from "./kana-manifest.ts";
 export interface JaWorkspaceProps {
   readonly store: JaStore;
   readonly ctx: ChannelSlotContext;
+  readonly drawerOpen?: Accessor<boolean>;
 }
 
 export interface JaSidebarExtraProps {
@@ -24,6 +25,7 @@ export interface JaSidebarExtraProps {
 
 export interface JaAppShellSlotsOptions {
   readonly store?: JaStore;
+  readonly drawerOpen?: Accessor<boolean>;
   readonly assets?:
     | JaAudioAssetMap
     | ReadonlyMap<string, string>
@@ -58,9 +60,9 @@ export function JaWorkspace(props: JaWorkspaceProps) {
   });
 
   // Desktop keyboard shortcuts strictly scoped to active desktop JA workspace.
-  // `when: "notEditing"` guarantees SettingsDrawer text inputs are never hijacked.
+  // Disabled whenever settings drawer is open (R4), and `when: "notEditing"` protects text inputs.
   effect(() => {
-    if (!ctx.isDesktop()) {
+    if (!ctx.isDesktop() || props.drawerOpen?.()) {
       return;
     }
 
@@ -95,7 +97,7 @@ export function JaWorkspace(props: JaWorkspaceProps) {
               session.phase === "question" &&
               session.currentAnswer !== null
             ) {
-              store.advanceQuiz({ autoPlay: true });
+              void store.advanceQuiz({ autoPlay: true });
             } else if (!session || session.phase === "complete") {
               store.startQuizRound({ navigate: false, autoPlay: true });
             }
@@ -471,7 +473,11 @@ export function createJaAppShellSlots(
 
   return {
     renderJaWorkspace: (ctx) => (
-      <JaWorkspace store={resolveStore(ctx)} ctx={ctx} />
+      <JaWorkspace
+        store={resolveStore(ctx)}
+        ctx={ctx}
+        drawerOpen={options.drawerOpen}
+      />
     ),
     renderJaSidebarExtra: (ctx) => (
       <JaSidebarExtra store={resolveStore(ctx)} ctx={ctx} />

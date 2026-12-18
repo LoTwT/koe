@@ -1,8 +1,7 @@
-import { Scroll, Text, View, type Accessor } from "nsh";
+import { Scroll, Text, View, windowSize, type Accessor } from "nsh";
 import type { JaKanaStatus } from "../core/sync-types.ts";
 import type { ResolvedTheme } from "../theme/index.ts";
-import type { JaAudioPlayResult } from "./ja-audio.ts";
-import type { JaStore } from "./ja-store.ts";
+import type { JaPlaybackState, JaStore } from "./ja-store.ts";
 import {
   JA_SEION_COUNT,
   buildJaKanaGrid,
@@ -26,28 +25,22 @@ export interface JaChartViewProps {
 }
 
 function describeAudioStatus(
-  result: JaAudioPlayResult | null,
+  playbackState: JaPlaybackState,
   muted: boolean,
 ): string {
-  if (muted) {
+  if (muted || playbackState === "muted") {
     return "静音模式 · 看提示照常学";
   }
-  if (!result) {
-    return "点格试听 · 清音图鉴";
-  }
-  if (result.ok) {
+  if (playbackState === "playing") {
     return "清音播音中";
   }
-  if (result.reason === "muted") {
-    return "静音模式 · 看提示照常学";
-  }
-  if (result.reason === "missing_asset") {
+  if (playbackState === "missing_asset") {
     return "离线音轨待装入 · 静音照常练";
   }
-  if (result.reason === "preempted") {
-    return "点格试听 · 清音图鉴";
+  if (playbackState === "error") {
+    return "当前静音播放 · 不影响练习";
   }
-  return "当前静音播放 · 不影响练习";
+  return "点格试听 · 清音图鉴";
 }
 
 function kanaCellColors(
@@ -89,6 +82,12 @@ function kanaCellColors(
 export function JaChartView(props: JaChartViewProps) {
   const { store, theme } = props;
   const isDesktopLayout = Boolean(props.desktop);
+  // R6: compact mobile geometry for short viewports (e.g. 360x640, 375x667) so all
+  // 10 rows x 5 columns fit completely on screen without clipping row 9.
+  const isCompactMobile = () => !isDesktopLayout && windowSize().height < 720;
+
+  const cellHeight = () =>
+    isDesktopLayout ? 46 : isCompactMobile() ? 36 : 39;
 
   const renderCell = (cell: JaKanaGridCell) => {
     if (cell.kind === "empty") {
@@ -97,7 +96,7 @@ export function JaChartView(props: JaChartViewProps) {
           testID={`ja-empty-slot-${cell.slot.row}-${cell.slot.col}`}
           style={{
             flex: 1,
-            height: isDesktopLayout ? 46 : 39,
+            height: cellHeight(),
             backgroundColor: "transparent",
           }}
         />
@@ -120,7 +119,7 @@ export function JaChartView(props: JaChartViewProps) {
         }}
         style={{
           flex: 1,
-          height: isDesktopLayout ? 46 : 39,
+          height: cellHeight(),
           borderRadius: theme().radius.sm,
           borderWidth: colors().borderWidth,
           borderStyle: colors().borderStyle,
@@ -135,8 +134,8 @@ export function JaChartView(props: JaChartViewProps) {
           <View
             style={{
               position: "absolute",
-              top: 4,
-              right: 4,
+              top: 3,
+              right: 3,
               width: 4,
               height: 4,
               borderRadius: theme().radius.full,
@@ -146,9 +145,9 @@ export function JaChartView(props: JaChartViewProps) {
         </If>
         <Text
           style={{
-            fontSize: isDesktopLayout ? 18 : 16,
+            fontSize: isDesktopLayout ? 18 : isCompactMobile() ? 15 : 16,
             fontWeight: 500,
-            lineHeight: isDesktopLayout ? 20 : 18,
+            lineHeight: isDesktopLayout ? 20 : isCompactMobile() ? 16 : 18,
             color: colors().charColor,
           }}
         >
@@ -156,8 +155,8 @@ export function JaChartView(props: JaChartViewProps) {
         </Text>
         <Text
           style={{
-            fontSize: isDesktopLayout ? 10 : 9.5,
-            lineHeight: 11,
+            fontSize: isDesktopLayout ? 10 : isCompactMobile() ? 9 : 9.5,
+            lineHeight: isCompactMobile() ? 10 : 11,
             color: colors().romajiColor,
           }}
         >
@@ -172,8 +171,12 @@ export function JaChartView(props: JaChartViewProps) {
       testID="ja-chart-scroll"
       style={{ flex: 1 }}
       contentStyle={{
-        padding: isDesktopLayout ? 0 : theme().spacing[3],
-        gap: theme().spacing[3],
+        padding: isDesktopLayout
+          ? 0
+          : isCompactMobile()
+            ? theme().spacing[2]
+            : theme().spacing[3],
+        gap: isCompactMobile() ? 6 : theme().spacing[3],
       }}
     >
       {/* Positive Cumulative Progress Strip (Mobile JA-1) */}
@@ -184,8 +187,10 @@ export function JaChartView(props: JaChartViewProps) {
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            paddingHorizontal: theme().spacing[3],
-            paddingVertical: 10,
+            paddingHorizontal: isCompactMobile()
+              ? 10
+              : theme().spacing[3],
+            paddingVertical: isCompactMobile() ? 6 : 10,
             borderRadius: theme().radius.lg,
             backgroundColor: theme().surface.surface,
             borderWidth: 1,
@@ -201,7 +206,7 @@ export function JaChartView(props: JaChartViewProps) {
           >
             <Text
               style={{
-                fontSize: 13,
+                fontSize: isCompactMobile() ? 12 : 13,
                 color: theme().surface.textSecondary,
               }}
             >
@@ -210,7 +215,7 @@ export function JaChartView(props: JaChartViewProps) {
             <Text
               testID="ja-lit-count"
               style={{
-                fontSize: 20,
+                fontSize: isCompactMobile() ? 17 : 20,
                 fontWeight: 600,
                 color: theme().channels.ja.accent,
               }}
@@ -219,7 +224,7 @@ export function JaChartView(props: JaChartViewProps) {
             </Text>
             <Text
               style={{
-                fontSize: 12,
+                fontSize: isCompactMobile() ? 11 : 12,
                 color: theme().surface.textMuted,
               }}
             >
@@ -231,7 +236,7 @@ export function JaChartView(props: JaChartViewProps) {
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 10,
+              gap: isCompactMobile() ? 8 : 10,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -289,8 +294,12 @@ export function JaChartView(props: JaChartViewProps) {
           borderWidth: 1,
           borderColor: theme().surface.separator,
           borderRadius: theme().radius.lg,
-          padding: isDesktopLayout ? theme().spacing[4] : theme().spacing[3],
-          gap: theme().spacing[2],
+          padding: isDesktopLayout
+            ? theme().spacing[4]
+            : isCompactMobile()
+              ? theme().spacing[2]
+              : theme().spacing[3],
+          gap: isCompactMobile() ? 6 : theme().spacing[2],
         }}
       >
         <View
@@ -316,7 +325,7 @@ export function JaChartView(props: JaChartViewProps) {
             testID="ja-audio-status-pill"
             style={{
               paddingHorizontal: 8,
-              paddingVertical: 3,
+              paddingVertical: isCompactMobile() ? 2 : 3,
               borderRadius: theme().radius.sm,
               backgroundColor: theme().channels.ja.accentSoft,
             }}
@@ -328,7 +337,7 @@ export function JaChartView(props: JaChartViewProps) {
                 color: theme().channels.ja.accent,
               }}
             >
-              {describeAudioStatus(store.lastAudioResult(), store.hintMode())}
+              {describeAudioStatus(store.playbackState(), store.hintMode())}
             </Text>
           </View>
         </View>
@@ -337,13 +346,15 @@ export function JaChartView(props: JaChartViewProps) {
         <View
           testID="ja-selected-kana-panel"
           style={{
-            paddingHorizontal: theme().spacing[3],
-            paddingVertical: theme().spacing[2],
+            paddingHorizontal: isCompactMobile()
+              ? theme().spacing[2]
+              : theme().spacing[3],
+            paddingVertical: isCompactMobile() ? 6 : theme().spacing[2],
             borderRadius: theme().radius.md,
             backgroundColor: theme().surface.bg,
             borderWidth: 1,
             borderColor: theme().surface.separator,
-            gap: 4,
+            gap: isCompactMobile() ? 2 : 4,
           }}
         >
           <View
@@ -363,7 +374,7 @@ export function JaChartView(props: JaChartViewProps) {
               <Text
                 testID="ja-selected-kana-char"
                 style={{
-                  fontSize: 20,
+                  fontSize: isCompactMobile() ? 17 : 20,
                   fontWeight: 600,
                   color: theme().channels.ja.accent,
                 }}
@@ -373,7 +384,7 @@ export function JaChartView(props: JaChartViewProps) {
               <Text
                 testID="ja-selected-kana-romaji"
                 style={{
-                  fontSize: 13,
+                  fontSize: isCompactMobile() ? 12 : 13,
                   fontWeight: 600,
                   color: theme().surface.text,
                 }}
@@ -422,8 +433,8 @@ export function JaChartView(props: JaChartViewProps) {
           <Text
             testID="ja-selected-kana-hint"
             style={{
-              fontSize: 12,
-              lineHeight: 18,
+              fontSize: isCompactMobile() ? 11 : 12,
+              lineHeight: isCompactMobile() ? 15 : 18,
               color: theme().surface.textSecondary,
             }}
           >
@@ -435,14 +446,14 @@ export function JaChartView(props: JaChartViewProps) {
         <View
           testID="ja-kana-grid"
           accessibilityLabel="46 平假名清音图鉴"
-          style={{ gap: isDesktopLayout ? 5 : 4 }}
+          style={{ gap: isDesktopLayout ? 5 : isCompactMobile() ? 3 : 4 }}
         >
           {KANA_GRID.map((row, rowIndex) => (
             <View
               testID={`ja-grid-row-${rowIndex}`}
               style={{
                 flexDirection: "row",
-                gap: isDesktopLayout ? 5 : 4,
+                gap: isDesktopLayout ? 5 : isCompactMobile() ? 3 : 4,
               }}
             >
               {row.map((cell) => renderCell(cell))}
@@ -460,7 +471,7 @@ export function JaChartView(props: JaChartViewProps) {
             accessibilityLabel="开始 1 分钟 5 音快刷"
             onPress={() => props.onStartQuiz?.()}
             style={{
-              height: 46,
+              height: isCompactMobile() ? 42 : 46,
               borderRadius: theme().radius.md,
               backgroundColor: theme().channels.ja.accentFill,
               alignItems: "center",

@@ -229,16 +229,30 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node, JA slot renders
   expect(app.requests()).toHaveLength(0);
 });
 
-test("App shell smoke test: desktop JA slot renders isolated sidebar extra and dual-column studio", async () => {
+test("App shell smoke test: desktop JA slot renders isolated sidebar extra, dual-column studio, and blocks shortcuts while settings drawer is open", async () => {
   const app = await open("./App.tsx", {
-    width: 1180,
+    width: 900,
     height: 800,
     colorScheme: "light",
   });
 
+  await app.waitUntil(() => app.shows("id:ja-quiz-view"));
   expect(app.shows("id:desktop-sidebar")).toBe(true);
   expect(app.shows("id:ja-sidebar-extra")).toBe(true);
   expect(app.shows("id:ja-desktop-studio")).toBe(true);
   expect(app.shows("id:ja-kana-grid")).toBe(true);
   expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
+
+  // R4: Opening settings drawer without focusing an input blocks desktop '1' shortcut
+  await app.press("id:sync-dot-trigger");
+  expect(app.shows("id:settings-drawer")).toBe(true);
+  await app.keyboard.press("1");
+  expect(app.shows("id:ja-quiz-feedback")).toBe(false);
+  expect(app.storage().outbox).toBeUndefined();
+
+  // Closing settings drawer restores desktop '1' shortcut cleanly
+  await app.press("id:settings-drawer-close");
+  await app.keyboard.press("1");
+  await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
+  await app.waitUntil(() => app.storage().outbox !== undefined);
 });

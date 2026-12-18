@@ -1,14 +1,13 @@
 import { Scroll, Text, View, type Accessor } from "nsh";
 import type { JaKanaStatus } from "../core/sync-types.ts";
 import type { ResolvedTheme } from "../theme/index.ts";
-import type { JaAudioPlayResult } from "./ja-audio.ts";
 import {
   getRelatedWordsForKana,
   type JaQuizAnswerRecord,
   type JaQuizQuestion,
   type JaQuizSessionState,
 } from "./ja-quiz.ts";
-import type { JaStore } from "./ja-store.ts";
+import type { JaPlaybackState, JaStore } from "./ja-store.ts";
 import { JA_SEION_COUNT } from "./kana-manifest.ts";
 
 const STATUS_LABELS: Readonly<Record<JaKanaStatus, string>> = {
@@ -25,13 +24,13 @@ export interface JaQuizViewProps {
 }
 
 function describeQuizAudioNote(
-  result: JaAudioPlayResult | null,
+  playbackState: JaPlaybackState,
   hintMode: boolean,
 ): string {
-  if (hintMode) {
+  if (hintMode || playbackState === "muted") {
     return "静音看提示模式 · 根据下方读音与记忆提示选出假名";
   }
-  if (result && !result.ok && result.reason === "missing_asset") {
+  if (playbackState === "missing_asset") {
     return "当前离线音轨待装入 · 可点右上角「静音 / 看提示」照常完成本局";
   }
   return "点击上方按钮可随时重播 · 清音四选一";
@@ -126,6 +125,30 @@ export function JaQuizView(props: JaQuizViewProps) {
           gap: theme().spacing[3],
         }}
       >
+        {/* Storage failure banner (R3): clearly surface unsaved progress */}
+        <If when={store.storageNotice() !== null}>
+          <View
+            testID="ja-quiz-storage-notice"
+            style={{
+              padding: theme().spacing[3],
+              borderRadius: theme().radius.md,
+              backgroundColor: theme().semantic.learningSoft,
+              borderWidth: 1,
+              borderColor: theme().semantic.learningBorder,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                lineHeight: 18,
+                color: theme().semantic.learning,
+              }}
+            >
+              {store.storageNotice() ?? ""}
+            </Text>
+          </View>
+        </If>
+
         {/* Positive Summary Hero (zero streaks, zero countdown, zero error-rate penalty) */}
         <View
           style={{
@@ -864,7 +887,7 @@ export function JaQuizView(props: JaQuizViewProps) {
               color: theme().surface.textMuted,
             }}
           >
-            {describeQuizAudioNote(store.lastAudioResult(), store.hintMode())}
+            {describeQuizAudioNote(store.playbackState(), store.hintMode())}
           </Text>
 
           {/* Silent / Hint Cue Box */}
@@ -919,6 +942,30 @@ export function JaQuizView(props: JaQuizViewProps) {
             {renderOptionCard(3)}
           </View>
         </View>
+
+        {/* Storage failure notice during quiz (R3) */}
+        <If when={store.storageNotice() !== null}>
+          <View
+            testID="ja-quiz-storage-notice"
+            style={{
+              padding: theme().spacing[3],
+              borderRadius: theme().radius.md,
+              backgroundColor: theme().semantic.learningSoft,
+              borderWidth: 1,
+              borderColor: theme().semantic.learningBorder,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                lineHeight: 18,
+                color: theme().semantic.learning,
+              }}
+            >
+              {store.storageNotice() ?? ""}
+            </Text>
+          </View>
+        </If>
 
         {/* Post-Answer Calm Feedback Card */}
         <If when={answer !== null}>
@@ -993,9 +1040,13 @@ export function JaQuizView(props: JaQuizViewProps) {
                       : theme().semantic.learning,
                   }}
                 >
-                  {answer?.correct
-                    ? `${STATUS_LABELS[targetStatus]} · 清音`
-                    : "轻提示 · 稍后复现"}
+                  {store.lastAnswerSaveFailed()
+                    ? "保存失败 · 进度未变"
+                    : answer?.correct
+                      ? `${STATUS_LABELS[targetStatus]} · 清音`
+                      : answer?.requeued
+                        ? "轻提示 · 稍后复现"
+                        : "轻提示 · 已复现"}
                 </Text>
               </View>
             </View>
@@ -1032,7 +1083,9 @@ export function JaQuizView(props: JaQuizViewProps) {
             testID="ja-quiz-next-btn"
             role="button"
             accessibilityLabel={isLastQuestion ? "完成本局查看成果" : "下一题"}
-            onPress={() => store.advanceQuiz({ autoPlay: true })}
+            onPress={() => {
+              void store.advanceQuiz({ autoPlay: true });
+            }}
             style={{
               height: 44,
               borderRadius: theme().radius.md,

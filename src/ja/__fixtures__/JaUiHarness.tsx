@@ -1,5 +1,5 @@
-import { mount } from "nsh";
-import { AppShell } from "../../shell/index.ts";
+import { cleanup, mount } from "nsh";
+import { AppShell, createShellStore } from "../../shell/index.ts";
 import { createJaAppShellSlots } from "../JaWorkspace.tsx";
 import sampleAUrl from "./sample-a.m4a";
 
@@ -7,7 +7,7 @@ import sampleAUrl from "./sample-a.m4a";
  * Deterministic test harness mounting the real `AppShell` + `createJaAppShellSlots`
  * with bundled `.m4a` fixtures for selected kana/words and a deterministic RNG
  * so UI tests can verify `VoicePlayer` traces, missing-asset fallback, Q5 requeue,
- * newly unlocked words, and desktop keyboard shortcuts without flaky randomness.
+ * newly unlocked words, drawer-aware shortcuts, and desktop studio behavior.
  */
 function makeDeterministicRng(): () => number {
   let state = 0x12345678;
@@ -18,7 +18,13 @@ function makeDeterministicRng(): () => number {
 }
 
 export function JaUiHarness() {
+  const store = createShellStore();
+  cleanup(() => {
+    store.dispose();
+  });
+
   const jaSlots = createJaAppShellSlots({
+    drawerOpen: store.drawerOpen,
     assets: {
       "ja/kana/a.m4a": sampleAUrl,
       "ja/kana/i.m4a": sampleAUrl,
@@ -29,7 +35,7 @@ export function JaUiHarness() {
     rng: makeDeterministicRng(),
   });
 
-  return <AppShell slots={jaSlots} />;
+  return <AppShell store={store} slots={jaSlots} />;
 }
 
 mount(JaUiHarness);

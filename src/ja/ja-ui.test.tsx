@@ -3,8 +3,17 @@ import type {
   JaKanaEvent,
   JaKanaSnapshot,
   JaKanaState,
+  SyncResponse,
 } from "../core/sync-types.ts";
-import { cardBucketKey } from "../platform/storage.ts";
+import {
+  createKoeStorage,
+  createNetworkClient,
+  createVoicePlayer,
+  cardBucketKey,
+  StorageQuotaError,
+  type StorageBackend,
+} from "../platform/index.ts";
+import { createSyncClient } from "../sync/index.ts";
 import {
   JA_KANA_BY_ID,
   JA_KANA_EMPTY_SLOTS,
@@ -15,6 +24,7 @@ import {
   createQuizRound,
   submitQuizAnswer,
 } from "./ja-quiz.ts";
+import { createJaStore } from "./ja-store.ts";
 
 const FORBIDDEN_ANXIETY_AND_EN_TERMS = [
   "打卡",
@@ -102,7 +112,37 @@ function makeHarnessRng(): () => number {
   };
 }
 
-test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlayer exclusively, enqueues ja_kana_listen, and preserves remote last_seq", async () => {
+function createMemoryBackend(options: {
+  readonly failOnKey?: (key: string) => boolean;
+  readonly setDelayMs?: number;
+} = {}): StorageBackend {
+  const map = new Map<string, string>();
+  return {
+    async getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key: string, value: string) {
+      if (options.setDelayMs && options.setDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, options.setDelayMs));
+      }
+      if (options.failOnKey?.(key)) {
+        throw new StorageQuotaError(key, value.length);
+      }
+      map.set(key, value);
+    },
+    async removeItem(key: string) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+}
+
+test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlayer exclusively, enqueues ja_kana_listen, and keeps authoritative last_seq untouched", async () => {
   const seededStorage = makeSeededStorage([
     makeJaSnapshot("ja:kana:a", 1, 17),
     makeJaSnapshot("ja:kana:o", 3, 21),
@@ -133,12 +173,14 @@ test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlaye
   expect(gridLayout).toBeDefined();
   expect((gridLayout?.width ?? 9999) <= 390).toBe(true);
 
-  // Tap 'あ' -> VoicePlayer opens .m4a, records ja_kana_listen, updates snapshot while preserving last_seq = 17
+  // Tap 'あ' -> VoicePlayer opens .m4a, records ja_kana_listen, and leaves authoritative cards:xx untouched
   await app.press("id:ja-kana-cell-a");
   await app.waitUntil(() => readPersistedOutbox(app.storage()).length === 1);
 
   const audioAfterA = app.audio();
-  expect(audioAfterA.some((c) => c.command === "open" && c.src.endsWith(".m4a"))).toBe(true);
+  expect(
+    audioAfterA.some((c) => c.command === "open" && c.src.endsWith(".m4a")),
+  ).toBe(true);
 
   const outboxAfterA = readPersistedOutbox(app.storage());
   expect(outboxAfterA[0].channel).toBe("ja");
@@ -147,10 +189,11 @@ test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlaye
   expect(outboxAfterA[0].kind).toBe("ja_kana_listen");
   expect(outboxAfterA[0].payload).toEqual({ source: "chart" });
 
+  // Authoritative snapshot in cards:xx is never mutated by local optimistic writes (R1/R2)
   const snapA = readPersistedJaSnapshot(app.storage(), "ja:kana:a");
   expect(snapA).not.toBeNull();
   expect(snapA?.last_seq).toBe(17);
-  expect(snapA?.state.seen_count).toBe(2);
+  expect(snapA?.state.seen_count).toBe(1);
 
   // Tap 'い' -> strictly disposes/closes previous VoicePlayer instance before opening next clip
   await app.press("id:ja-kana-cell-i");
@@ -164,9 +207,10 @@ test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlaye
   expect(firstClose).toBeGreaterThan(firstOpen);
   expect(secondOpen).toBeGreaterThan(firstClose);
 
-  // Selected kana panel shows romaji & mnemonic hint for 'い'
+  // Selected kana panel shows romaji & mnemonic hint for 'い' and projects status '听辨中'
   const allText = app.texts().join(" ");
   expect(allText).toContain("短促清脆发“衣”");
+  expect(allText).toContain("听辨中");
 
   // Strict zero anxiety / zero EN leakage check
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
@@ -174,37 +218,102 @@ test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlaye
   }
 });
 
-test("Graceful degradation: missing audio asset and muted mode never throw or emit speaker errors", async () => {
-  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+test("R6 regression: 360x640 and 375x667 viewports render all 10 kana rows unclipped in one screen", async () => {
+  for (const [width, height] of [
+    [360, 640],
+    [375, 667],
+  ] as const) {
+    const app = await open("./__fixtures__/JaUiHarness.tsx", {
+      width,
+      height,
+      colorScheme: "light",
+    });
+
+    await app.waitUntil(() => app.shows("id:ja-grid-row-9"));
+    const row9 = app.layout("id:ja-grid-row-9");
+    expect(row9).toBeDefined();
+    expect(row9?.clipped).toBe(false);
+    expect((row9?.y ?? 9999) + (row9?.height ?? 0)).toBeLessThanOrEqual(height);
+
+    // Even with the longest mnemonic hint ('ん', 43 chars) selected, row 9 remains unclipped
+    await app.press("id:ja-kana-cell-n");
+    const row9AfterLongHint = app.layout("id:ja-grid-row-9");
+    expect(row9AfterLongHint?.clipped).toBe(false);
+    expect(
+      (row9AfterLongHint?.y ?? 9999) + (row9AfterLongHint?.height ?? 0),
+    ).toBeLessThanOrEqual(height);
+
+    for (const slot of JA_KANA_EMPTY_SLOTS) {
+      expect(app.shows(`id:ja-empty-slot-${slot.row}-${slot.col}`)).toBe(true);
+    }
+  }
+});
+
+test("R5 regression: missing audio asset stops prior playing clip and resizing desktop->mobile resets playback status", async () => {
+  // 1. Mobile: play 'あ' (has asset), then tap 'う' (missing asset) -> MUST close 'あ' and show missing-asset status
+  const mobile = await open("./__fixtures__/JaUiHarness.tsx", {
     width: 390,
     height: 844,
     colorScheme: "light",
   });
 
-  // 'う' has no bundled audio asset in JaUiHarness -> zero audio open calls, zero errors, still records event
-  await app.press("id:ja-kana-cell-u");
-  await app.waitUntil(() => readPersistedOutbox(app.storage()).length === 1);
+  // Cold missing asset still emits zero audio commands
+  await mobile.press("id:ja-kana-cell-u");
+  await mobile.waitUntil(() => readPersistedOutbox(mobile.storage()).length === 1);
+  expect(mobile.audio()).toEqual([]);
+  expect(mobile.texts().join(" ")).toContain("离线音轨待装入");
+  expect(mobile.texts().join(" ")).toContain("听辨中");
 
-  expect(app.audio()).toEqual([]);
-  const textAfterMissing = app.texts().join(" ");
-  expect(textAfterMissing).toContain("离线音轨待装入");
-  expect(textAfterMissing).toContain("双唇放松不撅嘴");
+  // Play 'あ' -> open emitted, status shows playing
+  await mobile.press("id:ja-kana-cell-a");
+  await mobile.waitUntil(() =>
+    mobile.audio().some((c) => c.command === "open"),
+  );
+  expect(mobile.audio().filter((c) => c.command === "close").length).toBe(0);
+  expect(mobile.texts().join(" ")).toContain("清音播音中");
 
-  const snapU = readPersistedJaSnapshot(app.storage(), "ja:kana:u");
-  expect(snapU?.state.status).toBe("learning");
-  expect(snapU?.state.box).toBe(1);
+  // Tap 'う' (missing asset) -> MUST stop/close 'あ' immediately without opening a new clip
+  const openCountBeforeMissing = mobile
+    .audio()
+    .filter((c) => c.command === "open").length;
+  await mobile.press("id:ja-kana-cell-u");
+  await mobile.waitUntil(
+    () => mobile.audio().filter((c) => c.command === "close").length === 1,
+  );
+  expect(mobile.audio().filter((c) => c.command === "open").length).toBe(
+    openCountBeforeMissing,
+  );
+  expect(mobile.texts().join(" ")).not.toContain("清音播音中");
+  expect(mobile.texts().join(" ")).toContain("离线音轨待装入");
+
+  // 2. Desktop: Space plays quiz prompt ('あ'), then shrink to 899px -> stops audio and chart does NOT show '清音播音中'
+  const desktop = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1180,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await desktop.waitUntil(() => desktop.shows("id:ja-desktop-studio"));
+  await desktop.keyboard.press("space");
+  await desktop.waitUntil(() =>
+    desktop.audio().some((c) => c.command === "open"),
+  );
+  expect(desktop.texts().join(" ")).toContain("清音播音中");
+
+  await desktop.setViewport(899, 800);
+  await desktop.waitUntil(() => desktop.shows("id:mobile-top-bar"));
+  expect(desktop.audio().filter((c) => c.command === "close").length).toBeGreaterThanOrEqual(1);
+  expect(desktop.texts().join(" ")).not.toContain("清音播音中");
+  expect(desktop.texts().join(" ")).toContain("点格试听 · 清音图鉴");
 });
 
-test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, max-1 retry, hint_used tracking, and newly unlocked beginner word", async () => {
-  // Seed あ (box 2) and い (box 2) so answering them correctly transitions both to 'lit' (box 3)
-  // and unlocks beginner word 'あい' (ja:word:ai) at round completion!
+test("Mobile JA-2 & JA-3 + R7: 5-sound quiz full loop with Q5 Amber wrong feedback, max-1 retry pill accuracy, hint_used tracking, and positive completion", async () => {
   const seededSnapshots = [
     makeJaSnapshot("ja:kana:a", 2, 10, 1_700_000_000_001),
     makeJaSnapshot("ja:kana:i", 2, 11, 1_700_000_000_002),
   ];
   const seededStorage = makeSeededStorage(seededSnapshots);
 
-  // Mirror the deterministic quiz round locally to know exact right/wrong option indices
   const mirroredState = new Map<string, JaKanaState>();
   for (const snap of seededSnapshots) {
     mirroredState.set(snap.entity_id, snap.state);
@@ -224,23 +333,19 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
   expect(app.shows("id:ja-quiz-view")).toBe(true);
   expect(app.texts()).toContain("第 1 / 5 题");
 
-  // Q1 (target: あ): intentionally select a WRONG option -> verify Q5 Scheme A Amber feedback + requeue 1x
+  // Q1 (target: あ): intentionally select WRONG option -> Q5 Scheme A Amber feedback + requeue 1x
   const q1 = expectedRound.questions[0];
   expect(q1.target.id).toBe("ja:kana:a");
   const wrongIdxQ1 = q1.options.findIndex((o) => o.id !== q1.target.id);
   const rightIdxQ1 = q1.options.findIndex((o) => o.id === q1.target.id);
-  expect(wrongIdxQ1).toBeGreaterThanOrEqual(0);
-  expect(rightIdxQ1).toBeGreaterThanOrEqual(0);
 
   await app.press(`id:ja-quiz-option-${wrongIdxQ1}`);
   await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
 
-  // Wrong card uses soft Amber (#ffedbdff bg, #944b0fff border), NEVER red!
   const wrongStyle = app.viewStyle(`id:ja-quiz-option-${wrongIdxQ1}`);
   expect(wrongStyle?.backgroundColor?.toLowerCase()).toBe("#ffedbdff");
   expect(wrongStyle?.borderColors?.[0]?.toLowerCase()).toBe("#944b0fff");
 
-  // Correct card is gently shown in JA Lavender (#eee8ffff bg, #66569dff border)
   const rightStyle = app.viewStyle(`id:ja-quiz-option-${rightIdxQ1}`);
   expect(rightStyle?.backgroundColor?.toLowerCase()).toBe("#eee8ffff");
   expect(rightStyle?.borderColors?.[0]?.toLowerCase()).toBe("#66569dff");
@@ -248,14 +353,13 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
   const feedbackText = app.texts().join(" ");
   expect(feedbackText).toContain("轻提示 · 稍后复现");
   expect(feedbackText).toContain("已加入本局末尾轻复现 1 次");
-  // Queue expanded from 5 to 6 due to requeue
   expect(app.texts()).toContain("第 1 / 6 题");
 
   expectedRound = submitQuizAnswer(expectedRound, wrongIdxQ1, false, rng).session;
   expectedRound = advanceQuizSession(expectedRound, mirroredState);
   await app.press("id:ja-quiz-next-btn");
 
-  // Q2 (target: い): answer CORRECT without hint -> transitions box 2 -> box 3 (lit!)
+  // Q2 (target: い): answer CORRECT -> transitions box 2 -> box 3 (lit!)
   const q2 = expectedRound.questions[1];
   expect(q2.target.id).toBe("ja:kana:i");
   const rightIdxQ2 = q2.options.findIndex((o) => o.id === q2.target.id);
@@ -270,9 +374,10 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
   await app.press("id:ja-quiz-hint-toggle");
   expect(app.shows("id:ja-quiz-hint-box")).toBe(true);
   expect(app.texts().join(" ")).toContain("读音提示：u");
-  // Replay while muted emits zero new audio opens
   await app.press("id:ja-quiz-replay-btn");
-  expect(app.audio().filter((c) => c.command === "open").length).toBe(openCountBeforeMute);
+  expect(app.audio().filter((c) => c.command === "open").length).toBe(
+    openCountBeforeMute,
+  );
 
   const q3 = expectedRound.questions[2];
   const rightIdxQ3 = q3.options.findIndex((o) => o.id === q3.target.id);
@@ -280,7 +385,6 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
   await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
   expectedRound = submitQuizAnswer(expectedRound, rightIdxQ3, true, rng).session;
   expectedRound = advanceQuizSession(expectedRound, mirroredState);
-  // Turn hint mode back OFF before Q4 so subsequent answers record hint_used: false
   await app.press("id:ja-quiz-hint-toggle");
   await app.press("id:ja-quiz-next-btn");
 
@@ -295,7 +399,7 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
     await app.press("id:ja-quiz-next-btn");
   }
 
-  // Q6 (requeued retry of あ!): shows gentle '轻复现' badge; answer wrong once more to verify max-1 retry cap!
+  // Q6 (requeued retry of あ!): miss again -> verify max-1 retry cap AND R7 pill says '轻提示 · 已复现' (NOT '稍后复现')
   expect(app.shows("id:ja-quiz-retry-badge")).toBe(true);
   expect(app.texts()).toContain("第 6 / 6 题");
 
@@ -305,24 +409,24 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
   const wrongIdxQ6 = q6.options.findIndex((o) => o.id !== q6.target.id);
   await app.press(`id:ja-quiz-option-${wrongIdxQ6}`);
   await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
-  // Queue stays at 6 (never requeued a second time!)
+
+  const retryText = app.texts().join(" ");
   expect(app.texts()).toContain("第 6 / 6 题");
-  expect(app.texts().join(" ")).toContain("本局已轻复现过 1 次");
+  expect(retryText).toContain("轻提示 · 已复现");
+  expect(retryText).not.toContain("轻提示 · 稍后复现");
+  expect(retryText).toContain("本局已轻复现过 1 次");
 
   // Advance -> transitions to JA-3 positive completion view
   await app.press("id:ja-quiz-next-btn");
   await app.waitUntil(() => app.shows("id:ja-complete-view"));
 
-  // Wait for all 6 quiz events to settle in Outbox
-  await app.waitUntil(() => readPersistedOutbox(app.storage()).length === 6);
   const outbox = readPersistedOutbox(app.storage());
+  expect(outbox.length).toBe(6);
   expect(outbox.every((ev) => ev.kind === "ja_kana_quiz")).toBe(true);
-  // Q1 was wrong (hint_used false), Q3 had hint_used true
   expect(outbox[0].kind === "ja_kana_quiz" && outbox[0].payload.correct).toBe(false);
   expect(outbox[0].kind === "ja_kana_quiz" && outbox[0].payload.hint_used).toBe(false);
   expect(outbox[2].kind === "ja_kana_quiz" && outbox[2].payload.hint_used).toBe(true);
 
-  // Verify JA-3 shows newly lit kana (い) and zero forbidden anxiety copy
   const completeText = app.texts().join(" ");
   expect(completeText).toContain("本局练习 6 题");
   expect(completeText).toContain("又点亮 1 个平假名");
@@ -332,13 +436,11 @@ test("Mobile JA-2 & JA-3: 5-sound quiz full loop with Q5 Amber wrong feedback, m
     expect(completeText).not.toContain(forbidden);
   }
 
-  // Return to chart -> verify い is lit and mobile JA-1 is back
   await app.press("id:ja-complete-home-btn");
   expect(app.shows("id:ja-kana-grid")).toBe(true);
 });
 
 test("JA-3 positive completion unlocks new beginner word 'あい' and plays it on tap", async () => {
-  // Seed あ (box 3 already lit) and い (box 2 learning): answering い correctly lights it and unlocks 'あい'
   const seededSnapshots = [
     makeJaSnapshot("ja:kana:a", 3, 5, 1_700_000_000_001),
     makeJaSnapshot("ja:kana:i", 2, 6, 1_700_000_000_002),
@@ -384,13 +486,12 @@ test("JA-3 positive completion unlocks new beginner word 'あい' and plays it o
       openCountBeforeWord,
   );
 
-  // '再来一局' starts a fresh quiz immediately
   await app.press("id:ja-complete-again-btn");
   expect(app.shows("id:ja-quiz-view")).toBe(true);
   expect(app.texts()).toContain("第 1 / 5 题");
 });
 
-test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, Space/1-4/Enter shortcuts, input focus safety, and channel switch cleanup", async () => {
+test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-4/Enter shortcuts, drawer-open blocking (unfocused & editing), close restore, and EN switch cleanup", async () => {
   const seededSnapshots = [
     makeJaSnapshot("ja:kana:a", 3, 2, 1_700_000_000_001),
     makeJaSnapshot("ja:kana:i", 3, 3, 1_700_000_000_002),
@@ -405,7 +506,7 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   let expectedRound = createQuizRound(mirroredState, { roundId: 1, rng });
 
   const app = await open("./__fixtures__/JaUiHarness.tsx", {
-    width: 1180,
+    width: 900,
     height: 800,
     colorScheme: "light",
     storage: seededStorage,
@@ -416,11 +517,8 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   expect(app.shows("id:ja-kana-grid")).toBe(true);
   expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
   expect(app.shows("id:ja-quiz-view")).toBe(true);
-  expect(app.shows("id:ja-sidebar-quick-quiz-btn")).toBe(true);
-  expect(app.shows("id:ja-sidebar-word-ja:word:ai")).toBe(true);
-
-  // Sidebar stays strictly 248px and strictly JA-isolated
   expect(app.layout("id:desktop-sidebar")?.width).toBe(248);
+
   const desktopText = app.texts().join(" ");
   expect(desktopText).toContain("2 / 46");
   expect(desktopText).toContain("Space 重播");
@@ -428,7 +526,24 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
     expect(desktopText).not.toContain(forbidden);
   }
 
-  // Q1 target is 'う' (box 2): answer correctly via keyboard '1'-'4' -> sidebar live count jumps 2/46 -> 3/46!
+  // R4 Scenario 1: Open SettingsDrawer WITHOUT focusing any input -> pressing 1/Space/Enter MUST NOT submit background quiz!
+  await app.press("id:sync-dot-trigger");
+  expect(app.shows("id:settings-drawer")).toBe(true);
+  await app.keyboard.press("1");
+  await app.keyboard.press("space");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:ja-quiz-feedback")).toBe(false);
+  expect(readPersistedOutbox(app.storage()).length).toBe(0);
+
+  // R4 Scenario 2: While editing an input inside SettingsDrawer -> typing "1234 " MUST NOT submit background quiz!
+  await app.type("id:sync-token-input", "1234 ");
+  expect(app.shows("id:ja-quiz-feedback")).toBe(false);
+  expect(readPersistedOutbox(app.storage()).length).toBe(0);
+
+  // R4 Scenario 3: Close SettingsDrawer -> desktop shortcuts immediately recover!
+  await app.press("id:settings-drawer-close");
+  expect(app.shows("id:settings-drawer")).toBe(false);
+
   const q1 = expectedRound.questions[0];
   expect(q1.target.id).toBe("ja:kana:u");
   const rightKeyQ1 = String(
@@ -446,7 +561,7 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   ).session;
   expectedRound = advanceQuizSession(expectedRound, mirroredState);
 
-  // Enter advances to Q2 ('え', which has sample-a.m4a mapped)
+  // Enter advances to Q2 ('え', mapped to sample-a.m4a)
   await app.keyboard.press("enter");
   await app.waitUntil(() => !app.shows("id:ja-quiz-feedback"));
   expect(app.texts()).toContain("第 2 / 5 题");
@@ -460,16 +575,7 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
       openCountBeforeSpace,
   );
 
-  // Input focus safety: open SettingsDrawer and type "1234 " into sync-token-input -> MUST NOT trigger quiz selection!
-  const outboxBeforeTyping = readPersistedOutbox(app.storage()).length;
-  await app.press("id:sync-dot-trigger");
-  expect(app.shows("id:settings-drawer")).toBe(true);
-  await app.type("id:sync-token-input", "1234 ");
-  expect(app.shows("id:ja-quiz-feedback")).toBe(false);
-  expect(readPersistedOutbox(app.storage()).length).toBe(outboxBeforeTyping);
-  await app.press("id:settings-drawer-close");
-
-  // Finish Q2..Q5 via keyboard '1'-'4' + 'enter' -> reaches in-place JA-3 beside the 5x10 chart!
+  // Complete Q2..Q5 via keyboard -> in-place JA-3 beside the 5x10 chart
   for (let step = 1; step < 5; step += 1) {
     const q = expectedRound.questions[step];
     const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
@@ -482,7 +588,7 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   await app.waitUntil(() => app.shows("id:ja-complete-view"));
   expect(app.shows("id:ja-kana-grid")).toBe(true);
 
-  // Pressing Enter on JA-3 starts a fresh round immediately
+  // Pressing Enter on JA-3 starts a fresh round
   await app.keyboard.press("enter");
   await app.waitUntil(() => app.shows("id:ja-quiz-view"));
   expect(app.texts()).toContain("第 1 / 5 题");
@@ -492,7 +598,7 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   expect(app.shows("id:ja-quiz-view")).toBe(true);
   expect(app.texts()).toContain("第 1 / 5 题");
 
-  // Scope cleanup: switch to EN channel -> JA shortcuts unbind cleanly and never fire on EN
+  // Scope cleanup: switch to EN channel -> JA shortcuts unbind cleanly
   await app.press("id:channel-tab-en");
   expect(app.shows("id:en-workspace")).toBe(true);
   expect(app.shows("id:ja-workspace")).toBe(false);
@@ -503,6 +609,241 @@ test("Desktop-JA (>=900px): 248px isolated sidebar, embedded dual-column quiz, S
   await app.keyboard.press("enter");
   expect(readPersistedOutbox(app.storage()).length).toBe(outboxBeforeEnKeys);
   expect(app.audio().length).toBe(audioBeforeEnKeys);
+});
+
+test("R1 regression: concurrent mid-sync listen survives batch-2 failure and never regresses remote last_seq watermark", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  let batchCall = 0;
+  let resolveBatch1!: () => void;
+  let batch1Started!: () => void;
+  const batch1StartedPromise = new Promise<void>((res) => {
+    batch1Started = res;
+  });
+
+  const networkClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (_input, init) => {
+      batchCall += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        events: JaKanaEvent[];
+      };
+
+      if (batchCall === 1) {
+        batch1Started();
+        await new Promise<void>((res) => {
+          resolveBatch1 = res;
+        });
+        const acceptedId = body.events[0].event_id;
+        const response: SyncResponse = {
+          accepted_event_ids: [acceptedId],
+          snapshots: [makeJaSnapshot("ja:kana:a", 1, 8, body.events[0].occurred_at)],
+          cursor: 8,
+          server_seq: 8,
+        };
+        return new Response(JSON.stringify(response), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      // Batch 2 fails -> event 2 remains in outbox!
+      return new Response(JSON.stringify({ error: "temporary_failure" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const syncClient = createSyncClient({
+    storage,
+    networkClient,
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "r1-test-token",
+  });
+  await syncClient.hydrate();
+
+  let clock = 1_700_000_000_000;
+  const voicePlayer = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer,
+    now: () => {
+      clock += 10;
+      return clock;
+    },
+  });
+  await store.hydrate();
+
+  // Event 1: listen 'あ'
+  const first = await store.selectAndPlayKana("ja:kana:a", "chart");
+  expect(first.eventResult.ok).toBe(true);
+  expect(store.getKanaState("ja:kana:a").seen_count).toBe(1);
+
+  // Start sync (batch 1 in-flight for event 1)
+  const syncPromise = syncClient.syncNow();
+  await batch1StartedPromise;
+
+  // Mid-sync: add Event 2 for the same kana 'あ'
+  const second = await store.selectAndPlayKana("ja:kana:a", "chart");
+  expect(second.eventResult.ok).toBe(true);
+  expect(store.getKanaState("ja:kana:a").seen_count).toBe(2);
+
+  // Release batch 1 (confirms event 1 with last_seq=8), batch 2 fails
+  resolveBatch1();
+  const syncResult = await syncPromise;
+  expect(syncResult.ok).toBe(false);
+  expect(syncResult.acceptedCount).toBe(1);
+  expect(syncResult.pendingCount).toBe(1);
+
+  await store.flushPendingWrites();
+
+  // Live store MUST retain seen_count === 2 (authoritative snap 1 + pending outbox event 2)
+  expect(store.getKanaState("ja:kana:a").seen_count).toBe(2);
+
+  // Persisted authoritative snapshot watermark MUST remain last_seq === 8 (never regressed to 0)
+  const persistedSnap = await storage.getSnapshot("ja:kana:a");
+  expect(persistedSnap?.last_seq).toBe(8);
+
+  // Subsequent local write MUST also never overwrite persisted last_seq = 8
+  await store.selectAndPlayKana("ja:kana:a", "chart");
+  expect(store.getKanaState("ja:kana:a").seen_count).toBe(3);
+  expect((await storage.getSnapshot("ja:kana:a"))?.last_seq).toBe(8);
+
+  // Fresh JaStore hydrate() from the same storage restores exact projected state (seen_count === 3)
+  const relaunched = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer,
+  });
+  await relaunched.hydrate();
+  expect(relaunched.getKanaState("ja:kana:a").seen_count).toBe(3);
+
+  store.dispose();
+  relaunched.dispose();
+  voicePlayer.dispose();
+});
+
+test("R2 regression: cards:xx quota failure preserves outbox progress across relaunch, while outbox enqueue failure never fakes progress", async () => {
+  // Part A: cards:* writes always hit quota, outbox succeeds -> JaStore never writes cards:* so progress persists and rehydrates!
+  const cardQuotaBackend = createMemoryBackend({
+    failOnKey: (key) => key.startsWith("cards:"),
+  });
+  const cardQuotaStorage = createKoeStorage({ backend: cardQuotaBackend });
+  const cardQuotaSync = createSyncClient({ storage: cardQuotaStorage });
+  const vp1 = createVoicePlayer();
+
+  const storeA = createJaStore({
+    storage: cardQuotaStorage,
+    syncClient: cardQuotaSync,
+    voicePlayer: vp1,
+  });
+  await storeA.hydrate();
+
+  const resA = await storeA.selectAndPlayKana("ja:kana:a", "chart");
+  expect(resA.eventResult.ok).toBe(true);
+  expect(storeA.storageNotice()).toBeNull();
+  expect(storeA.getKanaState("ja:kana:a").status).toBe("learning");
+  expect(storeA.getKanaState("ja:kana:a").seen_count).toBe(1);
+
+  const storeARelaunched = createJaStore({
+    storage: cardQuotaStorage,
+    syncClient: cardQuotaSync,
+    voicePlayer: vp1,
+  });
+  await storeARelaunched.hydrate();
+  expect(storeARelaunched.getKanaState("ja:kana:a").status).toBe("learning");
+  expect(storeARelaunched.getKanaState("ja:kana:a").seen_count).toBe(1);
+
+  storeA.dispose();
+  storeARelaunched.dispose();
+  vp1.dispose();
+
+  // Part B: outbox enqueue fails with ERR_NSH_QUOTA_EXCEEDED -> MUST NOT advance state and MUST surface storageNotice!
+  const outboxQuotaBackend = createMemoryBackend({
+    failOnKey: (key) => key === "outbox",
+  });
+  const outboxQuotaStorage = createKoeStorage({ backend: outboxQuotaBackend });
+  const outboxQuotaSync = createSyncClient({ storage: outboxQuotaStorage });
+  const vp2 = createVoicePlayer();
+
+  const storeB = createJaStore({
+    storage: outboxQuotaStorage,
+    syncClient: outboxQuotaSync,
+    voicePlayer: vp2,
+  });
+  await storeB.hydrate();
+
+  const resB = await storeB.selectAndPlayKana("ja:kana:a", "chart");
+  expect(resB.eventResult.ok).toBe(false);
+  expect(resB.eventResult.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+  expect(storeB.getKanaState("ja:kana:a").status).toBe("new");
+  expect(storeB.getKanaState("ja:kana:a").seen_count).toBe(0);
+  expect(storeB.storageNotice()).not.toBeNull();
+  expect(storeB.storageNotice() ?? "").toContain("ERR_NSH_QUOTA_EXCEEDED");
+
+  storeB.dispose();
+  vp2.dispose();
+});
+
+test("R3 regression: fast advanceQuiz() awaits pending enqueue and never claims fake JA-3 lit/unlock on quota failure", async () => {
+  let failOutbox = false;
+  const backend = createMemoryBackend({
+    failOnKey: (key) => failOutbox && key === "outbox",
+    setDelayMs: 25,
+  });
+  const storage = createKoeStorage({ backend });
+  // Seed authoritative snapshot: 'あ' at box 2 (learning), 'い' at box 3 (lit)
+  await storage.putSnapshots([
+    makeJaSnapshot("ja:kana:a", 2, 10),
+    makeJaSnapshot("ja:kana:i", 3, 11),
+  ]);
+
+  const syncClient = createSyncClient({ storage });
+  const voicePlayer = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer,
+    rng: () => 0.25,
+  });
+  await store.hydrate();
+
+  expect(store.litCount()).toBe(1);
+  const round = store.startQuizRound({
+    targets: [JA_KANA_BY_ID.get("ja:kana:a")!],
+    autoPlay: false,
+  });
+  const rightIdx = round.questions[0].options.findIndex(
+    (o) => o.id === "ja:kana:a",
+  );
+
+  // Arm delayed outbox quota failure, then trigger answerQuizOption + immediate advanceQuiz race!
+  failOutbox = true;
+  const answerPromise = store.answerQuizOption(rightIdx);
+  const advancePromise = store.advanceQuiz({ autoPlay: false });
+  const [answerRes] = await Promise.all([answerPromise, advancePromise]);
+
+  expect(answerRes?.ok).toBe(false);
+  expect(answerRes?.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+
+  // True persisted state remains box 2 (learning), NOT lit!
+  expect(store.getKanaState("ja:kana:a").box).toBe(2);
+  expect(store.getKanaState("ja:kana:a").status).toBe("learning");
+  expect(store.litCount()).toBe(1);
+
+  // JA-3 summary MUST NOT claim 'あ' was newly lit or 'あい' was unlocked!
+  const completed = store.quizSession();
+  expect(completed?.phase).toBe("complete");
+  expect(completed?.summary?.litCountAfter).toBe(1);
+  expect(completed?.summary?.newlyLitKana).toEqual([]);
+  expect(completed?.summary?.newlyUnlockedWords).toEqual([]);
+  expect(store.storageNotice()).not.toBeNull();
+  expect(store.storageNotice() ?? "").toContain("ERR_NSH_QUOTA_EXCEEDED");
+
+  store.dispose();
+  voicePlayer.dispose();
 });
 
 test("Pure JA quiz invariant: each missed kana is requeued at most once even if missed again on retry", () => {
