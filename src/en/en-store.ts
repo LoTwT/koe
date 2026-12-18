@@ -2,8 +2,11 @@ import { applyEnVocabEvent, replayEnVocabEvents } from "../core/en-fsrs.ts";
 import {
   normalizeReviewEvents,
   validateReviewEvent,
+  type EnReviewRating,
+  type EnVocabArchiveEvent,
   type EnVocabCollectEvent,
   type EnVocabEvent,
+  type EnVocabReviewEvent,
   type EnVocabSnapshot,
   type EnVocabState,
   type ReviewEvent,
@@ -42,12 +45,13 @@ import {
   buildEnVocabEntityId,
   normalizeVocabLemma,
 } from "./word-sync.ts";
+import { locateVocabSentenceSpan } from "./vault-helpers.ts";
 
 export const EN_BLIND_PROGRESS_STORAGE_KEY = "en:blind_progress" as const;
 export const EN_REWIND_SECONDS = 3 as const;
 
 export type EnTierFilter = "all" | EnSegmentTier;
-export type EnWorkspaceStage = "home" | "blind" | "reveal_ready";
+export type EnWorkspaceStage = "home" | "blind" | "reveal_ready" | "vault";
 export type EnSelfRating = "understood" | "partial" | "fuzzy";
 export type EnPlaybackRate = 0.85 | 1.0;
 export type EnPlaybackStatus =
@@ -103,6 +107,69 @@ export type CollectEnVocabResult =
       readonly message: string;
     };
 
+export type ReviewEnVocabResult =
+  | {
+      readonly ok: true;
+      readonly entityId: string;
+      readonly rating: EnReviewRating;
+      readonly event: EnVocabReviewEvent;
+      readonly state: EnVocabState;
+    }
+  | {
+      readonly ok: false;
+      readonly entityId: string;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export type ArchiveEnVocabResult =
+  | {
+      readonly ok: true;
+      readonly entityId: string;
+      readonly archived: boolean;
+      readonly unchanged?: boolean;
+      readonly event?: EnVocabArchiveEvent;
+      readonly state: EnVocabState;
+    }
+  | {
+      readonly ok: false;
+      readonly entityId: string;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export type EnVaultPlayContextResult =
+  | {
+      readonly ok: true;
+      readonly entityId: string;
+      readonly stopped: true;
+    }
+  | {
+      readonly ok: true;
+      readonly entityId: string;
+      readonly stopped: false;
+      readonly src: string;
+      readonly startSec: number;
+      readonly endSec: number;
+      readonly source: "aligned" | "estimated";
+    }
+  | {
+      readonly ok: false;
+      readonly entityId: string;
+      readonly reason:
+        | "disposed"
+        | "wrong_stage"
+        | "missing_vocab"
+        | "missing_segment"
+        | "no_audio"
+        | "cancelled"
+        | "playback_error";
+      readonly message: string;
+      readonly startSec?: number;
+      readonly endSec?: number;
+      readonly source?: "aligned" | "estimated";
+    };
+
 export interface EnStoreState {
   readonly hydrated: boolean;
   readonly loadingSeedPack: boolean;
@@ -127,6 +194,9 @@ export interface EnStoreState {
   readonly vocabCount: number;
   readonly vocabNotice: string | null;
   readonly collectingEntityId: string | null;
+  readonly reviewingEntityId: string | null;
+  readonly vaultPlaybackEntityId: string | null;
+  readonly vaultPlaybackNotice: string | null;
   readonly activeBreakdown: EnBreakdownFile | null;
   readonly activeWordTimings: EnWordTimingsFile | null;
   readonly quotaNotice: string | null;
@@ -382,8 +452,32 @@ function pickRecommendedSegmentId(
   return segments[0]?.id ?? "";
 }
 
-function isPlaybackStage(stage: EnWorkspaceStage): boolean {
+const VALID_EN_REVIEW_RATINGS = new Set<string>([
+  "again",
+  "hard",
+  "good",
+  "easy",
+]);
+
+function isSegmentPlaybackStage(stage: EnWorkspaceStage): boolean {
   return stage === "blind" || stage === "reveal_ready";
+}
+
+function isPlaybackStage(stage: EnWorkspaceStage): boolean {
+  return stage === "blind" || stage === "reveal_ready" || stage === "vault";
+}
+
+function extractErrorCode(err: unknown, fallback: string): string {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string" &&
+    (err as { code: string }).code.trim().length > 0
+  ) {
+    return (err as { code: string }).code;
+  }
+  return fallback;
 }
 
 function filterEnVocabOutboxEvents(
@@ -519,6 +613,10 @@ export class EnStore {
   /** Monotonic token for async Step 2/3 reveal breakdown & timings loading. */
   private nextRevealAssetLoadToken = 0;
   private activeRevealAssetLoadToken = 0;
+  /** Monotonic token and sentence end boundary for SUP-1 vault original-sentence playback. */
+  private nextVaultPlayRequestToken = 0;
+  private activeVaultPlayRequestToken = 0;
+  private vaultPlaybackEndSec: number | null = null;
   /**
    * Tracks the highest remote manifest commit sequence applied to this Store (R9.1).
    * Kept distinct from local `hydrate()` reads so a later-started local hydrate
@@ -568,6 +666,9 @@ export class EnStore {
       vocabCount: 0,
       vocabNotice: null,
       collectingEntityId: null,
+      reviewingEntityId: null,
+      vaultPlaybackEntityId: null,
+      vaultPlaybackNotice: null,
       activeBreakdown: null,
       activeWordTimings: null,
       quotaNotice: null,
@@ -668,6 +769,12 @@ export class EnStore {
     ) {
       return false;
     }
+    if (this.state.stage === "vault") {
+      return (
+        this.vaultPlaybackEndSec !== null ||
+        this.state.vaultPlaybackEntityId !== null
+      );
+    }
     const seg = this.getSelectedSegment();
     return seg !== null && seg.audioUrl === src;
   }
@@ -721,6 +828,14 @@ export class EnStore {
         if (!this.isOwnedPlaybackActive(event.src)) {
           return;
         }
+        if (
+          this.state.stage === "vault" &&
+          this.vaultPlaybackEndSec !== null &&
+          event.currentTime >= this.vaultPlaybackEndSec
+        ) {
+          this.stopVaultPlayback();
+          return;
+        }
         const nextDuration =
           Number.isFinite(event.duration) && event.duration > 0
             ? event.duration
@@ -754,6 +869,10 @@ export class EnStore {
         if (!this.isOwnedPlaybackActive(src)) {
           return;
         }
+        if (this.state.stage === "vault") {
+          this.stopVaultPlayback();
+          return;
+        }
         this.setState({
           playbackState: "ended",
         });
@@ -774,12 +893,22 @@ export class EnStore {
         this.activeOwnedPlayToken = null;
         this.ownedPlaybackSessionEpoch = null;
         this.ownedPlaybackSrc = null;
+        this.vaultPlaybackEndSec = null;
         if (
           (this.voicePlayer.src === null || this.voicePlayer.src === ownedSrc) &&
           this.voicePlayer.state === "idle" &&
           this.voicePlayer.rate !== 1.0
         ) {
           this.voicePlayer.setRate(1.0);
+        }
+        if (currentStage === "vault") {
+          this.setState({
+            playbackState: "idle",
+            vaultPlaybackEntityId: null,
+            vaultPlaybackNotice:
+              "音频暂时无法播放，仍可查看原句语境并在静音环境中完成复习。",
+          });
+          return;
         }
         this.setState({
           playbackState: "idle",
@@ -969,6 +1098,8 @@ export class EnStore {
       this.sessionEpoch += 1;
       this.activeBreakdownLoadToken = 0;
       this.activeRevealAssetLoadToken = 0;
+      this.activeVaultPlayRequestToken = 0;
+      this.vaultPlaybackEndSec = null;
       this.stopOwnedPlayback();
       if (!onlyTimingsPathChangedInReveal) {
         this.listenCountClaimedForSessionEpoch = null;
@@ -1020,6 +1151,8 @@ export class EnStore {
         loadingRevealAssets: false,
         activeBreakdown: null,
         activeWordTimings: null,
+        vaultPlaybackEntityId: null,
+        vaultPlaybackNotice: null,
         currentSelfRating: null,
         currentKeywordChoice: null,
         lastBlindOutcome: null,
@@ -1146,19 +1279,30 @@ export class EnStore {
     }
   }
 
+  clearVaultPlaybackNotice(): void {
+    if (this.state.vaultPlaybackNotice !== null) {
+      this.setState({ vaultPlaybackNotice: null });
+    }
+  }
+
   flushPendingVocabWrites(): Promise<void> {
     return this.vocabWriteQueueTail;
   }
 
   private getEventFactory(): Promise<(input: ReviewEventInput) => ReviewEvent> {
     if (this.eventFactoryPromise === null) {
-      this.eventFactoryPromise = getOrCreateDeviceId(this.storage).then(
-        (res) =>
-          createReviewEventFactory({
-            deviceId: res.deviceId,
-            now: this.now,
-          }),
-      );
+      this.eventFactoryPromise = getOrCreateDeviceId(this.storage)
+        .then(
+          (res) =>
+            createReviewEventFactory({
+              deviceId: res.deviceId,
+              now: this.now,
+            }),
+        )
+        .catch((err) => {
+          this.eventFactoryPromise = null;
+          throw err;
+        });
     }
     return this.eventFactoryPromise;
   }
@@ -1399,6 +1543,728 @@ export class EnStore {
     return task;
   }
 
+  /**
+   * Records a gentle `ts-fsrs` review (`again | hard | good | easy`) for a
+   * vocabulary entry by enqueueing a validated `EnVocabReviewEvent` into
+   * `SyncClient` outbox and re-projecting live state atomically.
+   *
+   * NEVER calls `storage.putSnapshot()` directly. Preserves existing outbox
+   * and state on quota or storage failures without rejecting unhandled.
+   */
+  reviewVocab(
+    entityId: string,
+    rating: EnReviewRating,
+  ): Promise<ReviewEnVocabResult> {
+    const trimmedId = entityId.trim();
+    if (trimmedId.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        entityId: trimmedId,
+        code: "INVALID_ENTITY_ID",
+        message: "无效的词条标识",
+      });
+    }
+    if (!VALID_EN_REVIEW_RATINGS.has(rating)) {
+      return Promise.resolve({
+        ok: false,
+        entityId: trimmedId,
+        code: "INVALID_RATING",
+        message: "无效的复习评分",
+      });
+    }
+
+    const occurredAt = this.now();
+
+    const task = this.vocabWriteQueueTail.then(
+      async (): Promise<ReviewEnVocabResult> => {
+        if (this.disposed) {
+          return {
+            ok: false,
+            entityId: trimmedId,
+            code: "DISPOSED",
+            message: "工作台已卸载",
+          };
+        }
+
+        try {
+          const latestProjection =
+            await this.readPersistedVocabProjectionDirectly();
+          if (this.disposed) {
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "DISPOSED",
+              message: "工作台已卸载",
+            };
+          }
+
+          if (latestProjection.seq === this.vocabProjectionSeq) {
+            this.setState({
+              vocabStates: latestProjection.vocabStates,
+              vocabCount: latestProjection.vocabCount,
+            });
+          }
+
+          if (!Object.hasOwn(latestProjection.vocabStates, trimmedId)) {
+            const message = "待唤醒词库中未找到该词条，无法记录复习";
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "VOCAB_NOT_FOUND",
+              message,
+            };
+          }
+
+          if (!this.syncClient) {
+            const message = "同步客户端未就绪，暂时无法记录复习";
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "SYNC_CLIENT_UNAVAILABLE",
+              message,
+            };
+          }
+
+          this.setState({
+            reviewingEntityId: trimmedId,
+            vocabNotice: null,
+          });
+
+          const buildEvent = await this.getEventFactory();
+          const event = buildEvent({
+            channel: "en",
+            entity_type: "en_vocab",
+            entity_id: trimmedId,
+            kind: "en_vocab_review",
+            payload: { rating },
+            occurred_at: occurredAt,
+          });
+
+          const validation = validateReviewEvent(event);
+          if (!validation.ok) {
+            const message = `复习事件校验失败：${validation.message}`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: validation.code,
+              message,
+            };
+          }
+
+          const validatedEvent = validation.value as EnVocabReviewEvent;
+          let enqueueRes: Awaited<ReturnType<SyncClient["enqueueEvent"]>>;
+          try {
+            enqueueRes = await this.syncClient.enqueueEvent(validatedEvent);
+          } catch (err) {
+            const code = extractErrorCode(err, "ENQUEUE_ERROR");
+            const message = `复习记录保存失败，已保留原有词库与待同步队列（${code}）`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code,
+              message,
+            };
+          }
+
+          if (!enqueueRes.ok) {
+            const message = `复习记录保存失败：本地存储空间不足，已保留原有词库与待同步队列（${enqueueRes.code}）`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: enqueueRes.code,
+              message,
+            };
+          }
+
+          if (
+            !this.pendingVocabOutboxEvents.some(
+              (e) => e.event_id === validatedEvent.event_id,
+            )
+          ) {
+            this.pendingVocabOutboxEvents = [
+              ...this.pendingVocabOutboxEvents,
+              validatedEvent,
+            ];
+          }
+          this.vocabProjectionSeq += 1;
+          const projected = projectEnVocabStates(
+            this.authoritativeVocabSnapshots,
+            this.pendingVocabOutboxEvents,
+          );
+          const { vocabStates, vocabCount } =
+            projectedMapToStateRecord(projected);
+          const updatedState = vocabStates[trimmedId]!;
+
+          if (!this.disposed) {
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: null,
+              vocabStates,
+              vocabCount,
+            });
+          }
+
+          return {
+            ok: true,
+            entityId: trimmedId,
+            rating,
+            event: validatedEvent,
+            state: updatedState,
+          };
+        } catch (err) {
+          const code = extractErrorCode(err, "REVIEW_ERROR");
+          const message = `记录复习时发生异常，已保留原有词库与待同步队列（${code}）`;
+          if (!this.disposed) {
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+          }
+          return {
+            ok: false,
+            entityId: trimmedId,
+            code,
+            message,
+          };
+        }
+      },
+    );
+
+    this.vocabWriteQueueTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return task;
+  }
+
+  /**
+   * Archives or restores a vocabulary entry via a validated `EnVocabArchiveEvent`
+   * enqueued into `SyncClient` outbox and immediately re-projected.
+   *
+   * NEVER calls `storage.putSnapshot()` directly.
+   */
+  setVocabArchived(
+    entityId: string,
+    archived: boolean,
+  ): Promise<ArchiveEnVocabResult> {
+    const trimmedId = entityId.trim();
+    if (trimmedId.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        entityId: trimmedId,
+        code: "INVALID_ENTITY_ID",
+        message: "无效的词条标识",
+      });
+    }
+
+    const occurredAt = this.now();
+
+    const task = this.vocabWriteQueueTail.then(
+      async (): Promise<ArchiveEnVocabResult> => {
+        if (this.disposed) {
+          return {
+            ok: false,
+            entityId: trimmedId,
+            code: "DISPOSED",
+            message: "工作台已卸载",
+          };
+        }
+
+        try {
+          const latestProjection =
+            await this.readPersistedVocabProjectionDirectly();
+          if (this.disposed) {
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "DISPOSED",
+              message: "工作台已卸载",
+            };
+          }
+
+          if (latestProjection.seq === this.vocabProjectionSeq) {
+            this.setState({
+              vocabStates: latestProjection.vocabStates,
+              vocabCount: latestProjection.vocabCount,
+            });
+          }
+
+          const existingEntry = latestProjection.vocabStates[trimmedId];
+          if (!existingEntry) {
+            const message = "待唤醒词库中未找到该词条，无法变更归档状态";
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "VOCAB_NOT_FOUND",
+              message,
+            };
+          }
+
+          if (existingEntry.archived === archived) {
+            return {
+              ok: true,
+              entityId: trimmedId,
+              archived,
+              unchanged: true,
+              state: existingEntry,
+            };
+          }
+
+          if (!this.syncClient) {
+            const message = "同步客户端未就绪，暂时无法变更归档状态";
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: "SYNC_CLIENT_UNAVAILABLE",
+              message,
+            };
+          }
+
+          this.setState({
+            reviewingEntityId: trimmedId,
+            vocabNotice: null,
+          });
+
+          const buildEvent = await this.getEventFactory();
+          const event = buildEvent({
+            channel: "en",
+            entity_type: "en_vocab",
+            entity_id: trimmedId,
+            kind: "en_vocab_archive",
+            payload: { archived },
+            occurred_at: occurredAt,
+          });
+
+          const validation = validateReviewEvent(event);
+          if (!validation.ok) {
+            const message = `归档事件校验失败：${validation.message}`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: validation.code,
+              message,
+            };
+          }
+
+          const validatedEvent = validation.value as EnVocabArchiveEvent;
+          let enqueueRes: Awaited<ReturnType<SyncClient["enqueueEvent"]>>;
+          try {
+            enqueueRes = await this.syncClient.enqueueEvent(validatedEvent);
+          } catch (err) {
+            const code = extractErrorCode(err, "ENQUEUE_ERROR");
+            const message = `归档状态更新失败，已保留原有词库与待同步队列（${code}）`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code,
+              message,
+            };
+          }
+
+          if (!enqueueRes.ok) {
+            const message = `归档状态更新失败：本地存储空间不足，已保留原有词库与待同步队列（${enqueueRes.code}）`;
+            if (!this.disposed) {
+              this.setState({
+                reviewingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId: trimmedId,
+              code: enqueueRes.code,
+              message,
+            };
+          }
+
+          if (
+            !this.pendingVocabOutboxEvents.some(
+              (e) => e.event_id === validatedEvent.event_id,
+            )
+          ) {
+            this.pendingVocabOutboxEvents = [
+              ...this.pendingVocabOutboxEvents,
+              validatedEvent,
+            ];
+          }
+          this.vocabProjectionSeq += 1;
+          const projected = projectEnVocabStates(
+            this.authoritativeVocabSnapshots,
+            this.pendingVocabOutboxEvents,
+          );
+          const { vocabStates, vocabCount } =
+            projectedMapToStateRecord(projected);
+          const updatedState = vocabStates[trimmedId]!;
+
+          if (!this.disposed) {
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: null,
+              vocabStates,
+              vocabCount,
+            });
+          }
+
+          return {
+            ok: true,
+            entityId: trimmedId,
+            archived,
+            event: validatedEvent,
+            state: updatedState,
+          };
+        } catch (err) {
+          const code = extractErrorCode(err, "ARCHIVE_ERROR");
+          const message = `更新归档状态时发生异常，已保留原有词库与待同步队列（${code}）`;
+          if (!this.disposed) {
+            this.setState({
+              reviewingEntityId: null,
+              vocabNotice: message,
+            });
+          }
+          return {
+            ok: false,
+            entityId: trimmedId,
+            code,
+            message,
+          };
+        }
+      },
+    );
+
+    this.vocabWriteQueueTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return task;
+  }
+
+  openVault(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.sessionEpoch += 1;
+    this.activeBreakdownLoadToken = 0;
+    this.activeRevealAssetLoadToken = 0;
+    this.activeVaultPlayRequestToken = 0;
+    this.vaultPlaybackEndSec = null;
+    this.stopOwnedPlayback();
+    this.setState({
+      stage: "vault",
+      playbackState: "idle",
+      currentTimeSec: 0,
+      audioNotice: null,
+      loadingKeywordCheck: false,
+      loadingRevealAssets: false,
+      activeBreakdown: null,
+      activeWordTimings: null,
+      vocabNotice: null,
+      vaultPlaybackEntityId: null,
+      vaultPlaybackNotice: null,
+    });
+    void this.refreshVocabCount().catch(() => undefined);
+  }
+
+  closeVault(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.returnToHome();
+  }
+
+  stopVaultPlayback(): void {
+    this.activeVaultPlayRequestToken = 0;
+    this.vaultPlaybackEndSec = null;
+    this.stopOwnedPlayback();
+    if (
+      !this.disposed &&
+      (this.state.vaultPlaybackEntityId !== null ||
+        (this.state.stage === "vault" && this.state.playbackState !== "idle"))
+    ) {
+      this.setState({
+        vaultPlaybackEntityId: null,
+        playbackState: "idle",
+      });
+    }
+  }
+
+  /**
+   * Plays the original sentence audio for a vocabulary entry inside the SUP-1
+   * vault, locating the sentence window via `clip_id` + aligned `word_timings`
+   * (or deterministic estimated grid). Honors EN ownership and `0.85x / 1.0x`
+   * pitch-preserved playback rate; degrades softly offline without throwing.
+   */
+  async playVocabContext(entityId: string): Promise<EnVaultPlayContextResult> {
+    const trimmedId = entityId.trim();
+    if (this.disposed) {
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "disposed",
+        message: "工作台已卸载",
+      };
+    }
+    if (this.state.stage !== "vault") {
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "wrong_stage",
+        message: "当前不在待唤醒词库视图",
+      };
+    }
+
+    const isSameEntryActive =
+      this.state.vaultPlaybackEntityId === trimmedId &&
+      (this.state.playbackState === "playing" ||
+        this.state.playbackState === "loading");
+    if (isSameEntryActive) {
+      this.stopVaultPlayback();
+      return {
+        ok: true,
+        entityId: trimmedId,
+        stopped: true,
+      };
+    }
+
+    this.stopVaultPlayback();
+
+    const vocab = this.state.vocabStates[trimmedId];
+    if (!vocab) {
+      const message = "词库中未找到该词条";
+      this.setState({ vaultPlaybackNotice: message });
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "missing_vocab",
+        message,
+      };
+    }
+
+    const segment =
+      vocab.clip_id !== null
+        ? (this.state.segments.find((s) => s.id === vocab.clip_id) ?? null)
+        : null;
+    if (!segment) {
+      const message = "暂未找到该词对应的原段音频，可阅读原句语境并在静音环境中完成复习。";
+      this.setState({
+        vaultPlaybackEntityId: null,
+        playbackState: "idle",
+        vaultPlaybackNotice: message,
+      });
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "missing_segment",
+        message,
+      };
+    }
+
+    const requestToken = ++this.nextVaultPlayRequestToken;
+    this.activeVaultPlayRequestToken = requestToken;
+    const capturedSessionEpoch = this.sessionEpoch;
+
+    const isStillValid = (): boolean =>
+      !this.disposed &&
+      this.activeVaultPlayRequestToken === requestToken &&
+      this.sessionEpoch === capturedSessionEpoch &&
+      this.state.stage === "vault";
+
+    let breakdown: EnBreakdownFile | null = segment.script
+      ? toBreakdownFile(segment.script)
+      : null;
+    if (breakdown === null && segment.breakdownPath !== null) {
+      try {
+        breakdown = await this.seedLoader.resolveSegmentBreakdown(segment, {
+          fetchIfMissing: true,
+        });
+      } catch {
+        breakdown = null;
+      }
+      if (!isStillValid()) {
+        return {
+          ok: false,
+          entityId: trimmedId,
+          reason: "cancelled",
+          message: "播放已取消",
+        };
+      }
+    }
+
+    let timings: EnWordTimingsFile | null = null;
+    if (segment.timingsPath !== null) {
+      try {
+        timings = await this.seedLoader.resolveSegmentWordTimings(segment, {
+          fetchIfMissing: true,
+          ...(breakdown ? { sentences: breakdown.sentences } : {}),
+        });
+      } catch {
+        timings = null;
+      }
+      if (!isStillValid()) {
+        return {
+          ok: false,
+          entityId: trimmedId,
+          reason: "cancelled",
+          message: "播放已取消",
+        };
+      }
+    }
+
+    const span = locateVocabSentenceSpan({
+      vocab,
+      segment,
+      breakdown,
+      timings,
+    });
+
+    if (!segment.audioUrl) {
+      const message =
+        "当前为离线内置段（音频尚未同步），可阅读原句语境并在静音环境中完成复习。";
+      this.setState({
+        vaultPlaybackEntityId: null,
+        playbackState: "idle",
+        vaultPlaybackNotice: message,
+      });
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "no_audio",
+        message,
+        startSec: span.startSec,
+        endSec: span.endSec,
+        source: span.source,
+      };
+    }
+
+    const audioUrl = segment.audioUrl;
+    const myPlayToken = ++this.nextPlayToken;
+    this.activeOwnedPlayToken = myPlayToken;
+    this.ownedPlaybackSessionEpoch = capturedSessionEpoch;
+    this.ownedPlaybackSrc = audioUrl;
+    this.vaultPlaybackEndSec = span.endSec;
+
+    this.setState({
+      vaultPlaybackEntityId: trimmedId,
+      vaultPlaybackNotice: null,
+      playbackState: "loading",
+      currentTimeSec: span.startSec,
+      durationSec: segment.durationSec,
+    });
+
+    try {
+      await this.voicePlayer.play(audioUrl, {
+        rate: this.state.playbackRate,
+        startAt: span.startSec,
+      });
+      if (
+        !isStillValid() ||
+        this.activeOwnedPlayToken !== myPlayToken ||
+        this.voicePlayer.state !== "playing"
+      ) {
+        return {
+          ok: false,
+          entityId: trimmedId,
+          reason: "cancelled",
+          message: "播放已取消",
+        };
+      }
+      return {
+        ok: true,
+        entityId: trimmedId,
+        stopped: false,
+        src: audioUrl,
+        startSec: span.startSec,
+        endSec: span.endSec,
+        source: span.source,
+      };
+    } catch {
+      if (
+        this.disposed ||
+        this.activeOwnedPlayToken !== myPlayToken ||
+        this.sessionEpoch !== capturedSessionEpoch
+      ) {
+        return {
+          ok: false,
+          entityId: trimmedId,
+          reason: "cancelled",
+          message: "播放已取消",
+        };
+      }
+      const message =
+        "音频暂时无法播放，仍可查看原句语境并在静音环境中完成复习。";
+      this.emitOwnedPlaybackError(myPlayToken, audioUrl, this.state.stage);
+      this.activeOwnedPlayToken = null;
+      this.ownedPlaybackSessionEpoch = null;
+      this.ownedPlaybackSrc = null;
+      this.vaultPlaybackEndSec = null;
+      if (
+        (this.voicePlayer.src === null || this.voicePlayer.src === audioUrl) &&
+        this.voicePlayer.state === "idle" &&
+        this.voicePlayer.rate !== 1.0
+      ) {
+        this.voicePlayer.setRate(1.0);
+      }
+      this.setState({
+        playbackState: "idle",
+        vaultPlaybackEntityId: null,
+        vaultPlaybackNotice: message,
+      });
+      return {
+        ok: false,
+        entityId: trimmedId,
+        reason: "playback_error",
+        message,
+      };
+    }
+  }
+
   async syncSeedPackFromCdn(
     overrideManifestPath?: string,
   ): Promise<EnRemoteFetchResult<EnSeedPackManifest>> {
@@ -1576,6 +2442,8 @@ export class EnStore {
       this.sessionEpoch += 1;
       this.activeBreakdownLoadToken = 0;
       this.activeRevealAssetLoadToken = 0;
+      this.activeVaultPlayRequestToken = 0;
+      this.vaultPlaybackEndSec = null;
       this.listenCountClaimedForSessionEpoch = null;
       this.stopOwnedPlayback();
     }
@@ -1606,6 +2474,12 @@ export class EnStore {
       lastBlindOutcome: resetSession ? null : this.state.lastBlindOutcome,
       quotaNotice: resetSession ? null : this.state.quotaNotice,
       vocabNotice: resetSession ? null : this.state.vocabNotice,
+      vaultPlaybackEntityId: resetSession
+        ? null
+        : this.state.vaultPlaybackEntityId,
+      vaultPlaybackNotice: resetSession
+        ? null
+        : this.state.vaultPlaybackNotice,
     });
 
     if (nextStage === "blind" && target.keywordCheck === null) {
@@ -1627,6 +2501,8 @@ export class EnStore {
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
     this.activeRevealAssetLoadToken = 0;
+    this.activeVaultPlayRequestToken = 0;
+    this.vaultPlaybackEndSec = null;
     this.stopOwnedPlayback();
     this.setState({
       stage: "home",
@@ -1637,6 +2513,8 @@ export class EnStore {
       activeBreakdown: null,
       activeWordTimings: null,
       vocabNotice: null,
+      vaultPlaybackEntityId: null,
+      vaultPlaybackNotice: null,
     });
   }
 
@@ -1654,7 +2532,7 @@ export class EnStore {
 
   async togglePlayPause(): Promise<void> {
     const segment = this.getSelectedSegment();
-    if (!segment || !isPlaybackStage(this.state.stage)) {
+    if (!segment || !isSegmentPlaybackStage(this.state.stage)) {
       return;
     }
 
@@ -1716,7 +2594,7 @@ export class EnStore {
     options: { readonly autoPlay?: boolean } = {},
   ): Promise<EnSeekPlayResult> {
     const segment = this.getSelectedSegment();
-    if (!segment || !isPlaybackStage(this.state.stage)) {
+    if (!segment || !isSegmentPlaybackStage(this.state.stage)) {
       return { ok: false, currentTimeSec: this.state.currentTimeSec };
     }
 
@@ -1804,7 +2682,7 @@ export class EnStore {
         this.disposed ||
         this.activeOwnedPlayToken !== myPlayToken ||
         this.sessionEpoch !== capturedSessionEpoch ||
-        !isPlaybackStage(this.state.stage) ||
+        !isSegmentPlaybackStage(this.state.stage) ||
         this.voicePlayer.state !== "playing"
       ) {
         return false;
@@ -1859,6 +2737,9 @@ export class EnStore {
   }
 
   rewind3Seconds(): number {
+    if (!isSegmentPlaybackStage(this.state.stage)) {
+      return this.state.currentTimeSec;
+    }
     const segment = this.getSelectedSegment();
     const hasOwnedAudio =
       segment !== null &&
@@ -2159,6 +3040,8 @@ export class EnStore {
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
     this.activeRevealAssetLoadToken = 0;
+    this.activeVaultPlayRequestToken = 0;
+    this.vaultPlaybackEndSec = null;
     this.listenCountClaimedForSessionEpoch = null;
     this.stopOwnedPlayback();
     this.setState({
@@ -2175,6 +3058,8 @@ export class EnStore {
       lastBlindOutcome: null,
       quotaNotice: null,
       vocabNotice: null,
+      vaultPlaybackEntityId: null,
+      vaultPlaybackNotice: null,
     });
     if (segment && segment.keywordCheck === null) {
       void this.ensureKeywordCheckLoaded(segment, this.sessionEpoch);
@@ -2204,6 +3089,8 @@ export class EnStore {
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
     this.activeRevealAssetLoadToken = 0;
+    this.activeVaultPlayRequestToken = 0;
+    this.vaultPlaybackEndSec = null;
     this.stopOwnedPlayback();
     this.disposed = true;
     for (const unsub of this.unsubs) {

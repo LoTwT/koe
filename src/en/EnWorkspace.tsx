@@ -26,6 +26,7 @@ import {
   type EnRevealShortcutBridge,
 } from "./EnRevealView.tsx";
 import { EnSidebarExtra } from "./EnSidebarExtra.tsx";
+import { EnVaultView } from "./EnVaultView.tsx";
 import {
   toBlindSegmentView,
   type EnBlindSegmentView,
@@ -49,6 +50,7 @@ export interface EnRevealStepContext {
   readonly onBackToBlind: () => void;
   readonly onBackToQueue: () => void;
   readonly onNextSegment: () => void;
+  readonly onOpenVault: () => void;
 }
 
 export interface EnWorkspaceOptions {
@@ -308,6 +310,17 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       );
     }
 
+    if (currentStage === "vault") {
+      return (
+        <EnVaultView
+          store={store}
+          state={state}
+          theme={context.theme}
+          isDesktop={context.isDesktop}
+        />
+      );
+    }
+
     // Track segment switches while staying in reveal_ready without re-mounting on unrelated state ticks.
     const activeId = selectedId();
     const snap = store.getState();
@@ -350,6 +363,7 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       onBackToBlind: () => store.reenterBlindStep(),
       onBackToQueue: () => store.returnToHome(),
       onNextSegment: () => store.goToNextSegment(),
+      onOpenVault: () => store.openVault(),
     };
 
     if (renderRevealStep) {
@@ -371,6 +385,7 @@ export function EnWorkspace(props: EnWorkspaceProps) {
         onBackToBlind={revealCtx.onBackToBlind}
         onBackToQueue={revealCtx.onBackToQueue}
         onNextSegment={revealCtx.onNextSegment}
+        onOpenVault={revealCtx.onOpenVault}
         registerShortcutBridge={(bridge) => {
           revealShortcutBridge = bridge;
         }}

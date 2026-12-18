@@ -105,17 +105,37 @@ export function EnSidebarExtra(props: EnSidebarExtraProps) {
         </View>
 
         <View
+          testID="en-sidebar-vault-btn"
+          role="button"
+          accessibilityLabel="打开待唤醒词库"
+          accessibilityState={{ selected: state().stage === "vault" }}
+          onPress={() => store.openVault()}
           style={{
             flexDirection: "row",
             alignItems: "baseline",
             justifyContent: "space-between",
+            paddingHorizontal: theme().spacing[2],
+            paddingVertical: 6,
+            borderRadius: theme().radius.sm,
+            borderWidth: 1,
+            borderColor:
+              state().stage === "vault"
+                ? theme().channel.accentBorder
+                : theme().surface.separator,
+            backgroundColor:
+              state().stage === "vault"
+                ? theme().channel.accentSoft
+                : theme().surface.surface,
           }}
         >
           <Text
             style={{
               fontSize: 11,
               fontWeight: 600,
-              color: theme().surface.textMuted,
+              color:
+                state().stage === "vault"
+                  ? theme().channel.accent
+                  : theme().surface.textMuted,
             }}
           >
             待唤醒词库
@@ -125,7 +145,10 @@ export function EnSidebarExtra(props: EnSidebarExtraProps) {
             style={{
               fontSize: 13,
               fontWeight: 600,
-              color: theme().surface.textSecondary,
+              color:
+                state().stage === "vault"
+                  ? theme().channel.accent
+                  : theme().surface.textSecondary,
             }}
           >
             {() => `${state().vocabCount} 词`}

@@ -59,6 +59,7 @@ export interface EnRevealViewProps {
   readonly onBackToBlind: () => void;
   readonly onBackToQueue: () => void;
   readonly onNextSegment: () => void;
+  readonly onOpenVault?: () => void;
   readonly registerShortcutBridge?: (
     bridge: EnRevealShortcutBridge | null,
   ) => void;
@@ -256,6 +257,7 @@ export function EnRevealView(props: EnRevealViewProps) {
     onBackToBlind,
     onBackToQueue,
     onNextSegment,
+    onOpenVault,
     registerShortcutBridge,
     whisperPauseMs,
     whisperSilentSentenceMs,
@@ -1670,16 +1672,31 @@ export function EnRevealView(props: EnRevealViewProps) {
         >
           语境释义与词库收藏
         </Text>
-        <Text
-          testID="en-reveal-vocab-count"
+        <View
+          testID="en-reveal-open-vault-btn"
+          role="button"
+          accessibilityLabel="打开待唤醒词库"
+          onPress={() => safeLeaveWith(() => (onOpenVault ? onOpenVault() : store.openVault()))}
           style={{
-            fontSize: 12,
-            fontWeight: 600,
-            color: theme().channel.accent,
+            paddingHorizontal: theme().spacing[2],
+            paddingVertical: 4,
+            borderRadius: theme().radius.sm,
+            backgroundColor: theme().channel.accentSoft,
+            borderWidth: 1,
+            borderColor: theme().channel.accentBorder,
           }}
         >
-          {() => `待唤醒词库 ${state().vocabCount} 词`}
-        </Text>
+          <Text
+            testID="en-reveal-vocab-count"
+            style={{
+              fontSize: 12,
+              fontWeight: 600,
+              color: theme().channel.accent,
+            }}
+          >
+            {() => `待唤醒词库 ${state().vocabCount} 词`}
+          </Text>
+        </View>
       </View>
 
       {/* Quick chips for segment curated CET-6 / core chunks */}

@@ -3,11 +3,28 @@ import { Input } from "nsh/base";
 import {
   formatStorageMegabytes,
   STORAGE_BUDGET_BYTES,
+  STORAGE_HARD_LIMIT_BYTES,
+  STORAGE_WARNING_BYTES,
   type ThemePreference,
 } from "../platform/index.ts";
 import { LAYOUT } from "../theme/index.ts";
 import type { ShellStore } from "./shell-store.ts";
 import { resolveSyncDotColor, resolveSyncStatusLabel } from "./SyncDot.tsx";
+
+function formatStorageBreakdownBytes(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe >= 100_000) {
+    return `${(safe / 1_000_000).toFixed(2)} MB`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1)} KB`;
+  }
+  return `${Math.round(safe)} B`;
+}
+
+function formatStorageMiB(bytes: number): string {
+  return `${(Math.max(0, bytes) / (1024 * 1024)).toFixed(2)} MiB`;
+}
 
 const THEME_OPTIONS: readonly {
   readonly id: ThemePreference;
@@ -276,6 +293,81 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               </View>
             </View>
 
+            {/* Whisper Shadowing (+3s) Toggle (Q4) */}
+            <View
+              style={{
+                padding: store.theme().spacing[3],
+                borderRadius: store.theme().radius.md,
+                backgroundColor: store.theme().surface.bg,
+                borderWidth: 1,
+                borderColor: store.theme().surface.separator,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: store.theme().spacing[3],
+              }}
+            >
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: store.theme().surface.text,
+                  }}
+                >
+                  小声跟读（+3s 留白）
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 16,
+                    color: store.theme().surface.textMuted,
+                  }}
+                >
+                  英语揭晓页底栏逐句播原声后提供 3 秒静音留白，零录音打分
+                </Text>
+              </View>
+
+              <View
+                testID="settings-whisper-toggle"
+                role="switch"
+                accessibilityLabel="切换小声跟读 3 秒留白开关"
+                accessibilityState={{ checked: store.whisperPauseEnabled() }}
+                onPress={() =>
+                  void store.setWhisperPauseEnabled(
+                    !store.whisperPauseEnabled(),
+                  )
+                }
+                style={{
+                  height: 30,
+                  paddingHorizontal: store.theme().spacing[3],
+                  borderRadius: store.theme().radius.full,
+                  borderWidth: 1,
+                  borderColor: store.whisperPauseEnabled()
+                    ? store.theme().channel.accentBorder
+                    : store.theme().surface.borderStrong,
+                  backgroundColor: store.whisperPauseEnabled()
+                    ? store.theme().channel.accentSoft
+                    : store.theme().surface.surface,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  testID="settings-whisper-status"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: store.whisperPauseEnabled()
+                      ? store.theme().channel.accent
+                      : store.theme().surface.textSecondary,
+                  }}
+                >
+                  {store.whisperPauseEnabled() ? "已开启" : "已关闭"}
+                </Text>
+              </View>
+            </View>
+
             {/* Sync Node & Token Config */}
             <View style={{ gap: store.theme().spacing[2] }}>
               <Text
@@ -499,6 +591,115 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 </Text>
               </View>
 
+              {/* Local Storage Breakdown */}
+              <View
+                testID="storage-usage-breakdown"
+                style={{
+                  paddingTop: store.theme().spacing[2],
+                  borderTopWidth: 1,
+                  borderTopColor: store.theme().surface.separator,
+                  gap: 6,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: store.theme().surface.textMuted,
+                    }}
+                  >
+                    卡片快照（cards）
+                  </Text>
+                  <Text
+                    testID="storage-breakdown-cards"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      color: store.theme().surface.textSecondary,
+                    }}
+                  >
+                    {formatStorageBreakdownBytes(
+                      store.storageUsage().breakdown.cardsBytes,
+                    )}
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: store.theme().surface.textMuted,
+                    }}
+                  >
+                    待同步队列（outbox）
+                  </Text>
+                  <Text
+                    testID="storage-breakdown-outbox"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      color: store.theme().surface.textSecondary,
+                    }}
+                  >
+                    {formatStorageBreakdownBytes(
+                      store.storageUsage().breakdown.outboxBytes,
+                    )}
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: store.theme().surface.textMuted,
+                    }}
+                  >
+                    离线缓存 / 其他（other）
+                  </Text>
+                  <Text
+                    testID="storage-breakdown-other"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      color: store.theme().surface.textSecondary,
+                    }}
+                  >
+                    {formatStorageBreakdownBytes(
+                      store.storageUsage().breakdown.otherBytes,
+                    )}
+                  </Text>
+                </View>
+
+                <Text
+                  testID="storage-budget-thresholds"
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 16,
+                    color: store.theme().surface.textMuted,
+                  }}
+                >
+                  {`热数据预算 < ${formatStorageMegabytes(STORAGE_BUDGET_BYTES)} · 告警 ${formatStorageMiB(STORAGE_WARNING_BYTES)} · 硬顶 ${formatStorageMiB(STORAGE_HARD_LIMIT_BYTES)}`}
+                </Text>
+              </View>
+
               <If when={store.quotaAlert() !== null}>
                 <Text
                   testID="storage-quota-alert"
@@ -514,12 +715,23 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
             {/* Quiet Attribution Footer */}
             <View
+              testID="settings-voice-attribution"
               style={{
                 paddingTop: store.theme().spacing[2],
                 borderTopWidth: 1,
                 borderTopColor: store.theme().surface.separator,
+                gap: 4,
               }}
             >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: store.theme().surface.textSecondary,
+                }}
+              >
+                语音素材署名
+              </Text>
               <Text
                 style={{
                   fontSize: 11,
@@ -527,7 +739,25 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   color: store.theme().surface.textMuted,
                 }}
               >
-                规划语音署名：日语清音 VOICEVOX · 英语短段 Kokoro-82M。按自己的节奏练习，随时开始与暂停。
+                日语清音与入门词：VOICEVOX:ずんだもん（ノーマル）（实际部署可按 attribution.json 署名对应角色）
+              </Text>
+              <Text
+                style={{
+                  fontSize: 11,
+                  lineHeight: 16,
+                  color: store.theme().surface.textMuted,
+                }}
+              >
+                英语盲听短段：Kokoro-82M（Apache-2.0，离线生成）
+              </Text>
+              <Text
+                style={{
+                  fontSize: 11,
+                  lineHeight: 16,
+                  color: store.theme().surface.textMuted,
+                }}
+              >
+                按自己的节奏练习，随时开始与暂停。
               </Text>
             </View>
           </Scroll>

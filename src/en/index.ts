@@ -75,6 +75,7 @@ export {
   EN_REWIND_SECONDS,
   EnStore,
   projectEnVocabStates,
+  type ArchiveEnVocabResult,
   type CollectEnVocabInput,
   type CollectEnVocabResult,
   type EnBlindOutcome,
@@ -88,8 +89,22 @@ export {
   type EnStoreOptions,
   type EnStoreState,
   type EnTierFilter,
+  type EnVaultPlayContextResult,
   type EnWorkspaceStage,
+  type ReviewEnVocabResult,
 } from "./en-store.ts";
+
+export {
+  countArchivedVocab,
+  formatGentleNextReviewHint,
+  formatVaultRatingLabel,
+  locateVocabSentenceSpan,
+  selectEnVaultEntries,
+  type EnVaultEntry,
+  type EnVaultFilter,
+  type EnVaultSentenceSpan,
+  type LocateVocabSentenceSpanInput,
+} from "./vault-helpers.ts";
 
 export {
   bindWordSyncToVoicePlayer,

@@ -8,6 +8,10 @@ import {
   type AppShellSlots,
   type ChannelSlotContext,
 } from "./ChannelWorkspaces.tsx";
+import {
+  detectIosNonStandaloneWeb,
+  IosA2hsBanner,
+} from "./IosA2hsBanner.tsx";
 import { SettingsDrawer } from "./SettingsDrawer.tsx";
 import { createShellStore, type ShellStore } from "./shell-store.ts";
 import { SyncDotButton } from "./SyncDot.tsx";
@@ -25,11 +29,30 @@ const CHANNELS: readonly {
 export interface AppShellProps {
   readonly store?: ShellStore;
   readonly slots?: AppShellSlots;
+  /** Deterministic override for testing iOS non-standalone A2HS banner visibility. */
+  readonly iosA2hsOverride?: boolean;
+  /** Optional custom detector injected in tests. */
+  readonly detectIosA2hs?: () => boolean;
+}
+
+function resolveIosA2hsEligible(props: AppShellProps): boolean {
+  if (typeof props.iosA2hsOverride === "boolean") {
+    return props.iosA2hsOverride;
+  }
+  if (typeof props.detectIosA2hs === "function") {
+    try {
+      return props.detectIosA2hs() === true;
+    } catch {
+      return false;
+    }
+  }
+  return detectIosNonStandaloneWeb();
 }
 
 export function AppShell(props: AppShellProps = {}) {
   const ownsStore = props.store === undefined;
   const store = props.store ?? createShellStore();
+  const iosA2hsEligible = resolveIosA2hsEligible(props);
 
   void store.hydrate();
 
@@ -216,6 +239,11 @@ export function AppShell(props: AppShellProps = {}) {
 
             {/* Fluid Main Workspace */}
             <View testID="main-workspace" style={{ flex: 1 }}>
+              <IosA2hsBanner
+                storage={store.storage}
+                theme={store.theme}
+                eligible={iosA2hsEligible}
+              />
               {() => renderWorkspace()}
             </View>
           </View>
@@ -402,6 +430,11 @@ export function AppShell(props: AppShellProps = {}) {
 
           {/* Fluid Main Workspace */}
           <View testID="main-workspace" style={{ flex: 1 }}>
+            <IosA2hsBanner
+              storage={store.storage}
+              theme={store.theme}
+              eligible={iosA2hsEligible}
+            />
             {() => renderWorkspace()}
           </View>
         </View>

@@ -150,6 +150,9 @@ export function EnHomeView(props: EnHomeViewProps) {
 
         <View
           testID="en-vocab-pill"
+          role="button"
+          accessibilityLabel="打开待唤醒词库"
+          onPress={() => store.openVault()}
           style={{
             paddingHorizontal: theme().spacing[3],
             paddingVertical: theme().spacing[2],
