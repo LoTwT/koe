@@ -1400,12 +1400,12 @@ test("UI EN-1 & EN-2 (R1 Q3 gate): initial blind render hides keywordCheck + opt
   expect(persistedDoc.records[seg0.id].keywordChoiceIndex).toBe(0);
   expect(app.storage().outbox).toBeUndefined();
 
-  // Enter default Step 2 placeholder -> shows persisted "Step 1 盲听已记录"
+  // Enter default Step 2/3 reveal view -> shows persisted "Step 1 盲听已记录" & transcript
   await app.press("id:en-enter-reveal-btn");
-  await app.waitFor("id:en-reveal-placeholder");
+  await app.waitFor("id:en-reveal-view");
   const revealText = app.texts().join(" ");
   expect(revealText).toContain("Step 1 盲听已记录");
-  expect(revealText).toContain("PR-8");
+  expect(revealText).toContain("逐词复听原文");
 
   await app.press("id:en-reveal-home-btn");
   await app.waitFor("id:en-home-view");
@@ -1480,9 +1480,9 @@ test("Regression R2 & R4 UI: quota-failure placeholder never claims saved, resiz
   expect(blindQuotaText).not.toContain("已记录");
   expect(blindQuotaText).not.toContain("已记");
 
-  // Enter Step 2 placeholder -> MUST show unsaved status and NEVER claim "已记录"
+  // Enter Step 2 reveal view -> MUST show unsaved status and NEVER claim "已记录"
   await app.press("id:en-enter-reveal-btn");
-  await app.waitFor("id:en-reveal-placeholder");
+  await app.waitFor("id:en-reveal-view");
   const revealText = app.texts().join(" ");
   expect(revealText).toContain("Step 1 盲听已完成（本地未保存）");
   expect(revealText).not.toContain("Step 1 盲听已记录");

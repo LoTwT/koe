@@ -74,6 +74,9 @@ export {
   EN_BLIND_PROGRESS_STORAGE_KEY,
   EN_REWIND_SECONDS,
   EnStore,
+  projectEnVocabStates,
+  type CollectEnVocabInput,
+  type CollectEnVocabResult,
   type EnBlindOutcome,
   type EnBlindProgressDocument,
   type EnBlindSegmentRecord,
@@ -85,3 +88,30 @@ export {
   type EnTierFilter,
   type EnWorkspaceStage,
 } from "./en-store.ts";
+
+export {
+  bindWordSyncToVoicePlayer,
+  buildEnVocabEntityId,
+  buildWordTimeline,
+  createWordSyncEngine,
+  findActiveWordIndex,
+  matchVocabNotesToWords,
+  normalizeVocabLemma,
+  WordSyncEngine,
+  type BindWordSyncOptions,
+  type BuildWordTimelineInput,
+  type EnSentenceSpan,
+  type EnSyncedWord,
+  type EnWordTimeline,
+  type WordSyncEngineOptions,
+} from "./word-sync.ts";
+
+export {
+  createWhisperShadowingController,
+  EN_WHISPER_DEFAULT_TICK_MS,
+  EN_WHISPER_PAUSE_MS,
+  WhisperShadowingController,
+  type WhisperShadowingOptions,
+  type WhisperShadowingPhase,
+  type WhisperShadowingState,
+} from "./whisper-shadowing.ts";

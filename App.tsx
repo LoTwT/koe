@@ -26,7 +26,10 @@ export function App(props: AppProps = {}) {
   const jaSlots = createJaAppShellSlots({
     drawerOpen: store.drawerOpen,
   });
-  const enSlots = createEnShellSlots();
+  const enSlots = createEnShellSlots({
+    drawerOpen: store.drawerOpen,
+    whisperPauseEnabled: store.whisperPauseEnabled,
+  });
 
   return (
     <AppShell

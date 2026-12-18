@@ -1,10 +1,25 @@
+import { applyEnVocabEvent, replayEnVocabEvents } from "../core/en-fsrs.ts";
+import {
+  normalizeReviewEvents,
+  validateReviewEvent,
+  type EnVocabCollectEvent,
+  type EnVocabEvent,
+  type EnVocabSnapshot,
+  type EnVocabState,
+  type ReviewEvent,
+} from "../core/sync-types.ts";
+import {
+  createReviewEventFactory,
+  getOrCreateDeviceId,
+  type ReviewEventInput,
+} from "../platform/id.ts";
 import type {
   KoeNetworkClient,
   KoeStorage,
   VoicePlayer,
   VoicePlayerSnapshot,
 } from "../platform/index.ts";
-import type { SyncClient } from "../sync/index.ts";
+import type { SyncClient, SyncState } from "../sync/index.ts";
 import {
   createEnSeedLoader,
   resolveBuiltinSegments,
@@ -16,10 +31,17 @@ import {
   type EnResolvedSegment,
   type EnSeedLoader,
 } from "./seed-loader.ts";
-import type {
-  EnSeedPackManifest,
-  EnSegmentTier,
+import {
+  toBreakdownFile,
+  type EnBreakdownFile,
+  type EnSeedPackManifest,
+  type EnSegmentTier,
+  type EnWordTimingsFile,
 } from "./seed-schema.ts";
+import {
+  buildEnVocabEntityId,
+  normalizeVocabLemma,
+} from "./word-sync.ts";
 
 export const EN_BLIND_PROGRESS_STORAGE_KEY = "en:blind_progress" as const;
 export const EN_REWIND_SECONDS = 3 as const;
@@ -58,10 +80,34 @@ export interface EnBlindProgressDocument {
   readonly lastSegmentId: string | null;
 }
 
+export interface CollectEnVocabInput {
+  readonly word: string;
+  readonly lemma?: string;
+  readonly clipId?: string;
+  readonly gloss?: string;
+  readonly context?: string;
+}
+
+export type CollectEnVocabResult =
+  | {
+      readonly ok: true;
+      readonly entityId: string;
+      readonly lemma: string;
+      readonly alreadyCollected: boolean;
+      readonly event?: EnVocabCollectEvent;
+    }
+  | {
+      readonly ok: false;
+      readonly entityId: string | null;
+      readonly code: string;
+      readonly message: string;
+    };
+
 export interface EnStoreState {
   readonly hydrated: boolean;
   readonly loadingSeedPack: boolean;
   readonly loadingKeywordCheck: boolean;
+  readonly loadingRevealAssets: boolean;
   readonly seedSource: "builtin" | "manifest";
   readonly manifestVersion: string | null;
   readonly segments: readonly EnResolvedSegment[];
@@ -77,7 +123,12 @@ export interface EnStoreState {
   readonly currentKeywordChoice: (0 | 1 | 2) | null;
   readonly lastBlindOutcome: EnBlindOutcome | null;
   readonly progressRecords: Readonly<Record<string, EnBlindSegmentRecord>>;
+  readonly vocabStates: Readonly<Record<string, EnVocabState>>;
   readonly vocabCount: number;
+  readonly vocabNotice: string | null;
+  readonly collectingEntityId: string | null;
+  readonly activeBreakdown: EnBreakdownFile | null;
+  readonly activeWordTimings: EnWordTimingsFile | null;
   readonly quotaNotice: string | null;
 }
 
@@ -318,10 +369,105 @@ function pickRecommendedSegmentId(
   return segments[0]?.id ?? "";
 }
 
+function isPlaybackStage(stage: EnWorkspaceStage): boolean {
+  return stage === "blind" || stage === "reveal_ready";
+}
+
+function filterEnVocabOutboxEvents(
+  events: readonly ReviewEvent[],
+): EnVocabEvent[] {
+  const result: EnVocabEvent[] = [];
+  for (const event of events) {
+    if (event.channel === "en" && event.entity_type === "en_vocab") {
+      result.push(event);
+    }
+  }
+  return result;
+}
+
+/**
+ * Projects live EN vocabulary states by layering pending `en_vocab` Outbox
+ * events (ordered deterministically by `(occurred_at ASC, event_id ASC)`) on
+ * top of server-authoritative `cards:xx` snapshots without ever mutating
+ * persisted snapshots directly.
+ */
+export function projectEnVocabStates(
+  authoritativeSnapshots: ReadonlyMap<string, EnVocabSnapshot>,
+  outboxEvents: readonly ReviewEvent[],
+): Map<string, EnVocabState> {
+  const enEvents = filterEnVocabOutboxEvents(outboxEvents);
+  const ordered = enEvents.length > 0 ? normalizeReviewEvents(enEvents) : [];
+  const pendingByEntity = new Map<string, EnVocabEvent[]>();
+  for (const event of ordered) {
+    const list = pendingByEntity.get(event.entity_id);
+    if (list) {
+      list.push(event);
+    } else {
+      pendingByEntity.set(event.entity_id, [event]);
+    }
+  }
+
+  const entityIds = new Set<string>();
+  for (const id of authoritativeSnapshots.keys()) {
+    entityIds.add(id);
+  }
+  for (const id of pendingByEntity.keys()) {
+    entityIds.add(id);
+  }
+
+  const projected = new Map<string, EnVocabState>();
+  for (const entityId of entityIds) {
+    const baseSnap = authoritativeSnapshots.get(entityId) ?? null;
+    const pending = pendingByEntity.get(entityId);
+
+    if (!pending || pending.length === 0) {
+      if (baseSnap !== null) {
+        projected.set(entityId, baseSnap.state);
+      }
+      continue;
+    }
+
+    if (baseSnap === null) {
+      projected.set(entityId, replayEnVocabEvents(entityId, pending, 0).state);
+      continue;
+    }
+
+    let nextState = baseSnap.state;
+    for (const event of pending) {
+      nextState = applyEnVocabEvent(nextState, event);
+    }
+    projected.set(entityId, nextState);
+  }
+
+  return projected;
+}
+
+function projectedMapToStateRecord(
+  projected: ReadonlyMap<string, EnVocabState>,
+): {
+  readonly vocabStates: Readonly<Record<string, EnVocabState>>;
+  readonly vocabCount: number;
+} {
+  const vocabStates: Record<string, EnVocabState> = {};
+  let vocabCount = 0;
+  for (const [entityId, state] of projected.entries()) {
+    vocabStates[entityId] = state;
+    if (!state.archived) {
+      vocabCount += 1;
+    }
+  }
+  return { vocabStates, vocabCount };
+}
+
+function enSyncWatermarkKey(state: SyncState): string {
+  return `${state.cursor}:${state.lastServerSeq}:${state.lastSyncedAt ?? "none"}:${state.pendingCount}`;
+}
+
 export class EnStore {
   readonly storage: KoeStorage;
   readonly voicePlayer: VoicePlayer;
   readonly seedLoader: EnSeedLoader;
+  private readonly syncClient?: SyncClient;
   private readonly now: () => number;
 
   private state: EnStoreState;
@@ -329,7 +475,14 @@ export class EnStore {
   private readonly unsubs: Array<() => void> = [];
   private hydratePromise: Promise<void> | null = null;
   private listenCountClaimedForSessionEpoch: number | null = null;
-  private lastKnownSyncedCursor = -1;
+  private authoritativeVocabSnapshots = new Map<string, EnVocabSnapshot>();
+  private pendingVocabOutboxEvents: EnVocabEvent[] = [];
+  private eventFactoryPromise: Promise<
+    (input: ReviewEventInput) => ReviewEvent
+  > | null = null;
+  private vocabWriteQueueTail: Promise<void> = Promise.resolve();
+  private sawSyncing = false;
+  private lastObservedSyncKey = "";
   private disposed = false;
 
   /** Monotonic counter incremented on every blind session / navigation / catalog-identity boundary. */
@@ -344,6 +497,9 @@ export class EnStore {
   /** Monotonic token for async breakdown loading (R3/R5/R7). */
   private nextBreakdownLoadToken = 0;
   private activeBreakdownLoadToken = 0;
+  /** Monotonic token for async Step 2/3 reveal breakdown & timings loading. */
+  private nextRevealAssetLoadToken = 0;
+  private activeRevealAssetLoadToken = 0;
   /**
    * Tracks the highest remote manifest commit sequence applied to this Store (R9.1).
    * Kept distinct from local `hydrate()` reads so a later-started local hydrate
@@ -356,6 +512,7 @@ export class EnStore {
   constructor(options: EnStoreOptions) {
     this.storage = options.storage;
     this.voicePlayer = options.voicePlayer;
+    this.syncClient = options.syncClient;
     this.now = options.now ?? (() => Date.now());
     this.seedLoader =
       options.seedLoader ??
@@ -372,6 +529,7 @@ export class EnStore {
       hydrated: false,
       loadingSeedPack: false,
       loadingKeywordCheck: false,
+      loadingRevealAssets: false,
       seedSource: "builtin",
       manifestVersion: null,
       segments: initialSegments,
@@ -387,21 +545,34 @@ export class EnStore {
       currentKeywordChoice: null,
       lastBlindOutcome: null,
       progressRecords: {},
+      vocabStates: {},
       vocabCount: 0,
+      vocabNotice: null,
+      collectingEntityId: null,
+      activeBreakdown: null,
+      activeWordTimings: null,
       quotaNotice: null,
     };
 
     this.attachPlayerListeners();
 
     if (options.syncClient) {
-      this.lastKnownSyncedCursor = options.syncClient.getState().cursor;
+      const initialSync = options.syncClient.getState();
+      this.lastObservedSyncKey = enSyncWatermarkKey(initialSync);
+      this.sawSyncing = initialSync.status === "syncing";
       this.unsubs.push(
         options.syncClient.subscribe((syncState) => {
-          if (
-            syncState.status === "synced" &&
-            syncState.cursor !== this.lastKnownSyncedCursor
-          ) {
-            this.lastKnownSyncedCursor = syncState.cursor;
+          if (this.disposed) {
+            return;
+          }
+          if (syncState.status === "syncing") {
+            this.sawSyncing = true;
+            return;
+          }
+          const key = enSyncWatermarkKey(syncState);
+          if (this.sawSyncing || key !== this.lastObservedSyncKey) {
+            this.sawSyncing = false;
+            this.lastObservedSyncKey = key;
             void this.refreshVocabCount();
           }
         }),
@@ -441,7 +612,7 @@ export class EnStore {
       this.activeOwnedPlayToken === null ||
       this.ownedPlaybackSessionEpoch === null ||
       this.ownedPlaybackSessionEpoch !== this.sessionEpoch ||
-      this.state.stage !== "blind" ||
+      !isPlaybackStage(this.state.stage) ||
       this.ownedPlaybackSrc === null ||
       src !== this.ownedPlaybackSrc
     ) {
@@ -449,6 +620,14 @@ export class EnStore {
     }
     const seg = this.getSelectedSegment();
     return seg !== null && seg.audioUrl === src;
+  }
+
+  /**
+   * Public ownership guard for `WordSyncEngine` / `EnRevealView` so JA or
+   * stale segment audio can never drive EN word highlighting.
+   */
+  isOwnedAudioSource(src: string | null): boolean {
+    return this.isOwnedPlaybackActive(src);
   }
 
   private hasActiveSharedPlayerOwnership(): boolean {
@@ -593,17 +772,19 @@ export class EnStore {
     try {
       // R2.1: Read `en:blind_progress` through the same shared per-storage lock so
       // a newly mounted Store automatically waits for any old Store's in-flight write.
-      const [catalog, progress, enSnapshots] = await Promise.all([
+      // Vocab snapshots + outbox are read atomically inside `withOutboxLock` (following
+      // the strict `withOutboxLock -> withCardsLock` lock ordering invariant).
+      const [catalog, progress, vocabProjection] = await Promise.all([
         this.seedLoader.loadCatalog(),
         readBlindProgressSerialized(this.storage),
-        this.storage.getSnapshotsByChannel("en"),
+        this.readPersistedVocabProjectionQueued(),
       ]);
 
       if (this.disposed) {
         return;
       }
 
-      const vocabCount = countActiveEnVocab(enSnapshots);
+      const { vocabStates, vocabCount } = vocabProjection;
       const mergedRecords: Readonly<Record<string, EnBlindSegmentRecord>> =
         this.progressMutationEpoch !== startProgressEpoch
           ? { ...progress.records, ...this.state.progressRecords }
@@ -616,6 +797,7 @@ export class EnStore {
         this.setState({
           hydrated: true,
           progressRecords: mergedRecords,
+          vocabStates,
           vocabCount,
         });
         return;
@@ -624,6 +806,7 @@ export class EnStore {
       this.applyCatalog(catalog, {
         progressRecords: mergedRecords,
         lastSegmentId: progress.lastSegmentId,
+        vocabStates,
         vocabCount,
         preserveHomeSelection: this.sessionEpoch !== startSessionEpoch,
         markHydrated: true,
@@ -650,6 +833,7 @@ export class EnStore {
     options: {
       readonly progressRecords?: Readonly<Record<string, EnBlindSegmentRecord>>;
       readonly lastSegmentId?: string | null;
+      readonly vocabStates?: Readonly<Record<string, EnVocabState>>;
       readonly vocabCount?: number;
       readonly preserveHomeSelection?: boolean;
       readonly markHydrated?: boolean;
@@ -686,6 +870,7 @@ export class EnStore {
     if (identityChanged) {
       this.sessionEpoch += 1;
       this.activeBreakdownLoadToken = 0;
+      this.activeRevealAssetLoadToken = 0;
       this.listenCountClaimedForSessionEpoch = null;
       this.stopOwnedPlayback();
       if (nextStage === "reveal_ready") {
@@ -700,6 +885,9 @@ export class EnStore {
       segments: catalog.segments,
       selectedSegmentId: nextSegment?.id ?? "",
       progressRecords: nextRecords,
+      ...(options.vocabStates !== undefined
+        ? { vocabStates: options.vocabStates }
+        : {}),
       ...(options.vocabCount !== undefined
         ? { vocabCount: options.vocabCount }
         : {}),
@@ -714,6 +902,9 @@ export class EnStore {
         durationSec: nextSegment?.durationSec ?? 0,
         audioNotice: null,
         loadingKeywordCheck: false,
+        loadingRevealAssets: false,
+        activeBreakdown: null,
+        activeWordTimings: null,
         currentSelfRating: null,
         currentKeywordChoice: null,
         lastBlindOutcome: null,
@@ -741,17 +932,315 @@ export class EnStore {
     });
   }
 
+  private async readPersistedVocabProjectionDirectly(): Promise<{
+    readonly vocabStates: Readonly<Record<string, EnVocabState>>;
+    readonly vocabCount: number;
+  }> {
+    if (this.disposed) {
+      return {
+        vocabStates: this.state.vocabStates,
+        vocabCount: this.state.vocabCount,
+      };
+    }
+
+    // Atomic critical section strictly obeying `withOutboxLock -> withCardsLock`
+    // (via `getSnapshotsByChannel("en")`) so we never observe half-committed
+    // `(snapshots, outbox)` states during SyncClient commits or rollbacks.
+    const { snapshots, outbox } = await this.storage.withOutboxLock(
+      async () => {
+        const enSnapshots = await this.storage.getSnapshotsByChannel("en");
+        const rawOutbox = await this.storage.readOutbox();
+        return { snapshots: enSnapshots, outbox: rawOutbox };
+      },
+    );
+
+    if (this.disposed) {
+      return {
+        vocabStates: this.state.vocabStates,
+        vocabCount: this.state.vocabCount,
+      };
+    }
+
+    const nextSnaps = new Map<string, EnVocabSnapshot>();
+    for (const snap of snapshots) {
+      if (snap.channel === "en" && snap.entity_type === "en_vocab") {
+        nextSnaps.set(snap.entity_id, snap);
+      }
+    }
+    const nextPending = filterEnVocabOutboxEvents(outbox);
+    this.authoritativeVocabSnapshots = nextSnaps;
+    this.pendingVocabOutboxEvents = nextPending;
+
+    const projected = projectEnVocabStates(nextSnaps, nextPending);
+    return projectedMapToStateRecord(projected);
+  }
+
+  private readPersistedVocabProjectionQueued(): Promise<{
+    readonly vocabStates: Readonly<Record<string, EnVocabState>>;
+    readonly vocabCount: number;
+  }> {
+    const task = this.vocabWriteQueueTail.then(() =>
+      this.readPersistedVocabProjectionDirectly(),
+    );
+    this.vocabWriteQueueTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   async refreshVocabCount(): Promise<number> {
     if (this.disposed) {
       return this.state.vocabCount;
     }
-    const enSnapshots = await this.storage.getSnapshotsByChannel("en");
+    const { vocabStates, vocabCount } =
+      await this.readPersistedVocabProjectionQueued();
     if (this.disposed) {
       return this.state.vocabCount;
     }
-    const vocabCount = countActiveEnVocab(enSnapshots);
-    this.setState({ vocabCount });
+    this.setState({ vocabStates, vocabCount });
     return vocabCount;
+  }
+
+  isVocabCollected(wordOrEntityId: string): boolean {
+    let entityId = wordOrEntityId.trim();
+    if (!entityId.startsWith("en:vocab:")) {
+      const normalized = normalizeVocabLemma(entityId);
+      if (normalized.length === 0) {
+        return false;
+      }
+      entityId = `en:vocab:${normalized}`;
+    }
+    const entry = this.state.vocabStates[entityId];
+    return entry !== undefined && !entry.archived;
+  }
+
+  clearVocabNotice(): void {
+    if (this.state.vocabNotice !== null) {
+      this.setState({ vocabNotice: null });
+    }
+  }
+
+  flushPendingVocabWrites(): Promise<void> {
+    return this.vocabWriteQueueTail;
+  }
+
+  private getEventFactory(): Promise<(input: ReviewEventInput) => ReviewEvent> {
+    if (this.eventFactoryPromise === null) {
+      this.eventFactoryPromise = getOrCreateDeviceId(this.storage).then(
+        (res) =>
+          createReviewEventFactory({
+            deviceId: res.deviceId,
+            now: this.now,
+          }),
+      );
+    }
+    return this.eventFactoryPromise;
+  }
+
+  /**
+   * Collects an English word/chunk into the waiting vocabulary deck by
+   * enqueueing a validated `EnVocabCollectEvent` to `SyncClient` outbox and
+   * projecting live state from `(cards:xx, outbox)`.
+   *
+   * NEVER calls `storage.putSnapshot()` directly to avoid overriding server
+   * authoritative watermarks or losing durability on quota failure.
+   */
+  collectVocab(input: CollectEnVocabInput): Promise<CollectEnVocabResult> {
+    const rawWord = input.word.trim();
+    if (rawWord.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        entityId: null,
+        code: "INVALID_WORD",
+        message: "无法收藏空白词条",
+      });
+    }
+
+    const lemma = normalizeVocabLemma(input.lemma ?? rawWord);
+    if (lemma.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        entityId: null,
+        code: "INVALID_LEMMA",
+        message: "无法从该标记生成合法词元",
+      });
+    }
+
+    const entityId = buildEnVocabEntityId(lemma);
+    const occurredAt = this.now();
+
+    const task = this.vocabWriteQueueTail.then(
+      async (): Promise<CollectEnVocabResult> => {
+        if (this.disposed) {
+          return {
+            ok: false,
+            entityId,
+            code: "DISPOSED",
+            message: "工作台已卸载",
+          };
+        }
+
+        if (this.isVocabCollected(entityId)) {
+          return {
+            ok: true,
+            entityId,
+            lemma,
+            alreadyCollected: true,
+          };
+        }
+
+        if (!this.syncClient) {
+          const message = "同步客户端未就绪，暂时无法收藏生词";
+          this.setState({ vocabNotice: message });
+          return {
+            ok: false,
+            entityId,
+            code: "SYNC_CLIENT_UNAVAILABLE",
+            message,
+          };
+        }
+
+        this.setState({
+          collectingEntityId: entityId,
+          vocabNotice: null,
+        });
+
+        try {
+          const buildEvent = await this.getEventFactory();
+          const payload = {
+            word: rawWord,
+            lemma,
+            ...(input.clipId !== undefined ? { clip_id: input.clipId } : {}),
+            ...(input.gloss !== undefined ? { gloss: input.gloss } : {}),
+            ...(input.context !== undefined ? { context: input.context } : {}),
+          };
+
+          const event = buildEvent({
+            channel: "en",
+            entity_type: "en_vocab",
+            entity_id: entityId,
+            kind: "en_vocab_collect",
+            payload,
+            occurred_at: occurredAt,
+          });
+
+          const validation = validateReviewEvent(event);
+          if (!validation.ok) {
+            const message = `生词事件校验失败：${validation.message}`;
+            if (!this.disposed) {
+              this.setState({
+                collectingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId,
+              code: validation.code,
+              message,
+            };
+          }
+
+          const validatedEvent = validation.value as EnVocabCollectEvent;
+          let enqueueRes: Awaited<ReturnType<SyncClient["enqueueEvent"]>>;
+          try {
+            enqueueRes = await this.syncClient.enqueueEvent(validatedEvent);
+          } catch (err) {
+            const code =
+              typeof err === "object" &&
+              err !== null &&
+              "code" in err &&
+              typeof (err as { code?: unknown }).code === "string"
+                ? (err as { code: string }).code
+                : "ENQUEUE_ERROR";
+            const message = `收藏失败，已保留原有词库（${code}）`;
+            if (!this.disposed) {
+              this.setState({
+                collectingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId,
+              code,
+              message,
+            };
+          }
+
+          if (!enqueueRes.ok) {
+            const message = `收藏失败：本地存储空间不足，已保留原有词库（${enqueueRes.code}）`;
+            if (!this.disposed) {
+              this.setState({
+                collectingEntityId: null,
+                vocabNotice: message,
+              });
+            }
+            return {
+              ok: false,
+              entityId,
+              code: enqueueRes.code,
+              message,
+            };
+          }
+
+          if (!this.disposed) {
+            if (
+              !this.pendingVocabOutboxEvents.some(
+                (e) => e.event_id === validatedEvent.event_id,
+              )
+            ) {
+              this.pendingVocabOutboxEvents = [
+                ...this.pendingVocabOutboxEvents,
+                validatedEvent,
+              ];
+            }
+            const projected = projectEnVocabStates(
+              this.authoritativeVocabSnapshots,
+              this.pendingVocabOutboxEvents,
+            );
+            const { vocabStates, vocabCount } =
+              projectedMapToStateRecord(projected);
+            this.setState({
+              collectingEntityId: null,
+              vocabNotice: null,
+              vocabStates,
+              vocabCount,
+            });
+          }
+
+          return {
+            ok: true,
+            entityId,
+            lemma,
+            alreadyCollected: false,
+            event: validatedEvent,
+          };
+        } catch {
+          const message = "收藏生词时发生异常，已保留原有词库";
+          if (!this.disposed) {
+            this.setState({
+              collectingEntityId: null,
+              vocabNotice: message,
+            });
+          }
+          return {
+            ok: false,
+            entityId,
+            code: "COLLECT_ERROR",
+            message,
+          };
+        }
+      },
+    );
+
+    this.vocabWriteQueueTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return task;
   }
 
   async syncSeedPackFromCdn(
@@ -930,6 +1419,7 @@ export class EnStore {
     if (resetSession) {
       this.sessionEpoch += 1;
       this.activeBreakdownLoadToken = 0;
+      this.activeRevealAssetLoadToken = 0;
       this.listenCountClaimedForSessionEpoch = null;
       this.stopOwnedPlayback();
     }
@@ -944,16 +1434,28 @@ export class EnStore {
       durationSec: target.durationSec,
       audioNotice: resetSession ? null : this.state.audioNotice,
       loadingKeywordCheck: false,
+      loadingRevealAssets: false,
+      activeBreakdown:
+        resetSession && nextStage !== "reveal_ready"
+          ? null
+          : this.state.activeBreakdown,
+      activeWordTimings:
+        resetSession && nextStage !== "reveal_ready"
+          ? null
+          : this.state.activeWordTimings,
       currentSelfRating: resetSession ? null : this.state.currentSelfRating,
       currentKeywordChoice: resetSession
         ? null
         : this.state.currentKeywordChoice,
       lastBlindOutcome: resetSession ? null : this.state.lastBlindOutcome,
       quotaNotice: resetSession ? null : this.state.quotaNotice,
+      vocabNotice: resetSession ? null : this.state.vocabNotice,
     });
 
     if (nextStage === "blind" && target.keywordCheck === null) {
       void this.ensureKeywordCheckLoaded(target, this.sessionEpoch);
+    } else if (nextStage === "reveal_ready") {
+      this.prepareRevealAssetsForSegment(target, this.sessionEpoch);
     }
   }
 
@@ -968,12 +1470,17 @@ export class EnStore {
   returnToHome(): void {
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
+    this.activeRevealAssetLoadToken = 0;
     this.stopOwnedPlayback();
     this.setState({
       stage: "home",
       playbackState: "idle",
       currentTimeSec: 0,
       loadingKeywordCheck: false,
+      loadingRevealAssets: false,
+      activeBreakdown: null,
+      activeWordTimings: null,
+      vocabNotice: null,
     });
   }
 
@@ -991,7 +1498,7 @@ export class EnStore {
 
   async togglePlayPause(): Promise<void> {
     const segment = this.getSelectedSegment();
-    if (!segment || this.state.stage !== "blind") {
+    if (!segment || !isPlaybackStage(this.state.stage)) {
       return;
     }
 
@@ -999,7 +1506,9 @@ export class EnStore {
       this.setState({
         playbackState: "idle",
         audioNotice:
-          "当前为离线内置段（音频尚未同步），可全程静音直接完成听后自评与关键词小选。",
+          this.state.stage === "reveal_ready"
+            ? "当前为离线内置段（音频尚未同步），可点词查看语境释义或使用静音模式小声跟读。"
+            : "当前为离线内置段（音频尚未同步），可全程静音直接完成听后自评与关键词小选。",
       });
       return;
     }
@@ -1014,14 +1523,91 @@ export class EnStore {
       return;
     }
 
-    const capturedSessionEpoch = this.sessionEpoch;
-    const myPlayToken = ++this.nextPlayToken;
-    const audioUrl = segment.audioUrl;
     const startAt =
       this.state.playbackState === "ended" ||
       this.state.playbackState === "idle"
         ? 0
         : Math.max(0, this.state.currentTimeSec);
+
+    await this.playOwnedFrom(segment, startAt);
+  }
+
+  /**
+   * Seeks to a target timestamp (e.g. clicking any word in Step 2/3 reveal).
+   * If playback is paused or idle and `autoPlay !== false`, starts playing
+   * right from `seconds` at the active `0.85x / 1.0x` pitch-preserved rate.
+   * Works cleanly offline without audio by moving `currentTimeSec`.
+   */
+  async seekTo(
+    seconds: number,
+    options: { readonly autoPlay?: boolean } = {},
+  ): Promise<number> {
+    const segment = this.getSelectedSegment();
+    if (!segment || !isPlaybackStage(this.state.stage)) {
+      return this.state.currentTimeSec;
+    }
+
+    const maxDuration =
+      Number.isFinite(this.state.durationSec) && this.state.durationSec > 0
+        ? this.state.durationSec
+        : segment.durationSec;
+    const clamped = Math.max(
+      0,
+      Math.min(
+        maxDuration > 0 ? maxDuration : Number.MAX_SAFE_INTEGER,
+        Number.isFinite(seconds) ? seconds : 0,
+      ),
+    );
+    const target = Number(clamped.toFixed(3));
+
+    if (!segment.audioUrl) {
+      this.setState({
+        currentTimeSec: target,
+        audioNotice:
+          this.state.stage === "reveal_ready"
+            ? "当前为离线内置段（音频尚未同步），已定位到该词语境释义，静音模式同样可完整复习。"
+            : this.state.audioNotice,
+      });
+      return target;
+    }
+
+    const isOwnedActive =
+      this.isOwnedPlaybackActive(segment.audioUrl) &&
+      this.voicePlayer.src === segment.audioUrl;
+
+    if (
+      isOwnedActive &&
+      (this.voicePlayer.state === "playing" ||
+        this.voicePlayer.state === "loading")
+    ) {
+      this.setState({ currentTimeSec: target, audioNotice: null });
+      this.voicePlayer.seek(target);
+      return target;
+    }
+
+    if (options.autoPlay === false) {
+      this.setState({ currentTimeSec: target });
+      if (isOwnedActive) {
+        this.voicePlayer.seek(target);
+      }
+      return target;
+    }
+
+    await this.playOwnedFrom(segment, target);
+    return target;
+  }
+
+  private async playOwnedFrom(
+    segment: EnResolvedSegment,
+    startAt: number,
+  ): Promise<void> {
+    const audioUrl = segment.audioUrl;
+    if (!audioUrl) {
+      return;
+    }
+
+    const capturedSessionEpoch = this.sessionEpoch;
+    const myPlayToken = ++this.nextPlayToken;
 
     this.activeOwnedPlayToken = myPlayToken;
     this.ownedPlaybackSessionEpoch = capturedSessionEpoch;
@@ -1045,7 +1631,7 @@ export class EnStore {
         this.disposed ||
         this.activeOwnedPlayToken !== myPlayToken ||
         this.sessionEpoch !== capturedSessionEpoch ||
-        this.state.stage !== "blind"
+        !isPlaybackStage(this.state.stage)
       ) {
         return;
       }
@@ -1070,7 +1656,9 @@ export class EnStore {
       this.setState({
         playbackState: "idle",
         audioNotice:
-          "音频暂时无法播放，可直接以静音模式完成本段自评与关键词小选。",
+          this.state.stage === "reveal_ready"
+            ? "音频暂时无法播放，仍可逐词查看释义、收藏词库或使用静音小声跟读。"
+            : "音频暂时无法播放，可直接以静音模式完成本段自评与关键词小选。",
       });
     }
   }
@@ -1290,18 +1878,109 @@ export class EnStore {
     }
 
     this.stopOwnedPlayback();
+    const initialBreakdown = segment.script ? toBreakdownFile(segment.script) : null;
     this.setState({
       stage: "reveal_ready",
       playbackState: "idle",
       currentTimeSec: 0,
+      audioNotice: null,
+      vocabNotice: null,
+      activeBreakdown: initialBreakdown,
+      activeWordTimings: null,
     });
+    this.prepareRevealAssetsForSegment(segment, capturedSessionEpoch);
     return true;
+  }
+
+  private prepareRevealAssetsForSegment(
+    segment: EnResolvedSegment,
+    capturedSessionEpoch: number,
+  ): void {
+    const needsRemoteBreakdown =
+      segment.breakdownPath !== null && segment.script === null;
+    const needsRemoteTimings = segment.timingsPath !== null;
+    if (!needsRemoteBreakdown && !needsRemoteTimings) {
+      const builtinBreakdown = segment.script
+        ? toBreakdownFile(segment.script)
+        : null;
+      this.setState({
+        activeBreakdown: builtinBreakdown,
+        activeWordTimings: null,
+        loadingRevealAssets: false,
+      });
+      return;
+    }
+    void this.ensureRevealAssetsLoaded(segment, capturedSessionEpoch);
+  }
+
+  private async ensureRevealAssetsLoaded(
+    segment: EnResolvedSegment,
+    capturedSessionEpoch: number,
+  ): Promise<void> {
+    const loadToken = ++this.nextRevealAssetLoadToken;
+    this.activeRevealAssetLoadToken = loadToken;
+    const capturedSegmentId = segment.id;
+    const capturedManifestVersion = segment.manifestVersion;
+    const capturedBreakdownPath = segment.breakdownPath;
+    const capturedTimingsPath = segment.timingsPath;
+
+    const matchesCurrentTarget = (): boolean => {
+      if (
+        this.disposed ||
+        this.activeRevealAssetLoadToken !== loadToken ||
+        this.sessionEpoch !== capturedSessionEpoch ||
+        this.state.stage !== "reveal_ready"
+      ) {
+        return false;
+      }
+      const current = this.getSelectedSegment();
+      return (
+        current !== null &&
+        current.id === capturedSegmentId &&
+        current.manifestVersion === capturedManifestVersion &&
+        current.breakdownPath === capturedBreakdownPath &&
+        current.timingsPath === capturedTimingsPath
+      );
+    };
+
+    this.setState({ loadingRevealAssets: true });
+
+    try {
+      const breakdown = await this.seedLoader.resolveSegmentBreakdown(segment, {
+        fetchIfMissing: true,
+      });
+      if (!matchesCurrentTarget()) {
+        return;
+      }
+
+      const resolvedBreakdown =
+        breakdown ?? (segment.script ? toBreakdownFile(segment.script) : null);
+
+      const timings = await this.seedLoader.resolveSegmentWordTimings(segment, {
+        fetchIfMissing: true,
+        ...(resolvedBreakdown ? { sentences: resolvedBreakdown.sentences } : {}),
+      });
+      if (!matchesCurrentTarget()) {
+        return;
+      }
+
+      this.setState({
+        activeBreakdown: resolvedBreakdown,
+        activeWordTimings: timings,
+        loadingRevealAssets: false,
+      });
+    } catch {
+      if (matchesCurrentTarget()) {
+        this.setState({ loadingRevealAssets: false });
+      }
+    }
   }
 
   reenterBlindStep(): void {
     const segment = this.getSelectedSegment();
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
+    this.activeRevealAssetLoadToken = 0;
     this.listenCountClaimedForSessionEpoch = null;
     this.stopOwnedPlayback();
     this.setState({
@@ -1310,10 +1989,14 @@ export class EnStore {
       playbackState: "idle",
       audioNotice: null,
       loadingKeywordCheck: false,
+      loadingRevealAssets: false,
+      activeBreakdown: null,
+      activeWordTimings: null,
       currentSelfRating: null,
       currentKeywordChoice: null,
       lastBlindOutcome: null,
       quotaNotice: null,
+      vocabNotice: null,
     });
     if (segment && segment.keywordCheck === null) {
       void this.ensureKeywordCheckLoaded(segment, this.sessionEpoch);
@@ -1342,6 +2025,7 @@ export class EnStore {
     }
     this.sessionEpoch += 1;
     this.activeBreakdownLoadToken = 0;
+    this.activeRevealAssetLoadToken = 0;
     this.stopOwnedPlayback();
     this.disposed = true;
     for (const unsub of this.unsubs) {
@@ -1354,22 +2038,6 @@ export class EnStore {
     this.unsubs.length = 0;
     this.listeners.clear();
   }
-}
-
-function countActiveEnVocab(
-  snapshots: readonly { readonly channel: string; readonly state?: unknown }[],
-): number {
-  let count = 0;
-  for (const snap of snapshots) {
-    if (snap.channel !== "en" || !snap.state || typeof snap.state !== "object") {
-      continue;
-    }
-    const rec = snap.state as { archived?: unknown };
-    if (!rec.archived) {
-      count += 1;
-    }
-  }
-  return count;
 }
 
 export function createEnStore(options: EnStoreOptions): EnStore {
