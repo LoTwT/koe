@@ -1485,8 +1485,8 @@ export const EN_SEED_SCRIPTS: readonly EnSeedSegment[] = [
       },
       {
         phrase: "offload cached blocks",
-        pronunciationHint: "/ˌɔːfˈloʊd kætʃt̚ blɑːks/",
-        noteZh: "cached 尾音 /t/ 夹在 /tʃ/ 和 /b/ 之间常吞音省略。",
+        pronunciationHint: "/ˌɔːfˈloʊd kæʃt̚ blɑːks/",
+        noteZh: "cached 尾音 /t/ 位于 /ʃ/ 与 /b/ 之间常吞音省略。",
         category: "elision",
       },
     ],
@@ -1627,8 +1627,8 @@ export const EN_SEED_SCRIPTS: readonly EnSeedSegment[] = [
     estimatedDurationSec: 26,
     sentences: [
       "Suppose a single microservice responds slowly only one percent of the time, which sounds completely harmless in isolation.",
-      "Now imagine your gateway fans out a single user page load across fifty backend shards in parallel and waits for the slowest reply.",
-      "Basic probability guarantees that nearly forty percent of page loads will suffer that tail stall unless you introduce hedged requests.",
+      "Now imagine your gateway fans out a single user page load across fifty independent backend shards in parallel and waits for the slowest reply.",
+      "Assuming each shard independently hits that one-percent tail, nearly forty percent of page loads will suffer a stall unless you introduce hedged requests.",
     ],
     vocabNotes: [
       {
@@ -1863,7 +1863,7 @@ export const EN_SEED_SCRIPTS: readonly EnSeedSegment[] = [
     estimatedDurationSec: 27,
     sentences: [
       "Tagging a Prometheus counter with a raw user ID or request UUID feels innocent during code review, yet it can bankrupt your metrics pipeline overnight.",
-      "Time-series databases allocate a separate index entry for every unique label combination, causing cardinality to explode exponentially.",
+      "Time-series databases allocate a separate index entry for every unique label combination, causing cardinality to grow rapidly.",
       "Keep metrics bounded to low-cardinality dimensions like route and status class, and leave high-cardinality identifiers strictly for structured logs and traces.",
     ],
     vocabNotes: [
@@ -1879,7 +1879,7 @@ export const EN_SEED_SCRIPTS: readonly EnSeedSegment[] = [
         ipa: "/ˌkɑːr.dɪˈnæl.ə.ti/",
         pos: "n.",
         meaningZh: "基数（唯一标签组合的数量规模）",
-        contextChunk: "causing cardinality to explode exponentially",
+        contextChunk: "causing cardinality to grow rapidly",
       },
       {
         word: "bounded",

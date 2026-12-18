@@ -104,7 +104,7 @@ export interface EnSeedSegment {
 export const EN_SEED_PACK_SCHEMA_VERSION = "1.0.0" as const;
 export const MIN_SEGMENT_SENTENCES = 2 as const;
 export const MAX_SEGMENT_SENTENCES = 4 as const;
-export const MIN_SEGMENT_WORDS = 40 as const;
+export const MIN_SEGMENT_WORDS = 50 as const;
 export const MAX_SEGMENT_WORDS = 100 as const;
 export const MIN_SEGMENT_DURATION_SEC = 10 as const;
 export const MAX_SEGMENT_DURATION_SEC = 90 as const;
@@ -113,6 +113,8 @@ export const MAX_WAVEFORM_BARS = 48 as const;
 
 export type EnValidationErrorCode =
   | "INVALID_OBJECT"
+  | "INVALID_OPTIONS"
+  | "INVALID_OPTIONAL_FIELD"
   | "INVALID_SEGMENT_ID"
   | "SEGMENT_ID_MISMATCH"
   | "INVALID_SEGMENT_ORDER"
@@ -136,6 +138,7 @@ export type EnValidationErrorCode =
   | "INVALID_AUDIO_DURATION"
   | "INVALID_WORDS_ARRAY"
   | "WORD_COUNT_MISMATCH"
+  | "WORD_TEXT_MISMATCH"
   | "INVALID_WORD_INDEX"
   | "INVALID_WORD_TEXT"
   | "INVALID_TIMESTAMP"
@@ -143,6 +146,7 @@ export type EnValidationErrorCode =
   | "TIMESTAMP_EXCEEDS_DURATION"
   | "NON_MONOTONIC_TIMING"
   | "INVALID_SENTENCE_INDEX"
+  | "SENTENCE_INDEX_MISMATCH"
   | "NON_MONOTONIC_SENTENCE_INDEX"
   | "SENTENCE_INDEX_OUT_OF_RANGE"
   | "UNCOVERED_SENTENCE_INDEX"
@@ -684,6 +688,117 @@ export function validateWordTimings(
   input: unknown,
   options: ValidateWordTimingsOptions = {},
 ): EnValidationResult<EnWordTimingsFile> {
+  const optionErrors: EnValidationError[] = [];
+  if (!isRecord(options)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          code: "INVALID_OPTIONS",
+          path: "options",
+          message: `options must be an object, got ${describeUnknown(options)}`,
+        },
+      ],
+    };
+  }
+
+  let validatedExpectedSegmentId: string | undefined;
+  if (options.expectedSegmentId !== undefined) {
+    if (!isNonEmptyString(options.expectedSegmentId)) {
+      optionErrors.push({
+        code: "INVALID_OPTIONS",
+        path: "options.expectedSegmentId",
+        message: `options.expectedSegmentId must be a non-empty string, got ${describeUnknown(options.expectedSegmentId)}`,
+      });
+    } else {
+      validatedExpectedSegmentId = options.expectedSegmentId;
+    }
+  }
+
+  let validatedExpectedWordCount: number | undefined;
+  if (options.expectedWordCount !== undefined) {
+    if (!isPositiveSafeInt(options.expectedWordCount)) {
+      optionErrors.push({
+        code: "INVALID_OPTIONS",
+        path: "options.expectedWordCount",
+        message: `options.expectedWordCount must be a positive safe integer, got ${describeUnknown(options.expectedWordCount)}`,
+      });
+    } else {
+      validatedExpectedWordCount = options.expectedWordCount;
+    }
+  }
+
+  let validatedExpectedSentenceCount: number | undefined;
+  if (options.expectedSentenceCount !== undefined) {
+    if (!isPositiveSafeInt(options.expectedSentenceCount)) {
+      optionErrors.push({
+        code: "INVALID_OPTIONS",
+        path: "options.expectedSentenceCount",
+        message: `options.expectedSentenceCount must be a positive safe integer, got ${describeUnknown(options.expectedSentenceCount)}`,
+      });
+    } else {
+      validatedExpectedSentenceCount = options.expectedSentenceCount;
+    }
+  }
+
+  let canonicalTokens:
+    | ReadonlyArray<{
+        readonly word: string;
+        readonly norm: string;
+        readonly sentenceIndex: number;
+      }>
+    | undefined;
+  let validatedSentencesCount: number | undefined;
+
+  if (options.sentences !== undefined) {
+    if (!Array.isArray(options.sentences) || options.sentences.length === 0) {
+      optionErrors.push({
+        code: "INVALID_OPTIONS",
+        path: "options.sentences",
+        message: `options.sentences must be a non-empty array of strings, got ${describeUnknown(options.sentences)}`,
+      });
+    } else {
+      const tokens: Array<{
+        readonly word: string;
+        readonly norm: string;
+        readonly sentenceIndex: number;
+      }> = [];
+      for (let s = 0; s < options.sentences.length; s += 1) {
+        const rawSentence = options.sentences[s];
+        if (!isNonEmptyString(rawSentence)) {
+          optionErrors.push({
+            code: "INVALID_OPTIONS",
+            path: `options.sentences[${s}]`,
+            message: `options.sentences[${s}] must be a non-empty string, got ${describeUnknown(rawSentence)}`,
+          });
+          continue;
+        }
+        const sentenceTokens = tokenizeWords(rawSentence);
+        if (sentenceTokens.length === 0) {
+          optionErrors.push({
+            code: "INVALID_OPTIONS",
+            path: `options.sentences[${s}]`,
+            message: `options.sentences[${s}] contains no word tokens`,
+          });
+          continue;
+        }
+        for (const tok of sentenceTokens) {
+          tokens.push({
+            word: tok,
+            norm: normalizeWordToken(tok),
+            sentenceIndex: s,
+          });
+        }
+      }
+      canonicalTokens = tokens;
+      validatedSentencesCount = options.sentences.length;
+    }
+  }
+
+  if (optionErrors.length > 0) {
+    return { ok: false, errors: optionErrors };
+  }
+
   if (!isRecord(input)) {
     return {
       ok: false,
@@ -709,13 +824,13 @@ export function validateWordTimings(
       message: `segmentId must match ${SEGMENT_ID_PATTERN.source}, got ${describeUnknown(input.segmentId)}`,
     });
   } else if (
-    options.expectedSegmentId !== undefined &&
-    input.segmentId !== options.expectedSegmentId
+    validatedExpectedSegmentId !== undefined &&
+    input.segmentId !== validatedExpectedSegmentId
   ) {
     errors.push({
       code: "SEGMENT_ID_MISMATCH",
       path: "segmentId",
-      message: `expected segmentId ${JSON.stringify(options.expectedSegmentId)}, got ${JSON.stringify(input.segmentId)}`,
+      message: `expected segmentId ${JSON.stringify(validatedExpectedSegmentId)}, got ${JSON.stringify(input.segmentId)}`,
     });
   }
 
@@ -724,6 +839,22 @@ export function validateWordTimings(
       code: "INVALID_ALIGNED_FORMAT",
       path: "alignedOnFormat",
       message: `alignedOnFormat must be "m4a" (align after AAC transcode to avoid encoder delay drift), got ${describeUnknown(input.alignedOnFormat)}`,
+    });
+  }
+
+  if (input.aligner !== undefined && !isNonEmptyString(input.aligner)) {
+    errors.push({
+      code: "INVALID_OPTIONAL_FIELD",
+      path: "aligner",
+      message: `aligner must be a non-empty string when provided, got ${describeUnknown(input.aligner)}`,
+    });
+  }
+
+  if (input.generatedAt !== undefined && !isNonEmptyString(input.generatedAt)) {
+    errors.push({
+      code: "INVALID_OPTIONAL_FIELD",
+      path: "generatedAt",
+      message: `generatedAt must be a non-empty string when provided, got ${describeUnknown(input.generatedAt)}`,
     });
   }
 
@@ -748,10 +879,8 @@ export function validateWordTimings(
   }
 
   const expectedWordCount =
-    options.expectedWordCount ??
-    (options.sentences !== undefined
-      ? countSegmentWords(options.sentences)
-      : undefined);
+    validatedExpectedWordCount ??
+    (canonicalTokens !== undefined ? canonicalTokens.length : undefined);
 
   if (
     expectedWordCount !== undefined &&
@@ -765,7 +894,7 @@ export function validateWordTimings(
   }
 
   const expectedSentenceCount =
-    options.sentences?.length ?? options.expectedSentenceCount;
+    validatedSentencesCount ?? validatedExpectedSentenceCount;
   const coveredSentences = new Set<number>();
 
   let prevStartMs: number | null = null;
@@ -798,6 +927,19 @@ export function validateWordTimings(
         path: `${basePath}.word`,
         message: "word must be a non-empty string",
       });
+    } else if (canonicalTokens !== undefined && i < canonicalTokens.length) {
+      const expectedTok = canonicalTokens[i]!;
+      const actualSubtokens = tokenizeWords(raw.word);
+      if (
+        actualSubtokens.length !== 1 ||
+        normalizeWordToken(actualSubtokens[0]!) !== expectedTok.norm
+      ) {
+        errors.push({
+          code: "WORD_TEXT_MISMATCH",
+          path: `${basePath}.word`,
+          message: `expected canonical word ${JSON.stringify(expectedTok.word)}, got ${JSON.stringify(raw.word)}`,
+        });
+      }
     }
 
     const startValid = isFiniteNumber(raw.startMs) && raw.startMs >= 0;
@@ -879,19 +1021,38 @@ export function validateWordTimings(
           message: `sentenceIndex (${raw.sentenceIndex}) out of range [0, ${expectedSentenceCount - 1}]`,
         });
       }
+      if (
+        canonicalTokens !== undefined &&
+        i < canonicalTokens.length &&
+        raw.sentenceIndex !== canonicalTokens[i]!.sentenceIndex
+      ) {
+        errors.push({
+          code: "SENTENCE_INDEX_MISMATCH",
+          path: `${basePath}.sentenceIndex`,
+          message: `expected sentenceIndex ${canonicalTokens[i]!.sentenceIndex} for word ${JSON.stringify(canonicalTokens[i]!.word)}, got ${raw.sentenceIndex}`,
+        });
+      }
       coveredSentences.add(raw.sentenceIndex);
       prevSentenceIndex = raw.sentenceIndex;
     }
   }
 
   if (expectedSentenceCount !== undefined) {
-    for (let s = 0; s < expectedSentenceCount; s += 1) {
-      if (!coveredSentences.has(s)) {
-        errors.push({
-          code: "UNCOVERED_SENTENCE_INDEX",
-          path: "words",
-          message: `sentenceIndex ${s} has no aligned words`,
-        });
+    if (expectedSentenceCount > input.words.length) {
+      errors.push({
+        code: "UNCOVERED_SENTENCE_INDEX",
+        path: "words",
+        message: `expected ${expectedSentenceCount} sentences, but only ${input.words.length} words were provided`,
+      });
+    } else {
+      for (let s = 0; s < expectedSentenceCount; s += 1) {
+        if (!coveredSentences.has(s)) {
+          errors.push({
+            code: "UNCOVERED_SENTENCE_INDEX",
+            path: "words",
+            message: `sentenceIndex ${s} has no aligned words`,
+          });
+        }
       }
     }
   }
@@ -1173,6 +1334,16 @@ export function validateSeedPackManifest(
       code: "INVALID_GENERATED_AT",
       path: "generatedAt",
       message: "manifest generatedAt must be a non-empty string",
+    });
+  }
+  if (
+    input.hashAlgorithm !== undefined &&
+    input.hashAlgorithm !== "hmac-sha256"
+  ) {
+    errors.push({
+      code: "INVALID_OPTIONAL_FIELD",
+      path: "hashAlgorithm",
+      message: `manifest hashAlgorithm must be "hmac-sha256" when provided, got ${describeUnknown(input.hashAlgorithm)}`,
     });
   }
   if (!Array.isArray(input.segments) || input.segments.length === 0) {

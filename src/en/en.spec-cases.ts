@@ -174,6 +174,63 @@ export function registerEnTestCases(
         "too few words must fail with INVALID_WORD_COUNT",
       );
 
+      // Exact word-count boundaries: 49 fails, 50 passes, 100 passes, 101 fails.
+      const makeWordCountSegment = (totalWords: number) => {
+        const half = Math.floor(totalWords / 2);
+        const rest = totalWords - half;
+        const s1 = ["Alpha", ...Array.from({ length: half - 1 }, () => "word")].join(" ") + ".";
+        const s2 = ["Beta", ...Array.from({ length: rest - 1 }, () => "term")].join(" ") + ".";
+        return {
+          id: "en-99-boundary-test",
+          order: 99,
+          tier: 1 as const,
+          title: "Boundary Test",
+          topic: "Testing",
+          estimatedDurationSec: 25,
+          sentences: [s1, s2],
+          vocabNotes: [
+            {
+              word: "Alpha",
+              ipa: "/ˈæl.fə/",
+              pos: "n.",
+              meaningZh: "测试词",
+              contextChunk: "Alpha word",
+            },
+          ],
+          linkingCues: [
+            {
+              phrase: "Beta term",
+              pronunciationHint: "/ˈbeɪ.tə tɜːrm/",
+              noteZh: "测试连读提示。",
+            },
+          ],
+          keywordCheck: {
+            questionZh: "边界测试题？",
+            options: ["选项 A", "选项 B", "选项 C"] as const,
+            correctIndex: 0 as const,
+          },
+        };
+      };
+
+      const words49 = validateSeedSegment(makeWordCountSegment(49));
+      assert(
+        !words49.ok && words49.errors.some((e) => e.code === "INVALID_WORD_COUNT"),
+        "49 words must fail MIN_SEGMENT_WORDS=50",
+      );
+      assert(
+        validateSeedSegment(makeWordCountSegment(50)).ok,
+        "50 words must pass MIN_SEGMENT_WORDS=50",
+      );
+      assert(
+        validateSeedSegment(makeWordCountSegment(100)).ok,
+        "100 words must pass MAX_SEGMENT_WORDS=100",
+      );
+      const words101 = validateSeedSegment(makeWordCountSegment(101));
+      assert(
+        !words101.ok && words101.errors.some((e) => e.code === "INVALID_WORD_COUNT"),
+        "101 words must fail MAX_SEGMENT_WORDS=100",
+      );
+
       const badIndex = validateSeedSegment({
         ...base,
         keywordCheck: { ...base.keywordCheck, correctIndex: 3 },
@@ -355,6 +412,77 @@ export function registerEnTestCases(
           badSentRes.errors.some((e) => e.code === "SENTENCE_INDEX_OUT_OF_RANGE"),
         "sentenceIndex >= sentences.length must be rejected",
       );
+
+      // Reference-sentence canonical word and sentence-boundary checks.
+      const wrongWordsSameCount = validateWordTimings(
+        {
+          segmentId: "en-01-mini",
+          alignedOnFormat: "m4a",
+          audioDurationMs: 1000,
+          words: [
+            { index: 0, word: "bad", startMs: 0, endMs: 200, sentenceIndex: 0 },
+            { index: 1, word: "bad", startMs: 250, endMs: 450, sentenceIndex: 1 },
+            { index: 2, word: "bad", startMs: 500, endMs: 800, sentenceIndex: 1 },
+          ],
+        },
+        { sentences: ["One two", "three"] },
+      );
+      assert(
+        !wrongWordsSameCount.ok &&
+          wrongWordsSameCount.errors.some((e) => e.code === "WORD_TEXT_MISMATCH") &&
+          wrongWordsSameCount.errors.some((e) => e.code === "SENTENCE_INDEX_MISMATCH"),
+        "wrong word text and wrong sentence boundary must fail even when total word count matches",
+      );
+
+      // Malformed options defense (must return structured errors, never throw or hang).
+      const malformedSentencesOpt = validateWordTimings(valid, {
+        sentences: [null as unknown as string],
+      });
+      assert(
+        !malformedSentencesOpt.ok &&
+          malformedSentencesOpt.errors.some((e) => e.code === "INVALID_OPTIONS"),
+        "options.sentences=[null] must return INVALID_OPTIONS without throwing",
+      );
+
+      const infiniteSentenceCountOpt = validateWordTimings(valid, {
+        expectedSentenceCount: Number.POSITIVE_INFINITY,
+      });
+      assert(
+        !infiniteSentenceCountOpt.ok &&
+          infiniteSentenceCountOpt.errors.some((e) => e.code === "INVALID_OPTIONS"),
+        "non-finite expectedSentenceCount must return INVALID_OPTIONS without hanging",
+      );
+
+      const hugeSentenceCountOpt = validateWordTimings(valid, {
+        expectedSentenceCount: Number.MAX_SAFE_INTEGER,
+      });
+      assert(
+        !hugeSentenceCountOpt.ok &&
+          hugeSentenceCountOpt.errors.some((e) => e.code === "UNCOVERED_SENTENCE_INDEX"),
+        "huge expectedSentenceCount must short-circuit cleanly with UNCOVERED_SENTENCE_INDEX",
+      );
+
+      const nullOptionsRes = validateWordTimings(
+        valid,
+        null as unknown as Record<string, never>,
+      );
+      assert(
+        !nullOptionsRes.ok &&
+          nullOptionsRes.errors.some((e) => e.code === "INVALID_OPTIONS"),
+        "null options must return INVALID_OPTIONS",
+      );
+
+      // Optional fields runtime type checks.
+      const badOptionalTimings = validateWordTimings(
+        { ...valid, aligner: 123, generatedAt: "" },
+        { expectedSegmentId: seg.id, sentences: seg.sentences },
+      );
+      assert(
+        !badOptionalTimings.ok &&
+          badOptionalTimings.errors.filter((e) => e.code === "INVALID_OPTIONAL_FIELD")
+            .length === 2,
+        "invalid aligner and generatedAt must fail with INVALID_OPTIONAL_FIELD",
+      );
     },
   );
 
@@ -447,6 +575,16 @@ export function registerEnTestCases(
         !badPathRes.ok &&
           badPathRes.errors.some((e) => e.code === "INVALID_ASSET_PATH"),
         "traversal / non-.m4a audioPath must fail",
+      );
+
+      const badHashAlgoManifest = validateSeedPackManifest({
+        ...validManifest,
+        hashAlgorithm: 42,
+      });
+      assert(
+        !badHashAlgoManifest.ok &&
+          badHashAlgoManifest.errors.some((e) => e.code === "INVALID_OPTIONAL_FIELD"),
+        "manifest hashAlgorithm=42 must fail with INVALID_OPTIONAL_FIELD",
       );
     },
   );

@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any
 
 WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'’-][A-Za-z0-9]+)*")
+SEGMENT_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 DEFAULT_VOICE = "af_heart"
 DEFAULT_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_AAC_CODEC = "aac_at"
@@ -56,6 +57,7 @@ DEFAULT_SAMPLE_RATE = 44100
 DEFAULT_WAVEFORM_BARS = 36
 MIN_WAVEFORM_BARS = 24
 MAX_WAVEFORM_BARS = 48
+MIN_ALIGNMENT_MATCH_RATIO = 0.5
 
 TIER_DEFAULT_SPEED = {
     1: 0.92,
@@ -77,6 +79,25 @@ def tokenize_words(text: str) -> list[str]:
 
 def normalize_token(token: str) -> str:
     return token.replace("’", "'").lower()
+
+
+def validate_segment_id(segment_id: Any) -> str:
+    if not isinstance(segment_id, str) or not SEGMENT_ID_RE.fullmatch(segment_id):
+        raise ValueError(
+            f"Invalid segment ID {segment_id!r}; must match {SEGMENT_ID_RE.pattern}"
+        )
+    return segment_id
+
+
+def resolve_confined_segment_dir(out_root: Path, segment_id: Any) -> Path:
+    valid_id = validate_segment_id(segment_id)
+    root_resolved = out_root.resolve()
+    target_resolved = (root_resolved / valid_id).resolve()
+    if target_resolved.parent != root_resolved or not target_resolved.is_relative_to(root_resolved):
+        raise ValueError(
+            f"Segment output path {target_resolved} escapes output root {root_resolved}"
+        )
+    return target_resolved
 
 
 def build_canonical_tokens(sentences: list[str]) -> list[CanonicalToken]:
@@ -232,11 +253,14 @@ def align_whisper_words_to_sentences(
     whisper_words: list[dict[str, Any]],
     sentences: list[str],
     audio_duration_ms: int,
+    *,
+    min_match_ratio: float = MIN_ALIGNMENT_MATCH_RATIO,
 ) -> list[dict[str, Any]]:
     """
     Map mlx-whisper word timestamps onto canonical script tokens so wordCount and
     sentenceIndex boundaries match seed-schema.ts strictly. Unmatched tokens are
-    interpolated proportionally between neighboring matched anchors.
+    interpolated proportionally between neighboring matched anchors, after verifying
+    Whisper recognized non-empty speech with an acceptable token match ratio.
     """
     canonical = build_canonical_tokens(sentences)
     if not canonical:
@@ -256,13 +280,20 @@ def align_whisper_words_to_sentences(
             sub_end = start_ms + int(round(span * (sub_idx + 1) / len(subtokens)))
             cleaned_whisper.append((normalize_token(sub), sub_start, max(sub_start, sub_end)))
 
+    if not cleaned_whisper:
+        raise RuntimeError(
+            "mlx-whisper returned zero recognized word tokens; refusing to fabricate interpolated timings"
+        )
+
     canonical_norms = [tok.norm for tok in canonical]
     whisper_norms = [tok[0] for tok in cleaned_whisper]
 
     assigned: list[tuple[int, int] | None] = [None] * len(canonical)
+    matched_equal_tokens = 0
     matcher = difflib.SequenceMatcher(None, canonical_norms, whisper_norms, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
+            matched_equal_tokens += i2 - i1
             for offset in range(i2 - i1):
                 _, w_start, w_end = cleaned_whisper[j1 + offset]
                 assigned[i1 + offset] = (w_start, w_end)
@@ -279,6 +310,13 @@ def align_whisper_words_to_sentences(
                     t0 = span_start + int(round((span_end - span_start) * offset / count))
                     t1 = span_start + int(round((span_end - span_start) * (offset + 1) / count))
                     assigned[i1 + offset] = (t0, max(t0, t1))
+
+    match_ratio = matched_equal_tokens / len(canonical)
+    if match_ratio < min_match_ratio:
+        raise RuntimeError(
+            f"Whisper alignment match ratio too low ({matched_equal_tokens}/{len(canonical)} = "
+            f"{match_ratio:.2%} < {min_match_ratio:.0%}); refusing to emit unreliable timings"
+        )
 
     # Interpolate any unmatched spans between nearest anchored timestamps.
     idx = 0
@@ -333,6 +371,7 @@ def align_m4a_with_mlx_whisper(
     Run local mlx-whisper word alignment DIRECTLY on the final .m4a file so timestamps
     include the exact AAC container framing and priming delay.
     """
+    validate_segment_id(segment_id)
     if m4a_path.suffix.lower() != ".m4a":
         raise ValueError(
             f"Refusing to align non-.m4a input ({m4a_path.name}); transcode to .m4a first "
@@ -472,11 +511,17 @@ def run_only_align(args: argparse.Namespace) -> int:
         )
         return 2
 
-    segment_id = args.segment_id or re.sub(r"[^a-z0-9-]+", "-", input_m4a.stem.lower()).strip("-")
-    if not segment_id:
-        segment_id = "en-clip"
+    if args.segment_id is not None:
+        raw_segment_id = args.segment_id
+    else:
+        raw_segment_id = re.sub(r"[^a-z0-9]+", "-", input_m4a.stem.lower()).strip("-") or "en-clip"
 
-    out_dir = Path(args.out_dir) / segment_id
+    try:
+        segment_id = validate_segment_id(raw_segment_id)
+        out_dir = resolve_confined_segment_dir(Path(args.out_dir), segment_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     sentences: list[str] | None = None
     if args.sentences_json:
         loaded = json.loads(Path(args.sentences_json).read_text(encoding="utf-8"))
@@ -570,14 +615,22 @@ def run_full_pipeline(args: argparse.Namespace) -> int:
 
     out_root = Path(args.out_dir)
     planned_segments: list[dict[str, Any]] = []
+    resolved_seg_dirs: list[Path] = []
 
     for seg in scripts:
-        seg_id = str(seg["id"])
+        raw_seg_id = seg.get("id") if isinstance(seg, dict) else None
+        try:
+            seg_id = validate_segment_id(raw_seg_id)
+            seg_dir = resolve_confined_segment_dir(out_root, seg_id)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
         tier = int(seg.get("tier", 2))
         speed = float(args.speed) if args.speed is not None else TIER_DEFAULT_SPEED.get(tier, 1.0)
-        seg_dir = out_root / seg_id
         m4a_path = seg_dir / "audio.m4a"
         wav_placeholder = seg_dir / "source.wav"
+        resolved_seg_dirs.append(seg_dir)
 
         planned_segments.append(
             {
@@ -625,9 +678,8 @@ def run_full_pipeline(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
-    for seg, plan_item in zip(scripts, planned_segments):
+    for seg, plan_item, seg_dir in zip(scripts, planned_segments, resolved_seg_dirs):
         seg_id = plan_item["segmentId"]
-        seg_dir = out_root / seg_id
         seg_dir.mkdir(parents=True, exist_ok=True)
         m4a_path = seg_dir / "audio.m4a"
         sentences = [str(s) for s in seg["sentences"]]

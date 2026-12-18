@@ -11,7 +11,7 @@
  */
 
 import { createHmac } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -37,6 +37,10 @@ import {
 export const DEFAULT_DRY_RUN_SALT = "koe-en-seed-dry-run-salt-not-for-production";
 export const DEFAULT_DRY_RUN_TIMESTAMP = "2026-01-01T00:00:00.000Z";
 export const HMAC_HEX_PREFIX_LENGTH = 32;
+export const MAX_DURATION_DRIFT_MS = 250;
+
+const SAFE_VERSION_PATTERN = /^[A-Za-z0-9._-]+$/;
+const M4A_FORMAT_TOKENS = ["mp4", "m4a", "mov", "isom"];
 
 /**
  * Computes a deterministic anti-enumeration hex prefix via HMAC-SHA256(salt, `${id}:${version}`).
@@ -72,6 +76,112 @@ export function buildSegmentAssetPaths(salt, id, version, options = {}) {
     paths.slowAudioPath = `${prefix}/audio-slow.m4a`;
   }
   return paths;
+}
+
+/**
+ * Generates a salted anti-enumeration R2 key for the pack manifest itself:
+ *   en/packs/<version>/<HMAC-SHA256(salt, "manifest:" + version).slice(0, 32)>/manifest.json
+ */
+export function buildManifestAssetPath(salt, version) {
+  if (
+    typeof version !== "string" ||
+    !SAFE_VERSION_PATTERN.test(version) ||
+    version.includes("..")
+  ) {
+    throw new Error(`Invalid pack version for manifest path: ${JSON.stringify(version)}`);
+  }
+  const hash = computeAntiEnumerationHash(salt, "manifest", version);
+  return `en/packs/${version}/${hash}/manifest.json`;
+}
+
+/**
+ * Probes an .m4a file with ffprobe to verify it is a decodable MP4/M4A container
+ * carrying an AAC audio stream with a valid positive duration.
+ */
+export function probeM4aAudio(audioFilePath) {
+  let stdout;
+  try {
+    stdout = execFileSync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        audioFilePath,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (err) {
+    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: ffprobe failed to decode ${audioFilePath}: ${stderr || err.message}`,
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (err) {
+    throw new Error(`INVALID_AUDIO_FORMAT: unreadable ffprobe JSON for ${audioFilePath}: ${err.message}`);
+  }
+
+  const formatName = String(parsed?.format?.format_name ?? "").toLowerCase();
+  const formatTokens = formatName.split(",").map((s) => s.trim());
+  const validContainer = formatTokens.some((tok) => M4A_FORMAT_TOKENS.includes(tok));
+  if (!validContainer) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: expected MP4/M4A container for ${audioFilePath}, got format_name=${JSON.stringify(formatName)}`,
+    );
+  }
+
+  const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
+  const aacStream = streams.find(
+    (s) => s?.codec_type === "audio" && String(s?.codec_name ?? "").toLowerCase() === "aac",
+  );
+  if (!aacStream) {
+    const codecs = streams.map((s) => `${s?.codec_type}:${s?.codec_name}`).join(", ");
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: expected AAC audio stream in ${audioFilePath}, found [${codecs}]`,
+    );
+  }
+
+  const rawDuration = parsed?.format?.duration ?? aacStream.duration;
+  const durationSec = Number(rawDuration);
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    throw new Error(
+      `INVALID_AUDIO_FORMAT: invalid probed duration (${JSON.stringify(rawDuration)}) for ${audioFilePath}`,
+    );
+  }
+
+  return {
+    formatName,
+    codecName: "aac",
+    durationSec,
+    durationMs: Math.max(1, Math.round(durationSec * 1000)),
+  };
+}
+
+/**
+ * Ensures all segment asset objects are uploaded strictly BEFORE the manifest object,
+ * so partial upload failures never expose a manifest referencing missing assets.
+ */
+export function orderFilesForUpload(files) {
+  const assets = [];
+  const manifests = [];
+  for (const item of files) {
+    if (item.isManifest) {
+      manifests.push(item);
+    } else {
+      assets.push(item);
+    }
+  }
+  if (manifests.length > 1) {
+    throw new Error(`Expected at most 1 manifest in upload queue, got ${manifests.length}`);
+  }
+  return [...assets, ...manifests];
 }
 
 function readJsonFile(filePath, label) {
@@ -131,7 +241,12 @@ export function packSeedPack({
       if (!existsSync(audioFile) || statSync(audioFile).size === 0) {
         throw new Error(`Missing or empty audio.m4a for ${segment.id} at ${audioFile}`);
       }
+      const probedAudio = probeM4aAudio(audioFile);
+
       hasSlowAudio = existsSync(slowAudioFile) && statSync(slowAudioFile).size > 0;
+      if (hasSlowAudio) {
+        probeM4aAudio(slowAudioFile);
+      }
 
       const timingsJson = readJsonFile(timingsFile, `${segment.id}/word_timings.json`);
       const timingsResult = validateWordTimings(timingsJson, {
@@ -144,9 +259,17 @@ export function packSeedPack({
           .join("; ");
         throw new Error(`word_timings.json validation failed for ${segment.id}: ${details}`);
       }
+
+      const timingsDurationMs = timingsResult.value.audioDurationMs;
+      if (Math.abs(probedAudio.durationMs - timingsDurationMs) > MAX_DURATION_DRIFT_MS) {
+        throw new Error(
+          `DURATION_MISMATCH for ${segment.id}: audio.m4a (${probedAudio.durationMs}ms) vs word_timings.json (${timingsDurationMs}ms) exceeds ${MAX_DURATION_DRIFT_MS}ms`,
+        );
+      }
+
       durationSec = Math.max(
         0.01,
-        Math.round((timingsResult.value.audioDurationMs / 1000) * 100) / 100,
+        Math.round((probedAudio.durationMs / 1000) * 100) / 100,
       );
 
       const waveformJson = readJsonFile(waveformFile, `${segment.id}/waveform.json`);
@@ -156,6 +279,21 @@ export function packSeedPack({
           .map((e) => `${e.path} [${e.code}]: ${e.message}`)
           .join("; ");
         throw new Error(`waveform.json validation failed for ${segment.id}: ${details}`);
+      }
+
+      const waveformDurationMs = waveformResult.value.audioDurationMs;
+      if (waveformDurationMs === undefined) {
+        throw new Error(
+          `DURATION_MISMATCH for ${segment.id}: waveform.json must include audioDurationMs when packing verified artifacts`,
+        );
+      }
+      if (
+        Math.abs(probedAudio.durationMs - waveformDurationMs) > MAX_DURATION_DRIFT_MS ||
+        Math.abs(timingsDurationMs - waveformDurationMs) > MAX_DURATION_DRIFT_MS
+      ) {
+        throw new Error(
+          `DURATION_MISMATCH for ${segment.id}: audio.m4a (${probedAudio.durationMs}ms), word_timings.json (${timingsDurationMs}ms), waveform.json (${waveformDurationMs}ms) diverge by > ${MAX_DURATION_DRIFT_MS}ms`,
+        );
       }
 
       if (existsSync(breakdownFile)) {
@@ -238,8 +376,11 @@ export function packSeedPack({
     throw new Error(`Manifest validation failed:\n${details}`);
   }
 
+  const manifestPath = buildManifestAssetPath(salt, version);
+
   return {
     manifest: manifestResult.value,
+    manifestPath,
     breakdownsById,
     pathsById,
     artifactFilesById,
@@ -247,14 +388,10 @@ export function packSeedPack({
   };
 }
 
-function writeLocalBundle(outDir, packed) {
+export function writeLocalBundle(outDir, packed) {
   const root = resolve(outDir);
   mkdirSync(root, { recursive: true });
   const writtenFiles = [];
-
-  const manifestPath = join(root, "manifest.json");
-  writeFileSync(manifestPath, `${JSON.stringify(packed.manifest, null, 2)}\n`, "utf8");
-  writtenFiles.push({ key: "manifest.json", filePath: manifestPath, contentType: "application/json" });
 
   for (const segment of packed.manifest.segments) {
     const assetPaths = packed.pathsById.get(segment.id);
@@ -269,6 +406,7 @@ function writeLocalBundle(outDir, packed) {
       key: assetPaths.breakdownPath,
       filePath: breakdownTarget,
       contentType: "application/json",
+      isManifest: false,
     });
 
     const localFiles = packed.artifactFilesById.get(segment.id);
@@ -279,6 +417,7 @@ function writeLocalBundle(outDir, packed) {
         key: assetPaths.audioPath,
         filePath: audioTarget,
         contentType: "audio/mp4",
+        isManifest: false,
       });
 
       if (localFiles.slowAudioFile && assetPaths.slowAudioPath) {
@@ -288,6 +427,7 @@ function writeLocalBundle(outDir, packed) {
           key: assetPaths.slowAudioPath,
           filePath: slowTarget,
           contentType: "audio/mp4",
+          isManifest: false,
         });
       }
 
@@ -297,6 +437,7 @@ function writeLocalBundle(outDir, packed) {
         key: assetPaths.timingsPath,
         filePath: timingsTarget,
         contentType: "application/json",
+        isManifest: false,
       });
 
       const waveformTarget = join(root, assetPaths.waveformPath);
@@ -305,19 +446,31 @@ function writeLocalBundle(outDir, packed) {
         key: assetPaths.waveformPath,
         filePath: waveformTarget,
         contentType: "application/json",
+        isManifest: false,
       });
     }
   }
 
-  return writtenFiles;
+  // Publish manifest strictly LAST so every referenced segment asset exists first.
+  const manifestTarget = join(root, packed.manifestPath);
+  mkdirSync(dirname(manifestTarget), { recursive: true });
+  writeFileSync(manifestTarget, `${JSON.stringify(packed.manifest, null, 2)}\n`, "utf8");
+  writtenFiles.push({
+    key: packed.manifestPath,
+    filePath: manifestTarget,
+    contentType: "application/json",
+    isManifest: true,
+  });
+
+  return orderFilesForUpload(writtenFiles);
 }
 
 function uploadToR2(bucket, files) {
-  for (const item of files) {
-    const cacheControl =
-      item.key === "manifest.json"
-        ? "public, max-age=60, must-revalidate"
-        : "public, max-age=31536000, immutable";
+  const ordered = orderFilesForUpload(files);
+  for (const item of ordered) {
+    const cacheControl = item.isManifest
+      ? "public, max-age=60, must-revalidate"
+      : "public, max-age=31536000, immutable";
     const proc = spawnSync(
       "wrangler",
       [
@@ -428,6 +581,19 @@ function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  if (opts.dryRun && opts.upload) {
+    throw new Error("--upload cannot be combined with --dry-run");
+  }
+  if (opts.dryRun && opts.exportScripts) {
+    throw new Error("--dry-run cannot be combined with --export-scripts (dry-run guarantees zero file writes)");
+  }
+  if (opts.dryRun && opts.outDir) {
+    throw new Error("--dry-run cannot be combined with --out-dir (dry-run guarantees zero file writes)");
+  }
+  if (opts.exportScripts && (opts.outDir || opts.upload || opts.artifactsDir)) {
+    throw new Error("--export-scripts cannot be combined with --out-dir, --artifacts-dir, or --upload");
+  }
+
   if (opts.exportScripts) {
     const scriptsCheck = validateSeedScriptsCollection(EN_SEED_SCRIPTS);
     if (!scriptsCheck.ok) {
@@ -438,10 +604,6 @@ function main(argv = process.argv.slice(2)) {
     writeFileSync(target, `${JSON.stringify(scriptsCheck.value, null, 2)}\n`, "utf8");
     console.log(`exported ${scriptsCheck.value.length} seed scripts -> ${target}`);
     return 0;
-  }
-
-  if (opts.upload && opts.dryRun) {
-    throw new Error("--upload cannot be combined with --dry-run");
   }
 
   const effectiveDryRun = opts.dryRun || (!opts.outDir && !opts.upload);
@@ -466,6 +628,8 @@ function main(argv = process.argv.slice(2)) {
       hashFormula: 'HMAC-SHA256(salt, id + ":" + version)',
       version: packed.manifest.version,
       generatedAt: packed.manifest.generatedAt,
+      manifestPath: packed.manifestPath,
+      uploadStrategy: "assets-first-then-manifest",
       totalSegments: packed.manifest.totalSegments,
       verifiedArtifacts: packed.verifiedArtifacts,
       manifestValid: true,

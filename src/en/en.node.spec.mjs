@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,8 +15,12 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  buildManifestAssetPath,
   computeAntiEnumerationHash,
+  orderFilesForUpload,
   packSeedPack,
+  probeM4aAudio,
+  writeLocalBundle,
 } from "../../scripts/audio-en/pack-r2.mjs";
 import {
   EN_SEED_PACK_SCHEMA_VERSION,
@@ -76,6 +81,19 @@ test("pack-r2.mjs --dry-run: deterministic HMAC-SHA256 anti-enumeration paths an
   assert.equal(parsed.manifestValid, true);
   assert.equal(parsed.totalSegments, 36);
   assert.equal(parsed.segments.length, 36);
+  assert.equal(parsed.uploadStrategy, "assets-first-then-manifest");
+
+  const expectedManifestHash = createHmac("sha256", salt)
+    .update(`manifest:${version}`)
+    .digest("hex")
+    .slice(0, 32);
+  assert.equal(
+    parsed.manifestPath,
+    `en/packs/${version}/${expectedManifestHash}/manifest.json`,
+    "manifest path must be salted and non-enumerable",
+  );
+  assert.equal(parsed.manifestPath, buildManifestAssetPath(salt, version));
+  assert.notEqual(parsed.manifestPath, "manifest.json");
 
   const uniquePaths = new Set();
   for (const seg of parsed.segments) {
@@ -98,33 +116,65 @@ test("pack-r2.mjs --dry-run: deterministic HMAC-SHA256 anti-enumeration paths an
   assert.notEqual(hashV1, hashOtherSalt, "salt change must rotate hashed path");
 });
 
-test("pack-r2.mjs artifact validation: accepts valid local bundle and rejects non-.m4a aligned artifacts", () => {
+test("pack-r2.mjs artifact validation, upload ordering, and CLI dry-run zero-write guards", () => {
   const tmpRoot = mkdtempSync(join(tmpdir(), "koe-en-pack-test-"));
   try {
     const subset = EN_SEED_SCRIPTS.slice(0, 2);
     const artifactsDir = join(tmpRoot, "artifacts");
 
+    // Generate one real .m4a file with ffmpeg aac_at and reuse it cleanly for test fixtures.
+    const sampleM4a = join(tmpRoot, "real-sample.m4a");
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2.0",
+        "-ac",
+        "1",
+        "-ar",
+        "44100",
+        "-c:a",
+        "aac_at",
+        "-b:a",
+        "64k",
+        "-movflags",
+        "+faststart",
+        sampleM4a,
+      ],
+      { encoding: "utf8" },
+    );
+    const probedSample = probeM4aAudio(sampleM4a);
+    assert.equal(probedSample.codecName, "aac");
+    assert.ok(probedSample.durationMs >= 1900 && probedSample.durationMs <= 2200);
+
     for (const seg of subset) {
       const segDir = join(artifactsDir, seg.id);
       mkdirSync(segDir, { recursive: true });
-      writeFileSync(join(segDir, "audio.m4a"), Buffer.from("synthetic-m4a-bytes"));
+      writeFileSync(join(segDir, "audio.m4a"), readFileSync(sampleM4a));
 
-      const words = [];
-      let cursorMs = 50;
-      let idx = 0;
+      const audioDurationMs = probedSample.durationMs;
+      const allTokens = [];
       for (let s = 0; s < seg.sentences.length; s += 1) {
         for (const tok of tokenizeWords(seg.sentences[s])) {
-          words.push({
-            index: idx++,
-            word: tok,
-            startMs: cursorMs,
-            endMs: cursorMs + 220,
-            sentenceIndex: s,
-          });
-          cursorMs += 250;
+          allTokens.push({ tok, s });
         }
       }
-      const audioDurationMs = cursorMs + 100;
+      const words = allTokens.map(({ tok, s }, idx) => {
+        const startMs = Math.floor((idx * audioDurationMs) / allTokens.length);
+        const endMs = Math.floor(((idx + 1) * audioDurationMs) / allTokens.length);
+        return {
+          index: idx,
+          word: tok,
+          startMs,
+          endMs: Math.max(startMs, endMs),
+          sentenceIndex: s,
+        };
+      });
 
       writeFileSync(
         join(segDir, "word_timings.json"),
@@ -159,6 +209,61 @@ test("pack-r2.mjs artifact validation: accepts valid local bundle and rejects no
     assert.equal(packed.verifiedArtifacts, true);
     assert.equal(packed.manifest.totalSegments, 2);
 
+    // Verify local bundle writes manifest at salted path and orders manifest STRICTLY LAST for upload.
+    const stagedDir = join(tmpRoot, "staged");
+    const writtenFiles = writeLocalBundle(stagedDir, packed);
+    assert.ok(writtenFiles.length === 2 * 4 + 1, "2 segments * 4 assets + 1 manifest");
+    assert.equal(writtenFiles[writtenFiles.length - 1].isManifest, true);
+    assert.equal(writtenFiles[writtenFiles.length - 1].key, packed.manifestPath);
+    assert.ok(
+      writtenFiles.slice(0, -1).every((f) => !f.isManifest),
+      "all segment assets must precede the manifest",
+    );
+    assert.ok(!existsSync(join(stagedDir, "manifest.json")), "must not emit fixed root manifest.json");
+    assert.ok(existsSync(join(stagedDir, packed.manifestPath)), "must emit manifest at salted path");
+
+    // Verify orderFilesForUpload reorders even if manifest is placed first.
+    const reordered = orderFilesForUpload([
+      { key: packed.manifestPath, isManifest: true },
+      { key: "en/abc/audio.m4a", isManifest: false },
+    ]);
+    assert.equal(reordered[0].isManifest, false);
+    assert.equal(reordered[1].isManifest, true);
+
+    // Duration mismatch between audio.m4a and waveform.json must fail.
+    const wfPath = join(artifactsDir, subset[0].id, "waveform.json");
+    const origWfRaw = readFileSync(wfPath, "utf8");
+    const driftWf = JSON.parse(origWfRaw);
+    driftWf.audioDurationMs = probedSample.durationMs + 1500;
+    writeFileSync(wfPath, JSON.stringify(driftWf));
+    assert.throws(
+      () =>
+        packSeedPack({
+          scripts: subset,
+          version: "1.0.0",
+          salt: "unit-test-salt",
+          artifactsDir,
+        }),
+      /DURATION_MISMATCH/,
+    );
+    writeFileSync(wfPath, origWfRaw);
+
+    // Non-.m4a / corrupt audio bytes must fail ffprobe check.
+    const audioPath0 = join(artifactsDir, subset[0].id, "audio.m4a");
+    const origAudioBytes = readFileSync(audioPath0);
+    writeFileSync(audioPath0, Buffer.from("synthetic-m4a-bytes"));
+    assert.throws(
+      () =>
+        packSeedPack({
+          scripts: subset,
+          version: "1.0.0",
+          salt: "unit-test-salt",
+          artifactsDir,
+        }),
+      /INVALID_AUDIO_FORMAT/,
+    );
+    writeFileSync(audioPath0, origAudioBytes);
+
     // Tamper first segment's alignedOnFormat to "wav" and confirm packSeedPack rejects it.
     const badTimingsPath = join(artifactsDir, subset[0].id, "word_timings.json");
     const tampered = JSON.parse(readFileSync(badTimingsPath, "utf8"));
@@ -175,6 +280,25 @@ test("pack-r2.mjs artifact validation: accepts valid local bundle and rejects no
         }),
       /INVALID_ALIGNED_FORMAT/,
     );
+
+    // CLI guard: --dry-run --export-scripts MUST fail and write ZERO files.
+    const dryRunExportTarget = join(tmpRoot, "must-not-exist.json");
+    const dryExportGuard = spawnSync(
+      process.execPath,
+      [PACK_SCRIPT, "--dry-run", "--export-scripts", dryRunExportTarget],
+      { encoding: "utf8" },
+    );
+    assert.equal(dryExportGuard.status, 1, "--dry-run --export-scripts must fail");
+    assert.equal(existsSync(dryRunExportTarget), false, "--dry-run must not write export file");
+
+    const dryOutDirTarget = join(tmpRoot, "must-not-exist-dir");
+    const dryOutGuard = spawnSync(
+      process.execPath,
+      [PACK_SCRIPT, "--dry-run", "--out-dir", dryOutDirTarget],
+      { encoding: "utf8" },
+    );
+    assert.equal(dryOutGuard.status, 1, "--dry-run --out-dir must fail");
+    assert.equal(existsSync(dryOutDirTarget), false, "--dry-run must not create out-dir");
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -235,6 +359,82 @@ test("pipeline.py: --dry-run plans transcode-then-align, rejects non-.m4a --only
     );
     assert.equal(badWav.status, 2, "--only-align must reject .wav input");
     assert.match(badWav.stderr, /\.m4a/);
+
+    // Path confinement & segment-id schema validation in both --only-align and --scripts-json modes.
+    for (const badId of ["../escape", "/tmp/abs", "UpperCase", ""]) {
+      const badOnlyAlign = spawnSync(
+        "python3",
+        [
+          PIPELINE_SCRIPT,
+          "--dry-run",
+          "--only-align",
+          "podcast-clip.m4a",
+          "--segment-id",
+          badId,
+          "--out-dir",
+          join(tmpRoot, "out"),
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(badOnlyAlign.status, 2, `--only-align must reject invalid --segment-id ${JSON.stringify(badId)}`);
+    }
+
+    const evilScriptsPath = join(tmpRoot, "evil-scripts.json");
+    writeFileSync(
+      evilScriptsPath,
+      JSON.stringify([
+        {
+          ...EN_SEED_SCRIPTS[0],
+          id: "../escape-dir",
+        },
+      ]),
+    );
+    const evilFull = spawnSync(
+      "python3",
+      [
+        PIPELINE_SCRIPT,
+        "--dry-run",
+        "--scripts-json",
+        evilScriptsPath,
+        "--out-dir",
+        join(tmpRoot, "out"),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(evilFull.status, 2, "full pipeline must reject traversal segment id in scripts JSON");
+
+    // Empty recognition and low-match-ratio Whisper output must fail instead of fabricating timings.
+    const emptyWhisperCheck = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `import importlib.util, sys
+spec = importlib.util.spec_from_file_location("en_pipeline", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["en_pipeline"] = mod
+spec.loader.exec_module(mod)
+for label, words in [
+    ("empty", []),
+    ("punctuation_only", [{"word": "...", "start": 0.1, "end": 0.2}]),
+    ("low_match", [{"word": "banana", "start": 0.1, "end": 0.3}, {"word": "rocket", "start": 0.4, "end": 0.6}]),
+]:
+    try:
+        mod.align_whisper_words_to_sentences(words, ["One two three.", "Four five six."], 2000)
+    except RuntimeError:
+        continue
+    raise AssertionError(f"expected RuntimeError for {label}")
+print("ok")`,
+        PIPELINE_SCRIPT,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      emptyWhisperCheck.status,
+      0,
+      `empty/low-match whisper rejection failed: ${emptyWhisperCheck.stderr}`,
+    );
+    assert.equal(emptyWhisperCheck.stdout.trim(), "ok");
 
     // Cross-language contract test: Python's align_whisper_words_to_sentences output
     // must strictly satisfy TypeScript validateWordTimings even with overlapping/missing Whisper tokens.
