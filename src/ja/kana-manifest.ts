@@ -628,7 +628,10 @@ export const JA_SEION_KANA: readonly JaKanaEntry[] = [
     audioAssetPath: "ja/kana/ro.m4a",
   },
 
-  // Row 9: wa-group (わ行 + を + ん, cols 1 & 3 are traditional empty slots)
+  // Row 9: wa-group (わ行 + 拨音ん + を)
+  // Traditional empty slots remain at (9, 1) [wi] and (9, 3) [we];
+  // `を` sits in col 4 (`o` vowel column, matching its /o/ pronunciation), while the
+  // independent moraic nasal `ん` occupies the freed center slot at col 2 in this 5x10 chart.
   {
     id: "ja:kana:wa",
     row: 9,
@@ -644,7 +647,7 @@ export const JA_SEION_KANA: readonly JaKanaEntry[] = [
   {
     id: "ja:kana:wo",
     row: 9,
-    col: 2,
+    col: 4,
     group: "wa",
     kana: "を",
     romaji: "wo",
@@ -656,13 +659,13 @@ export const JA_SEION_KANA: readonly JaKanaEntry[] = [
   {
     id: "ja:kana:n",
     row: 9,
-    col: 4,
+    col: 2,
     group: "wa",
     kana: "ん",
     romaji: "n",
     katakanaRef: "ン",
     voicevoxKana: "ン'",
-    mnemonicHint: "拨音“嗯(n)”，闭口鼻音占一拍，字形像手写字母 h",
+    mnemonicHint: "拨音“嗯(n)”，闭口鼻音占一拍，字形像手写字母 h（5×10 紧凑表置于 わ行中位）",
     audioAssetPath: "ja/kana/n.m4a",
   },
 ];
@@ -1423,6 +1426,19 @@ export function validateJaManifest(
       entry.col >= JA_GRID_COLS
     ) {
       errors.push(`Out-of-range col for ${entry.id}: ${entry.col}`);
+    } else if (entry.romaji === "n") {
+      if (entry.row !== 9 || entry.col !== 2) {
+        errors.push(
+          `Moraic nasal ${entry.id} must be placed at (9, 2), got (${entry.row}, ${entry.col})`,
+        );
+      }
+    } else {
+      const expectedVowel = JA_KANA_VOWEL_COLS[entry.col];
+      if (!entry.romaji.endsWith(expectedVowel)) {
+        errors.push(
+          `Vowel column mismatch for ${entry.id} (${entry.romaji}): col ${entry.col} expects "${expectedVowel}"`,
+        );
+      }
     }
 
     const coord = `${entry.row}:${entry.col}`;

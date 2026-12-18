@@ -274,6 +274,20 @@ export function parseVerifyArgs(argv) {
     }
   }
 
+  if (!args.help) {
+    if (args.files.length > 0 && args.requireManifest) {
+      throw new Error(
+        "--require-manifest cannot be combined with --file; pass --dir <path> --require-manifest instead",
+      );
+    }
+    if (args.files.length > 0 && args.dir) {
+      throw new Error("Cannot combine --file with --dir; choose one mode");
+    }
+    if (args.requireManifest && !args.dir) {
+      throw new Error("--require-manifest requires --dir <path>");
+    }
+  }
+
   return args;
 }
 
@@ -286,8 +300,8 @@ function runCli(argv) {
         "",
         "Options:",
         "  --dir <path>          Directory containing .m4a assets",
-        "  --file <path>         Verify a single .m4a file (repeatable)",
-        "  --require-manifest    Require all 46 seion + 60 beginner word .m4a files",
+        "  --file <path>         Verify a single .m4a file (repeatable; incompatible with --dir / --require-manifest)",
+        "  --require-manifest    Require all 46 seion + 60 beginner word .m4a files (must be used with --dir)",
         "  --allow-empty         Do not fail when directory scan finds 0 .m4a files",
         "  --max-duration <sec>  Max duration limit in seconds (default: 5.0)",
         "  --json                Output machine-readable JSON",

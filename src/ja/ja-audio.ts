@@ -178,6 +178,7 @@ export type JaAudioFailureReason =
   | "missing_asset"
   | "muted"
   | "disposed"
+  | "preempted"
   | "playback_error";
 
 export type JaAudioPlayResult =
@@ -409,6 +410,22 @@ export class JaAudioService {
 
     try {
       await this.#player.play(src, mergedOptions);
+      if (this.#disposed) {
+        return {
+          ok: false,
+          reason: "disposed",
+          itemId,
+          assetPath,
+        };
+      }
+      if (this.#requestSeq !== seq) {
+        return {
+          ok: false,
+          reason: "preempted",
+          itemId,
+          assetPath,
+        };
+      }
       return {
         ok: true,
         itemId,
@@ -416,9 +433,23 @@ export class JaAudioService {
         src,
       };
     } catch (error) {
-      if (this.#requestSeq === seq) {
-        this.#activeItemId = null;
+      if (this.#disposed) {
+        return {
+          ok: false,
+          reason: "disposed",
+          itemId,
+          assetPath,
+        };
       }
+      if (this.#requestSeq !== seq) {
+        return {
+          ok: false,
+          reason: "preempted",
+          itemId,
+          assetPath,
+        };
+      }
+      this.#activeItemId = null;
       return {
         ok: false,
         reason: "playback_error",

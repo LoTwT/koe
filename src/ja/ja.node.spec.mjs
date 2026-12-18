@@ -28,6 +28,7 @@ import {
   synthesizePlanItem,
 } from "../../scripts/audio-ja/generate.mjs";
 import {
+  parseVerifyArgs,
   verifyAudioDirectory,
   verifyAudioFile,
 } from "../../scripts/audio-ja/verify-assets.mjs";
@@ -116,6 +117,13 @@ test("JA manifest completeness in Node: 46 seion + 4 empty = 50 grid cells & 60 
   for (const row of grid) {
     assert.equal(row.length, JA_GRID_COLS);
   }
+
+  // R1 regression: row-by-row 10x5 coordinates (`を` at col 4 [o], `ん` at col 2)
+  const gridKana = grid.map((row) =>
+    row.map((cell) => (cell.kind === "kana" ? cell.entry.kana : null)),
+  );
+  assert.deepEqual(gridKana[7], ["や", null, "ゆ", null, "よ"]);
+  assert.deepEqual(gridKana[9], ["わ", null, "ん", null, "を"]);
 
   // Unlock accuracy checks
   assert.deepEqual(getUnlockedWords([]), []);
@@ -236,6 +244,56 @@ test("scripts/audio-ja/verify-assets.mjs accepts <5s 44.1kHz mono .m4a and rejec
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test("R3 regression: verify-assets.mjs rejects --file combined with --require-manifest or --dir", () => {
+  assert.throws(
+    () =>
+      parseVerifyArgs([
+        "--file",
+        "src/ja/__fixtures__/sample-a.m4a",
+        "--require-manifest",
+      ]),
+    /--require-manifest cannot be combined with --file/,
+  );
+
+  assert.throws(
+    () =>
+      parseVerifyArgs([
+        "--file",
+        "src/ja/__fixtures__/sample-a.m4a",
+        "--dir",
+        "assets",
+      ]),
+    /Cannot combine --file with --dir/,
+  );
+
+  assert.throws(
+    () => parseVerifyArgs(["--require-manifest"]),
+    /--require-manifest requires --dir/,
+  );
+
+  let cliError = null;
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        VERIFY_SCRIPT,
+        "--file",
+        join(REPO_ROOT, "src/ja/__fixtures__/sample-a.m4a"),
+        "--require-manifest",
+      ],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+  } catch (err) {
+    cliError = err;
+  }
+  assert.ok(cliError, "CLI must fail when --file is combined with --require-manifest");
+  assert.notEqual(cliError.status, 0);
+  assert.match(
+    String(cliError.stderr),
+    /--require-manifest cannot be combined with --file/,
+  );
 });
 
 test("scripts/audio-ja/generate.mjs synthesizePlanItem enforces loudnorm/silenceremove and <5s ffprobe guard", async () => {

@@ -47,12 +47,33 @@ test("JA manifest: 46 seion + 4 empty slots = 50 grid cells with valid VOICEVOX 
   expect(kanaCells).toBe(46);
   expect(emptyCells).toBe(4);
 
+  // R1 regression: exact row-by-row 10x5 coordinate matrix (a/i/u/e/o vowel columns,
+  // with `を` in col 4 [o] and independent moraic nasal `ん` in col 2 of row 9).
+  const expectedRows: readonly (readonly (string | null)[])[] = [
+    ["あ", "い", "う", "え", "お"],
+    ["か", "き", "く", "け", "こ"],
+    ["さ", "し", "す", "せ", "そ"],
+    ["た", "ち", "つ", "て", "と"],
+    ["な", "に", "ぬ", "ね", "の"],
+    ["は", "ひ", "ふ", "へ", "ほ"],
+    ["ま", "み", "む", "め", "も"],
+    ["や", null, "ゆ", null, "よ"],
+    ["ら", "り", "る", "れ", "ろ"],
+    ["わ", null, "ん", null, "を"],
+  ];
+  const actualRows = grid.map((row) =>
+    row.map((cell) => (cell.kind === "kana" ? cell.entry.kana : null)),
+  );
+  expect(actualRows).toEqual(expectedRows);
+
   // Key particle-disambiguated VOICEVOX readings
   const byKana = new Map(JA_SEION_KANA.map((k) => [k.kana, k]));
   expect(byKana.get("は")?.voicevoxKana).toBe("ハ'");
   expect(byKana.get("へ")?.voicevoxKana).toBe("ヘ'");
+  expect(byKana.get("を")?.col).toBe(4);
   expect(byKana.get("を")?.katakanaRef).toBe("ヲ");
   expect(byKana.get("を")?.voicevoxKana).toBe("オ'");
+  expect(byKana.get("ん")?.col).toBe(2);
   expect(byKana.get("ん")?.voicevoxKana).toBe("ン'");
 });
 
@@ -98,6 +119,21 @@ test("JA manifest: validateJaManifest detects non-seion words and romaji drift",
   expect(result.ok).toBe(false);
   expect(result.errors.some((e) => e.includes("non-seion"))).toBe(true);
   expect(result.errors.some((e) => e.includes("romaji mismatch"))).toBe(true);
+
+  // R1 negative check: swapping `を` into col 2 (`u` column) and `ん` into col 4 must fail
+  const swappedWaRow = JA_SEION_KANA.map((entry) => {
+    if (entry.kana === "を") return { ...entry, col: 2 };
+    if (entry.kana === "ん") return { ...entry, col: 4 };
+    return entry;
+  });
+  const waRowResult = validateJaManifest(swappedWaRow, JA_BEGINNER_WORDS);
+  expect(waRowResult.ok).toBe(false);
+  expect(
+    waRowResult.errors.some((e) => e.includes("Vowel column mismatch")),
+  ).toBe(true);
+  expect(
+    waRowResult.errors.some((e) => e.includes("Moraic nasal")),
+  ).toBe(true);
 });
 
 test("JaAudioService: fake speaker trace verifies .m4a play, exclusive dispose on switch, and missing asset safety", async () => {
@@ -249,4 +285,134 @@ test("JaAudioService: supports custom JaClipPlayer injection and preemptive disp
   expect(exclusive.getActiveSrc()).toBe("asset:/second.m4a");
   exclusive.dispose();
   expect(disposedSrcs).toEqual(["asset:/first.m4a", "asset:/second.m4a"]);
+});
+
+test("R2 regression: JaAudioService marks preempted, stopped, and disposed in-flight requests as failed", async () => {
+  // 1. Concurrent playKana("あ") then playKana("い") through NshExclusiveAudioPlayer
+  const disposedSrcs: string[] = [];
+  const pendingRejects = new Map<string, (err: Error) => void>();
+  const pendingResolves = new Map<string, () => void>();
+
+  const makeDeferredPlayer = (src: string): NshAudioPlayerLike => {
+    let isDisposed = false;
+    return {
+      on() {
+        return () => {};
+      },
+      play() {
+        if (src === "asset:/ja/kana/a.m4a") {
+          return new Promise<void>((res, rej) => {
+            pendingResolves.set(src, res);
+            pendingRejects.set(src, rej);
+          });
+        }
+        return Promise.resolve();
+      },
+      pause() {},
+      dispose() {
+        if (!isDisposed) {
+          isDisposed = true;
+          disposedSrcs.push(src);
+          const rej = pendingRejects.get(src);
+          if (rej) {
+            pendingRejects.delete(src);
+            rej(new Error("disposed while loading"));
+          }
+        }
+      },
+    };
+  };
+
+  const service = new JaAudioService({
+    player: new NshExclusiveAudioPlayer(makeDeferredPlayer),
+    assets: {
+      "ja/kana/a.m4a": "asset:/ja/kana/a.m4a",
+      "ja/kana/i.m4a": "asset:/ja/kana/i.m4a",
+    },
+  });
+
+  const firstPromise = service.playKana("あ");
+  const secondPromise = service.playKana("い");
+  const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+
+  expect(firstRes).toEqual({
+    ok: false,
+    reason: "preempted",
+    itemId: "ja:kana:a",
+    assetPath: "ja/kana/a.m4a",
+  });
+  expect(secondRes).toEqual({
+    ok: true,
+    itemId: "ja:kana:i",
+    assetPath: "ja/kana/i.m4a",
+    src: "asset:/ja/kana/i.m4a",
+  });
+  expect(service.getActiveItemId()).toBe("ja:kana:i");
+  expect(disposedSrcs).toEqual(["asset:/ja/kana/a.m4a"]);
+
+  // 2. In-flight play cancelled by stop() returns reason: "preempted"
+  const stopTestPromise = service.playKana("あ");
+  service.stop();
+  const stopTestRes = await stopTestPromise;
+  expect(stopTestRes).toEqual({
+    ok: false,
+    reason: "preempted",
+    itemId: "ja:kana:a",
+    assetPath: "ja/kana/a.m4a",
+  });
+  expect(service.getActiveItemId()).toBe(null);
+
+  // 3. In-flight play cancelled by dispose() returns reason: "disposed"
+  const disposeService = new JaAudioService({
+    player: new NshExclusiveAudioPlayer(makeDeferredPlayer),
+    assets: { "ja/kana/a.m4a": "asset:/ja/kana/a.m4a" },
+  });
+  const disposeTestPromise = disposeService.playKana("あ");
+  disposeService.dispose();
+  const disposeTestRes = await disposeTestPromise;
+  expect(disposeTestRes).toEqual({
+    ok: false,
+    reason: "disposed",
+    itemId: "ja:kana:a",
+    assetPath: "ja/kana/a.m4a",
+  });
+  expect(disposeService.getActiveItemId()).toBe(null);
+
+  // 4. Out-of-order resolving custom JaClipPlayer: superseded request still returns "preempted"
+  let resolveSlow!: () => void;
+  const outOfOrderPlayer: JaClipPlayer = {
+    play(src) {
+      if (src === "asset:/slow.m4a") {
+        return new Promise<void>((res) => {
+          resolveSlow = res;
+        });
+      }
+      return Promise.resolve();
+    },
+    stop() {},
+    dispose() {},
+  };
+
+  const customService = new JaAudioService({
+    player: outOfOrderPlayer,
+    assets: {
+      "ja/kana/a.m4a": "asset:/slow.m4a",
+      "ja/kana/i.m4a": "asset:/fast.m4a",
+    },
+  });
+  const slowReq = customService.playKana("あ");
+  const fastReq = customService.playKana("い");
+  const fastRes = await fastReq;
+  resolveSlow();
+  const slowRes = await slowReq;
+
+  expect(fastRes.ok).toBe(true);
+  expect(slowRes).toEqual({
+    ok: false,
+    reason: "preempted",
+    itemId: "ja:kana:a",
+    assetPath: "ja/kana/a.m4a",
+  });
+  expect(customService.getActiveItemId()).toBe("ja:kana:i");
+  expect(pendingResolves.size).toBeGreaterThanOrEqual(0);
 });
