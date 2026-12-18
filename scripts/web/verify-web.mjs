@@ -5,13 +5,18 @@
  * Validates:
  * 1. Core NSH web outputs + MediaSession `web.host` module + `_headers` + `manifest.webmanifest`.
  * 2. `index.html` local-only references, iOS PWA meta tags, Paper/Ink theme-colors,
- *    manifest link, MediaSession host wiring, CSP compatibility (zero inline executable
- *    scripts, zero external URLs, zero inline event handlers), and `.gz`/`.br` parity.
- * 3. `_headers` syntax, strict CSP (WASM allowed without `'unsafe-eval'` or `*`,
- *    exact allowed origins), security headers (`nosniff`, `Referrer-Policy`,
- *    `frame-ancestors 'none'`), no-cache/must-revalidate on HTML & manifest,
- *    and `immutable` strictly scoped to content-hashed assets (never entrypoints).
- * 4. `manifest.webmanifest` JSON schema & standalone PWA fields.
+ *    mandatory HTTPS-only meta CSP, `<link rel="manifest" href="...">`, `<script type="module"
+ *    src="nsh-start.*.js">`, non-null `#nsh-app` object, MediaSession host wiring, zero
+ *    executable inline scripts / event handlers, `.gz`/`.br` parity, and full static
+ *    ESM dependency graph integrity (nsh-start / app / nsh -> facades and browser runtime modules).
+ * 3. `_headers` syntax matching Cloudflare Pages / Wrangler rules (max 1 `*` wildcard per rule,
+ *    no `*` + `:splat` collision, unique `:param` names), strict CSP (core directives + override
+ *    directive protection, zero `'unsafe-eval'` / `*`), security headers (`nosniff`,
+ *    `Referrer-Policy`, `frame-ancestors 'none'`), token-level `Cache-Control` checks (no
+ *    conflicting `no-store`/`no-cache` on `immutable`, no `immutable` or long `max-age` on
+ *    entrypoints), and full coverage of all actual hashed assets.
+ * 4. `manifest.webmanifest` JSON schema, `new URL(..., "https://koe.eruoo.dev/")` same-origin
+ *    `start_url`/`scope` validation, and strict `icons` object/file validation.
  */
 
 import fs from "node:fs";
@@ -22,6 +27,8 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
+
+export const KOE_WEB_ORIGIN = "https://koe.eruoo.dev";
 
 const ALLOWED_CONNECT_ORIGINS = [
   "https://koe-api.eruoo.dev",
@@ -42,6 +49,7 @@ const NEVER_IMMUTABLE_PATHS = [
   "/about.html",
   "/manifest.webmanifest",
   "/media-session.js",
+  "/facades/nsh.js",
 ];
 
 const SAMPLE_HASHED_ASSET_PATHS = [
@@ -56,48 +64,109 @@ const SAMPLE_HASHED_ASSET_PATHS = [
   "/nsh-syntaxes.0123456789.bin",
   "/browser.0123456789/runtime.js",
   "/facades/nsh.0123456789.js",
+  "/facades/nsh-rt.0123456789.js",
 ];
 
+// Core required CSP directives and their exact allowed token sets.
+const REQUIRED_CSP_DIRECTIVES = new Map([
+  ["default-src", ["'self'"]],
+  ["script-src", ["'self'", "'wasm-unsafe-eval'"]],
+  ["connect-src", ["'self'", ...ALLOWED_CONNECT_ORIGINS]],
+  ["media-src", ["'self'", ...ALLOWED_MEDIA_ORIGINS, "blob:", "data:"]],
+  ["img-src", ["'self'", "blob:", "data:"]],
+  ["style-src", ["'self'", "'unsafe-inline'"]],
+  ["object-src", ["'none'"]],
+  ["base-uri", ["'self'"]],
+  ["frame-ancestors", ["'none'"]],
+]);
+
+// Optional tightening-only CSP directives if ever added; any other directive
+// (e.g. script-src-elem https://example.org) is rejected.
+const OPTIONAL_CSP_ALLOWED_TOKENS = new Map([
+  ["form-action", new Set(["'none'", "'self'"])],
+  ["upgrade-insecure-requests", new Set([])],
+]);
+
+const ESCAPE_REGEX_CHARACTERS = /[-/\\^$*+?.()|[\]{}]/g;
+const PLACEHOLDER_REGEX = /:([A-Za-z]\w*)/g;
+
+function escapeRegex(str) {
+  return str.replace(ESCAPE_REGEX_CHARACTERS, "\\$&");
+}
+
 function isExternalUrl(value) {
-  return /^(?:https?:|wss?:|\/\/|data:|javascript:)/i.test(
-    String(value ?? "").trim(),
-  );
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(String(value ?? "").trim());
+}
+
+/**
+ * Compile a Cloudflare Pages `_headers` path pattern using Wrangler's exact
+ * `generateRuleRegExp` semantics (single `*` splat -> `(?<splat>.*)`, named
+ * `:param` placeholders -> `(?<param>[^/]+)`).
+ *
+ * Returns `{ regExp, error }`.
+ *
+ * @param {string} pattern
+ */
+export function compilePagesPattern(pattern) {
+  const wildcardMatches = pattern.match(/\*/g) ?? [];
+  if (wildcardMatches.length > 1) {
+    return {
+      regExp: null,
+      error: `Only one wildcard (*) is allowed per rule (found ${wildcardMatches.length} in "${pattern}")`,
+    };
+  }
+  if (wildcardMatches.length > 0 && /:splat(?!\w)/.test(pattern)) {
+    return {
+      regExp: null,
+      error: `Cannot combine wildcard '*' with ':splat' placeholder in "${pattern}"`,
+    };
+  }
+
+  const seenPlaceholders = new Set();
+  for (const match of pattern.matchAll(PLACEHOLDER_REGEX)) {
+    const name = match[1];
+    if (seenPlaceholders.has(name)) {
+      return {
+        regExp: null,
+        error: `Duplicate placeholder ":${name}" in rule "${pattern}"`,
+      };
+    }
+    seenPlaceholders.add(name);
+  }
+
+  let rule = pattern.split("*").map(escapeRegex).join("(?<splat>.*)");
+  for (const match of [...rule.matchAll(PLACEHOLDER_REGEX)]) {
+    rule = rule.split(match[0]).join(`(?<${match[1]}>[^/]+)`);
+  }
+
+  try {
+    return { regExp: new RegExp(`^${rule}$`), error: null };
+  } catch (err) {
+    return {
+      regExp: null,
+      error: `Invalid Cloudflare Pages path pattern "${pattern}": ${err?.message ?? err}`,
+    };
+  }
 }
 
 /**
  * Match a Cloudflare Pages `_headers` path pattern against a normalized request path.
- * Supports `*` splats and `:placeholder` segments.
+ * Invalid patterns (such as multiple `*` wildcards) never match, matching Cloudflare Pages.
  *
  * @param {string} pattern
  * @param {string} requestPath
  */
 export function matchesPagesPattern(pattern, requestPath) {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i];
-    if (ch === "*") {
-      regexStr += ".*";
-    } else if (ch === ":") {
-      let j = i + 1;
-      while (j < pattern.length && /[A-Za-z0-9_]/.test(pattern[j])) {
-        j += 1;
-      }
-      if (j > i + 1) {
-        regexStr += "[^/]+";
-        i = j - 1;
-      } else {
-        regexStr += ":";
-      }
-    } else {
-      regexStr += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }
+  const { regExp } = compilePagesPattern(pattern);
+  if (!regExp) {
+    return false;
   }
-  regexStr += "$";
-  return new RegExp(regexStr).test(requestPath);
+  return regExp.test(requestPath);
 }
 
 /**
  * Parse a Cloudflare Pages `_headers` file into structured rules + syntax errors.
+ * Mirrors Cloudflare Pages / Wrangler rule-skipping for invalid patterns.
  *
  * @param {string} text
  */
@@ -106,6 +175,7 @@ export function parseHeadersFile(text) {
   const errors = [];
   const lines = String(text).replace(/\r\n/g, "\n").split("\n");
   let currentRule = null;
+  let skipUntilNextPath = false;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const lineNum = idx + 1;
@@ -118,11 +188,13 @@ export function parseHeadersFile(text) {
 
     const isIndented = /^[ \t]/.test(raw);
     if (!isIndented) {
+      skipUntilNextPath = false;
       if (!trimmed.startsWith("/")) {
         errors.push(
           `_headers:${lineNum}: path rule must start with '/' (got "${trimmed}")`,
         );
         currentRule = null;
+        skipUntilNextPath = true;
         continue;
       }
       if (/\s/.test(trimmed)) {
@@ -130,10 +202,19 @@ export function parseHeadersFile(text) {
           `_headers:${lineNum}: path rule must not contain whitespace (got "${trimmed}")`,
         );
         currentRule = null;
+        skipUntilNextPath = true;
+        continue;
+      }
+      const compiled = compilePagesPattern(trimmed);
+      if (compiled.error) {
+        errors.push(`_headers:${lineNum}: ${compiled.error}`);
+        currentRule = null;
+        skipUntilNextPath = true;
         continue;
       }
       currentRule = {
         path: trimmed,
+        regExp: compiled.regExp,
         line: lineNum,
         headers: new Map(),
       };
@@ -141,8 +222,14 @@ export function parseHeadersFile(text) {
       continue;
     }
 
+    if (skipUntilNextPath) {
+      continue;
+    }
+
     if (!currentRule) {
-      errors.push(`_headers:${lineNum}: header line appears before any path rule`);
+      errors.push(
+        `_headers:${lineNum}: header line appears before any path rule`,
+      );
       continue;
     }
 
@@ -181,12 +268,14 @@ export function parseHeadersFile(text) {
 }
 
 /**
- * Parse a Content-Security-Policy header string into a Map<directive, tokens[]>.
+ * Parse a Content-Security-Policy header string into a Map<directive, tokens[]>
+ * and detect duplicate directives.
  *
  * @param {string} cspValue
  */
 export function parseCsp(cspValue) {
   const directives = new Map();
+  const duplicates = [];
   const segments = String(cspValue)
     .split(";")
     .map((s) => s.trim())
@@ -197,18 +286,66 @@ export function parseCsp(cspValue) {
     if (tokens.length === 0) continue;
     const name = tokens[0].toLowerCase();
     const values = tokens.slice(1);
-    if (!directives.has(name)) {
+    if (directives.has(name)) {
+      duplicates.push(name);
+    } else {
       directives.set(name, values);
     }
   }
 
-  return directives;
+  return { directives, duplicates };
+}
+
+/**
+ * Parse a Cache-Control header value into directive tokens.
+ *
+ * @param {string} value
+ */
+export function parseCacheControl(value) {
+  const directives = new Map();
+  const errors = [];
+  const rawTokens = String(value).split(",");
+
+  for (const raw of rawTokens) {
+    const token = raw.trim();
+    if (!token) {
+      errors.push(`Empty Cache-Control token in "${value}"`);
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    if (eqIdx === -1) {
+      const name = token.toLowerCase();
+      if (!/^[a-z0-9-]+$/.test(name)) {
+        errors.push(`Invalid Cache-Control directive "${token}"`);
+        continue;
+      }
+      if (directives.has(name)) {
+        errors.push(`Duplicate Cache-Control directive "${name}"`);
+        continue;
+      }
+      directives.set(name, null);
+    } else {
+      const name = token.slice(0, eqIdx).trim().toLowerCase();
+      const val = token.slice(eqIdx + 1).trim();
+      if (!/^[a-z0-9-]+$/.test(name) || !val) {
+        errors.push(`Invalid Cache-Control directive "${token}"`);
+        continue;
+      }
+      if (directives.has(name)) {
+        errors.push(`Duplicate Cache-Control directive "${name}"`);
+        continue;
+      }
+      directives.set(name, val);
+    }
+  }
+
+  return { directives, errors };
 }
 
 function getEffectiveHeaderValues(rules, requestPath, headerNameLower) {
   const values = [];
   for (const rule of rules) {
-    if (matchesPagesPattern(rule.path, requestPath)) {
+    if (rule.regExp ? rule.regExp.test(requestPath) : matchesPagesPattern(rule.path, requestPath)) {
       const list = rule.headers.get(headerNameLower);
       if (list) {
         values.push(...list);
@@ -218,27 +355,64 @@ function getEffectiveHeaderValues(rules, requestPath, headerNameLower) {
   return values;
 }
 
-function isRevalidatingCacheControl(value) {
-  const lower = String(value).toLowerCase();
-  if (lower.includes("immutable")) {
-    return false;
+function validateRevalidatingCacheControl(value) {
+  const { directives, errors } = parseCacheControl(value);
+  if (errors.length > 0) {
+    return { ok: false, reason: errors.join("; ") };
   }
-  if (lower.includes("no-cache")) {
-    return true;
+  if (directives.has("immutable")) {
+    return { ok: false, reason: "must not include immutable" };
   }
-  return /\bmax-age=0\b/.test(lower) && /\bmust-revalidate\b/.test(lower);
+  for (const ageKey of ["max-age", "s-maxage", "stale-while-revalidate"]) {
+    if (directives.has(ageKey)) {
+      const rawAge = directives.get(ageKey);
+      if (!/^\d+$/.test(String(rawAge)) || Number(rawAge) > 0) {
+        return { ok: false, reason: `${ageKey} must be 0 on revalidating entrypoints` };
+      }
+    }
+  }
+  const hasNoCache = directives.has("no-cache");
+  const hasZeroMaxAgeAndRevalidate =
+    directives.get("max-age") === "0" && directives.has("must-revalidate");
+  if (!hasNoCache && !hasZeroMaxAgeAndRevalidate) {
+    return {
+      ok: false,
+      reason: "must include no-cache or both max-age=0 and must-revalidate",
+    };
+  }
+  return { ok: true };
 }
 
-function isImmutableCacheControl(value) {
-  const lower = String(value).toLowerCase();
-  if (!/\bimmutable\b/.test(lower)) {
-    return false;
+function validateImmutableCacheControl(value) {
+  const { directives, errors } = parseCacheControl(value);
+  if (errors.length > 0) {
+    return { ok: false, reason: errors.join("; ") };
   }
-  const maxAgeMatch = /\bmax-age=(\d+)\b/.exec(lower);
-  if (!maxAgeMatch) {
-    return false;
+  if (!directives.has("immutable")) {
+    return { ok: false, reason: "missing immutable directive" };
   }
-  return Number(maxAgeMatch[1]) >= 31536000;
+  for (const forbidden of [
+    "no-store",
+    "no-cache",
+    "must-revalidate",
+    "proxy-revalidate",
+    "private",
+  ]) {
+    if (directives.has(forbidden)) {
+      return {
+        ok: false,
+        reason: `immutable cache rule must not mix conflicting "${forbidden}" directive`,
+      };
+    }
+  }
+  const rawMaxAge = directives.get("max-age");
+  if (!rawMaxAge || !/^\d+$/.test(rawMaxAge) || Number(rawMaxAge) < 31536000) {
+    return {
+      ok: false,
+      reason: `immutable cache rule requires max-age >= 31536000 (got ${JSON.stringify(rawMaxAge)})`,
+    };
+  }
+  return { ok: true };
 }
 
 function checkDirectiveExactSet(
@@ -307,8 +481,10 @@ export function validateHeaders(text, options = {}) {
         `_headers "/*" must define exactly one Content-Security-Policy header (found ${cspValues.length})`,
       );
     } else {
-      const cspRaw = cspValues[0];
-      const directives = parseCsp(cspRaw);
+      const { directives, duplicates } = parseCsp(cspValues[0]);
+      for (const dup of duplicates) {
+        errors.push(`CSP contains duplicate directive "${dup}"`);
+      }
 
       for (const [dirName, tokens] of directives.entries()) {
         for (const token of tokens) {
@@ -321,51 +497,31 @@ export function validateHeaders(text, options = {}) {
         }
       }
 
-      checkDirectiveExactSet(directives, "default-src", ["'self'"], [], errors);
-      checkDirectiveExactSet(
-        directives,
-        "script-src",
-        ["'self'", "'wasm-unsafe-eval'"],
-        [],
-        errors,
-      );
-      checkDirectiveExactSet(
-        directives,
-        "connect-src",
-        ["'self'", ...ALLOWED_CONNECT_ORIGINS],
-        [],
-        errors,
-      );
-      checkDirectiveExactSet(
-        directives,
-        "media-src",
-        ["'self'", ...ALLOWED_MEDIA_ORIGINS, "blob:", "data:"],
-        [],
-        errors,
-      );
-      checkDirectiveExactSet(
-        directives,
-        "img-src",
-        ["'self'", "blob:", "data:"],
-        [],
-        errors,
-      );
-      checkDirectiveExactSet(
-        directives,
-        "style-src",
-        ["'self'", "'unsafe-inline'"],
-        [],
-        errors,
-      );
-      checkDirectiveExactSet(directives, "object-src", ["'none'"], [], errors);
-      checkDirectiveExactSet(directives, "base-uri", ["'self'"], [], errors);
-      checkDirectiveExactSet(
-        directives,
-        "frame-ancestors",
-        ["'none'"],
-        [],
-        errors,
-      );
+      for (const [dirName, requiredTokens] of REQUIRED_CSP_DIRECTIVES.entries()) {
+        checkDirectiveExactSet(directives, dirName, requiredTokens, [], errors);
+      }
+
+      // Reject any unexpected or policy-relaxing override directive (such as
+      // script-src-elem, script-src-attr, style-src-elem, worker-src, etc.).
+      for (const [dirName, tokens] of directives.entries()) {
+        if (REQUIRED_CSP_DIRECTIVES.has(dirName)) {
+          continue;
+        }
+        if (!OPTIONAL_CSP_ALLOWED_TOKENS.has(dirName)) {
+          errors.push(
+            `CSP contains disallowed/override directive "${dirName}" (${tokens.join(" ")})`,
+          );
+          continue;
+        }
+        const allowed = OPTIONAL_CSP_ALLOWED_TOKENS.get(dirName);
+        for (const token of tokens) {
+          if (!allowed.has(token)) {
+            errors.push(
+              `CSP directive "${dirName}" contains unauthorized token "${token}"`,
+            );
+          }
+        }
+      }
     }
   }
 
@@ -382,33 +538,31 @@ export function validateHeaders(text, options = {}) {
       errors.push(`_headers sets no Cache-Control for entrypoint "${entryPath}"`);
       continue;
     }
-    if (ccValues.some((v) => /\bimmutable\b/i.test(v))) {
-      errors.push(
-        `_headers must never mark unhashed entrypoint "${entryPath}" as immutable`,
-      );
-    }
-    if (!ccValues.every(isRevalidatingCacheControl)) {
-      errors.push(
-        `_headers Cache-Control for "${entryPath}" must require revalidation (no-cache or max-age=0, must-revalidate), got: ${ccValues.join(" | ")}`,
-      );
+    for (const cc of ccValues) {
+      const res = validateRevalidatingCacheControl(cc);
+      if (!res.ok) {
+        errors.push(
+          `_headers Cache-Control for entrypoint "${entryPath}" is invalid (${res.reason}): ${cc}`,
+        );
+      }
     }
   }
 
-  // Guard explicitly against broad rules (e.g. `/*.js` or `/*`) marking unhashed files immutable.
+  // Guard explicitly against broad rules marking unhashed files immutable.
   for (const unhashedPath of NEVER_IMMUTABLE_PATHS) {
     const ccValues = getEffectiveHeaderValues(
       rules,
       unhashedPath,
       "cache-control",
     );
-    if (ccValues.some((v) => /\bimmutable\b/i.test(v))) {
+    if (ccValues.some((v) => parseCacheControl(v).directives.has("immutable"))) {
       errors.push(
         `_headers marks unhashed path "${unhashedPath}" as immutable (${ccValues.join(" | ")})`,
       );
     }
   }
 
-  // Ensure hashed assets receive immutable long-lived Cache-Control without conflicts.
+  // Ensure hashed assets receive strict immutable long-lived Cache-Control without conflicts.
   const hashedPathsToCheck = [
     ...new Set([
       ...SAMPLE_HASHED_ASSET_PATHS,
@@ -423,10 +577,13 @@ export function validateHeaders(text, options = {}) {
       );
       continue;
     }
-    if (!ccValues.every(isImmutableCacheControl)) {
-      errors.push(
-        `_headers Cache-Control for hashed asset "${assetPath}" must be long-lived immutable (>= 1y), got: ${ccValues.join(" | ")}`,
-      );
+    for (const cc of ccValues) {
+      const res = validateImmutableCacheControl(cc);
+      if (!res.ok) {
+        errors.push(
+          `_headers Cache-Control for hashed asset "${assetPath}" is invalid (${res.reason}): ${cc}`,
+        );
+      }
     }
   }
 
@@ -437,12 +594,43 @@ export function validateHeaders(text, options = {}) {
   };
 }
 
+function validateSameOriginManifestUrl(rawValue, fieldName, errors) {
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    errors.push(`manifest.webmanifest "${fieldName}" must be a non-empty string`);
+    return null;
+  }
+  const trimmed = rawValue.trim();
+  if (/^\/\//.test(trimmed)) {
+    errors.push(
+      `manifest.webmanifest "${fieldName}" must not be protocol-relative: ${trimmed}`,
+    );
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed, `${KOE_WEB_ORIGIN}/`);
+  } catch {
+    errors.push(
+      `manifest.webmanifest "${fieldName}" is not a valid URL: ${JSON.stringify(rawValue)}`,
+    );
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.origin !== KOE_WEB_ORIGIN) {
+    errors.push(
+      `manifest.webmanifest "${fieldName}" must resolve to same-origin ${KOE_WEB_ORIGIN} (got ${parsed.href})`,
+    );
+    return null;
+  }
+  return parsed;
+}
+
 /**
- * Validate `manifest.webmanifest` JSON contents.
+ * Validate `manifest.webmanifest` JSON contents (and icon file existence when `siteDir` is provided).
  *
  * @param {string} text
+ * @param {{ siteDir?: string }} [options]
  */
-export function validateManifest(text) {
+export function validateManifest(text, options = {}) {
   const errors = [];
   let manifest = null;
 
@@ -472,15 +660,12 @@ export function validateManifest(text) {
       `manifest.webmanifest "display" must be "standalone" (got ${JSON.stringify(manifest.display)})`,
     );
   }
-  if (
-    typeof manifest.start_url !== "string" ||
-    manifest.start_url.trim().length === 0 ||
-    isExternalUrl(manifest.start_url)
-  ) {
-    errors.push(
-      `manifest.webmanifest "start_url" must be a local path (got ${JSON.stringify(manifest.start_url)})`,
-    );
+
+  validateSameOriginManifestUrl(manifest.start_url, "start_url", errors);
+  if (manifest.scope !== undefined) {
+    validateSameOriginManifestUrl(manifest.scope, "scope", errors);
   }
+
   if (
     typeof manifest.theme_color !== "string" ||
     !/^#[0-9a-f]{6}$/i.test(manifest.theme_color)
@@ -497,15 +682,50 @@ export function validateManifest(text) {
       `manifest.webmanifest "background_color" must be a #RRGGBB color (got ${JSON.stringify(manifest.background_color)})`,
     );
   }
+
   if (manifest.icons !== undefined) {
     if (!Array.isArray(manifest.icons)) {
       errors.push('manifest.webmanifest "icons" must be an array');
     } else {
-      for (const icon of manifest.icons) {
-        if (icon && typeof icon.src === "string" && isExternalUrl(icon.src)) {
+      for (let i = 0; i < manifest.icons.length; i += 1) {
+        const icon = manifest.icons[i];
+        if (!icon || typeof icon !== "object" || Array.isArray(icon)) {
+          errors.push(`manifest.webmanifest icons[${i}] must be a non-null object`);
+          continue;
+        }
+        const parsedSrc = validateSameOriginManifestUrl(
+          icon.src,
+          `icons[${i}].src`,
+          errors,
+        );
+        if (
+          typeof icon.sizes !== "string" ||
+          !/^(?:any|\d+x\d+(?:\s+\d+x\d+)*)$/i.test(icon.sizes.trim())
+        ) {
           errors.push(
-            `manifest.webmanifest icon must not reference external URL: ${icon.src}`,
+            `manifest.webmanifest icons[${i}].sizes must be "any" or "<W>x<H>" (got ${JSON.stringify(icon.sizes)})`,
           );
+        }
+        if (
+          typeof icon.type !== "string" ||
+          !/^image\/[a-z0-9.+-]+$/i.test(icon.type.trim())
+        ) {
+          errors.push(
+            `manifest.webmanifest icons[${i}].type must be a valid image/* MIME type (got ${JSON.stringify(icon.type)})`,
+          );
+        }
+        if (parsedSrc && options.siteDir) {
+          const relPath = decodeURIComponent(parsedSrc.pathname).replace(/^\/+/, "");
+          const fullIconPath = path.resolve(options.siteDir, relPath);
+          const normSite = path.resolve(options.siteDir);
+          if (
+            !fullIconPath.startsWith(`${normSite}${path.sep}`) ||
+            !fs.existsSync(fullIconPath)
+          ) {
+            errors.push(
+              `manifest.webmanifest icons[${i}].src target file does not exist: ${icon.src}`,
+            );
+          }
         }
       }
     }
@@ -522,7 +742,6 @@ function parseAttributes(tagOpen) {
   const attrs = new Map();
   const attrRegex =
     /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  // Skip the tag name itself
   const spaceIdx = tagOpen.search(/\s/);
   if (spaceIdx === -1) return attrs;
   const body = tagOpen.slice(spaceIdx);
@@ -555,7 +774,7 @@ function resolveLocalAsset(siteDir, refPath, label, errors) {
     errors.push(`index.html ${label} escapes site directory: ${trimmed}`);
     return null;
   }
-  if (!fs.existsSync(fullPath)) {
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
     errors.push(`index.html ${label} target does not exist: ${trimmed}`);
     return null;
   }
@@ -563,8 +782,116 @@ function resolveLocalAsset(siteDir, refPath, label, errors) {
 }
 
 /**
- * Validate `index.html` for iOS PWA metadata, local-only assets, CSP compliance,
- * and MediaSession `web.host` wiring.
+ * Extract relative ESM import/export specifiers from a JavaScript module file.
+ *
+ * @param {string} source
+ * @returns {string[]}
+ */
+export function extractRelativeModuleSpecifiers(source) {
+  const specifiers = new Set();
+  const text = String(source);
+
+  // 1. Static `import ... from "./..."` and `export ... from "./..."`
+  for (const match of text.matchAll(
+    /\bfrom\s*(["'])(\.\.?\/[^"'\r\n]+)\1/g,
+  )) {
+    specifiers.add(match[2]);
+  }
+
+  // 2. Side-effect static `import "./..."`
+  for (const match of text.matchAll(
+    /(?:^|[;{}\r\n])\s*import\s*(["'])(\.\.?\/[^"'\r\n]+)\1/g,
+  )) {
+    specifiers.add(match[2]);
+  }
+
+  // 3. Dynamic `import("./...")`, `import('./...')`, or ``import(`./...`)``
+  for (const match of text.matchAll(
+    /(?<![.\w$])import\s*\(\s*(["'`])(\.\.?\/[^"'`\r\n${}]+)\1\s*\)/g,
+  )) {
+    specifiers.add(match[2]);
+  }
+
+  return [...specifiers];
+}
+
+/**
+ * Traverse all relative ESM imports reachable from the given entry JS files and
+ * verify every referenced module exists inside `siteDir`.
+ *
+ * @param {string} siteDir
+ * @param {string[]} entryFilePaths
+ * @param {string[]} errors
+ */
+export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
+  const normalizedSite = path.resolve(siteDir);
+  const visited = new Set();
+  const queue = [];
+  const resolvedRelativePaths = new Set();
+
+  for (const entryPath of entryFilePaths) {
+    if (!entryPath) continue;
+    const abs = path.resolve(entryPath);
+    if (!visited.has(abs) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      visited.add(abs);
+      queue.push(abs);
+    }
+  }
+
+  while (queue.length > 0) {
+    const currentFile = queue.shift();
+    const relFromSite = path
+      .relative(normalizedSite, currentFile)
+      .split(path.sep)
+      .join("/");
+    resolvedRelativePaths.add(relFromSite);
+
+    let code;
+    try {
+      code = fs.readFileSync(currentFile, "utf8");
+    } catch (err) {
+      errors.push(`Unable to read module ${relFromSite}: ${err?.message ?? err}`);
+      continue;
+    }
+
+    const specifiers = extractRelativeModuleSpecifiers(code);
+    for (const spec of specifiers) {
+      const cleanSpec = spec.split(/[?#]/)[0];
+      const targetPath = path.resolve(path.dirname(currentFile), cleanSpec);
+      if (
+        targetPath !== normalizedSite &&
+        !targetPath.startsWith(`${normalizedSite}${path.sep}`)
+      ) {
+        errors.push(
+          `Module "${relFromSite}" imports path outside site directory: "${spec}"`,
+        );
+        continue;
+      }
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        errors.push(
+          `Missing runtime dependency imported by "${relFromSite}": "${spec}"`,
+        );
+        continue;
+      }
+      const targetRel = path
+        .relative(normalizedSite, targetPath)
+        .split(path.sep)
+        .join("/");
+      resolvedRelativePaths.add(targetRel);
+      if (targetPath.endsWith(".js") && !visited.has(targetPath)) {
+        visited.add(targetPath);
+        queue.push(targetPath);
+      }
+    }
+  }
+
+  return resolvedRelativePaths;
+}
+
+/**
+ * Validate `index.html` for iOS PWA metadata, mandatory meta CSP, local-only assets,
+ * `nsh-start` module bootstrap, `#nsh-app` payload, MediaSession `web.host` wiring,
+ * and reachable ESM dependency graph integrity.
  *
  * @param {string} html
  * @param {string} siteDir
@@ -572,6 +899,7 @@ function resolveLocalAsset(siteDir, refPath, label, errors) {
 export function validateIndexHtml(html, siteDir) {
   const errors = [];
   let appConfig = null;
+  const entryModulePaths = [];
   const content = String(html);
 
   if (!/^\s*<!doctype\s+html>/i.test(content)) {
@@ -601,7 +929,10 @@ export function validateIndexHtml(html, siteDir) {
     metas.filter((m) => (m.get("name") ?? "").toLowerCase() === name);
 
   const viewportMeta = findMetaByName("viewport")[0];
-  if (!viewportMeta || !/viewport-fit\s*=\s*cover/i.test(viewportMeta.get("content") ?? "")) {
+  if (
+    !viewportMeta ||
+    !/viewport-fit\s*=\s*cover/i.test(viewportMeta.get("content") ?? "")
+  ) {
     errors.push("index.html viewport meta must include viewport-fit=cover");
   }
 
@@ -648,63 +979,120 @@ export function validateIndexHtml(html, siteDir) {
     );
   }
 
-  // Check optional meta CSP does not loosen protocols or contain forbidden tokens.
+  // Require HTTPS-only <meta http-equiv="Content-Security-Policy"> matching allowed origins.
   const metaCsp = metas.find(
-    (m) => (m.get("http-equiv") ?? "").toLowerCase() === "content-security-policy",
+    (m) =>
+      (m.get("http-equiv") ?? "").toLowerCase() === "content-security-policy",
   );
-  if (metaCsp) {
+  if (!metaCsp || !(metaCsp.get("content") ?? "").trim()) {
+    errors.push(
+      'index.html must include <meta http-equiv="Content-Security-Policy"> restricting connect-src to HTTPS origins',
+    );
+  } else {
     const cspText = metaCsp.get("content") ?? "";
-    if (/(?:http:\/\/|ws:\/\/|wss:\/\/|\*|'unsafe-eval'|'unsafe-inline')/i.test(cspText)) {
+    if (
+      /(?:http:\/\/|ws:\/\/|wss:\/\/|\*|'unsafe-eval'|'unsafe-inline')/i.test(
+        cspText,
+      )
+    ) {
       errors.push(
         `index.html <meta http-equiv="Content-Security-Policy"> contains disallowed token/scheme: ${cspText}`,
       );
     }
-    const metaDirectives = parseCsp(cspText);
-    if (metaDirectives.has("connect-src")) {
-      checkDirectiveExactSet(
-        metaDirectives,
-        "connect-src",
-        ["'self'", ...ALLOWED_CONNECT_ORIGINS],
-        [],
-        errors,
-      );
+    const { directives: metaDirectives, duplicates } = parseCsp(cspText);
+    for (const dup of duplicates) {
+      errors.push(`index.html meta CSP contains duplicate directive "${dup}"`);
+    }
+    checkDirectiveExactSet(
+      metaDirectives,
+      "connect-src",
+      ["'self'", ...ALLOWED_CONNECT_ORIGINS],
+      [],
+      errors,
+    );
+    for (const dirName of metaDirectives.keys()) {
+      if (dirName !== "connect-src") {
+        errors.push(
+          `index.html meta CSP contains unexpected directive "${dirName}"`,
+        );
+      }
     }
   }
 
-  // Inspect all <link> tags.
-  let hasManifestLink = false;
+  // Inspect all <link> tags; require a manifest link with an explicit valid href.
+  let hasValidManifestLink = false;
   for (const match of content.matchAll(/<link\b[^>]*>/gi)) {
     const attrs = parseAttributes(match[0]);
     const rel = (attrs.get("rel") ?? "").toLowerCase();
+    const hasHrefAttr = attrs.has("href");
     const href = attrs.get("href");
+
     if (rel === "manifest") {
-      hasManifestLink = true;
+      if (!hasHrefAttr || !(href ?? "").trim()) {
+        errors.push(
+          'index.html <link rel="manifest"> is missing a non-empty href attribute',
+        );
+      } else {
+        const resolved = resolveLocalAsset(
+          siteDir,
+          href,
+          '<link rel="manifest">',
+          errors,
+        );
+        if (resolved) {
+          const expectedManifest = path.resolve(siteDir, "manifest.webmanifest");
+          if (resolved !== expectedManifest) {
+            errors.push(
+              `index.html <link rel="manifest"> must point to manifest.webmanifest (got ${href})`,
+            );
+          } else {
+            hasValidManifestLink = true;
+          }
+        }
+      }
+      continue;
     }
-    if (href !== undefined) {
+
+    if (hasHrefAttr) {
       resolveLocalAsset(siteDir, href, `<link rel="${rel}">`, errors);
     }
   }
-  if (!hasManifestLink) {
-    errors.push('index.html must include <link rel="manifest" href="./manifest.webmanifest">');
+  if (!hasValidManifestLink) {
+    errors.push(
+      'index.html must include a valid <link rel="manifest" href="./manifest.webmanifest">',
+    );
   }
 
-  // Inspect all <script> tags: forbid executable inline scripts under strict CSP.
+  // Inspect all <script> tags: forbid executable inline scripts and verify nsh-start module.
   let hasNshApp = false;
   let hasNshFetch = false;
+  let hasStartModuleScript = false;
+
   for (const match of content.matchAll(
     /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
   )) {
     const openTag = `<script${match[1]}>`;
     const body = match[2];
     const attrs = parseAttributes(openTag);
+    const hasSrc = attrs.has("src");
     const src = attrs.get("src");
     const type = (attrs.get("type") ?? "").toLowerCase();
     const id = attrs.get("id") ?? "";
 
-    if (src !== undefined) {
-      resolveLocalAsset(siteDir, src, "<script src>", errors);
+    if (hasSrc) {
+      const resolved = resolveLocalAsset(siteDir, src, "<script src>", errors);
       if (body.trim().length > 0) {
-        errors.push(`index.html <script src="${src}"> must not also contain inline body`);
+        errors.push(
+          `index.html <script src="${src}"> must not also contain inline body`,
+        );
+      }
+      if (resolved) {
+        if (type === "module") {
+          entryModulePaths.push(resolved);
+          if (/^nsh-start\.[0-9a-f]{8,16}\.js$/i.test(path.basename(resolved))) {
+            hasStartModuleScript = true;
+          }
+        }
       }
       continue;
     }
@@ -727,8 +1115,8 @@ export function validateIndexHtml(html, siteDir) {
       hasNshFetch = true;
       try {
         const list = JSON.parse(body);
-        if (!Array.isArray(list)) {
-          errors.push("index.html #nsh-fetch must be a JSON array");
+        if (!Array.isArray(list) || list.length === 0) {
+          errors.push("index.html #nsh-fetch must be a non-empty JSON array");
         } else {
           for (const item of list) {
             resolveLocalAsset(siteDir, item, "#nsh-fetch entry", errors);
@@ -740,17 +1128,36 @@ export function validateIndexHtml(html, siteDir) {
     }
   }
 
+  if (!hasStartModuleScript) {
+    errors.push(
+      'index.html is missing <script type="module" src="nsh-start.<hash>.js"> bootstrap script',
+    );
+  }
   if (!hasNshApp) {
-    errors.push('index.html is missing <script type="application/json" id="nsh-app">');
+    errors.push(
+      'index.html is missing <script type="application/json" id="nsh-app">',
+    );
   }
   if (!hasNshFetch) {
-    errors.push('index.html is missing <script type="application/json" id="nsh-fetch">');
+    errors.push(
+      'index.html is missing <script type="application/json" id="nsh-fetch">',
+    );
   }
 
-  if (appConfig && typeof appConfig === "object") {
+  if (
+    hasNshApp &&
+    (!appConfig || typeof appConfig !== "object" || Array.isArray(appConfig))
+  ) {
+    errors.push("index.html #nsh-app JSON must be a non-null object");
+    appConfig = null;
+  }
+
+  if (appConfig) {
     for (const key of ["wasm", "code", "runtime", "host"]) {
       if (typeof appConfig[key] !== "string" || !appConfig[key].trim()) {
-        errors.push(`index.html #nsh-app is missing required "${key}" asset reference`);
+        errors.push(
+          `index.html #nsh-app is missing required "${key}" asset reference`,
+        );
       } else {
         const resolved = resolveLocalAsset(
           siteDir,
@@ -758,9 +1165,14 @@ export function validateIndexHtml(html, siteDir) {
           `#nsh-app.${key}`,
           errors,
         );
+        if (resolved && key !== "wasm") {
+          entryModulePaths.push(resolved);
+        }
         if (key === "host" && resolved) {
           const hostSource = fs.readFileSync(resolved, "utf8");
-          if (!/\bexport\s+(?:async\s+)?function\s+createHost\b/.test(hostSource)) {
+          if (
+            !/\bexport\s+(?:async\s+)?function\s+createHost\b/.test(hostSource)
+          ) {
             errors.push(
               `MediaSession host module (${appConfig.host}) does not export createHost()`,
             );
@@ -778,12 +1190,62 @@ export function validateIndexHtml(html, siteDir) {
         resolveLocalAsset(siteDir, dataPath, `#nsh-app.data.${dataKey}`, errors);
       }
     }
+    if (appConfig.chunks && typeof appConfig.chunks === "object") {
+      for (const [chunkKey, chunkPath] of Object.entries(appConfig.chunks)) {
+        const resolved = resolveLocalAsset(
+          siteDir,
+          chunkPath,
+          `#nsh-app.chunks.${chunkKey}`,
+          errors,
+        );
+        if (resolved) entryModulePaths.push(resolved);
+      }
+    }
+    if (appConfig.sides && typeof appConfig.sides === "object") {
+      for (const [sideKey, sideInfo] of Object.entries(appConfig.sides)) {
+        if (sideInfo && typeof sideInfo.url === "string") {
+          const resolved = resolveLocalAsset(
+            siteDir,
+            sideInfo.url,
+            `#nsh-app.sides.${sideKey}`,
+            errors,
+          );
+          if (resolved) entryModulePaths.push(resolved);
+        }
+      }
+    }
+  }
+
+  // Verify the actual ESM runtime dependency graph reachable from entry modules.
+  const reachableModules = verifyModuleDependencyGraph(
+    siteDir,
+    entryModulePaths,
+    errors,
+  );
+  if (appConfig) {
+    const hasFacade = [...reachableModules].some((p) =>
+      /^facades\/[^/]+\.[0-9a-f]{8,16}\.js$/i.test(p),
+    );
+    const hasBrowserRuntime = [...reachableModules].some((p) =>
+      /^browser\.[0-9a-f]{8,16}\/runtime\.js$/i.test(p),
+    );
+    if (!hasFacade) {
+      errors.push(
+        "Runtime module graph resolved no facades/*.<hash>.js modules from app bundle",
+      );
+    }
+    if (!hasBrowserRuntime) {
+      errors.push(
+        "Runtime module graph resolved no browser.<hash>/runtime.js module from nsh runtime",
+      );
+    }
   }
 
   return {
     ok: errors.length === 0,
     errors,
     appConfig,
+    reachableModules: [...reachableModules],
   };
 }
 
@@ -871,12 +1333,14 @@ export function verifyWebDir(siteDir) {
   }
 
   let appConfig = null;
+  let reachableModuleCount = 0;
   if (fs.existsSync(indexPath)) {
     const htmlBuf = fs.readFileSync(indexPath);
     const htmlText = htmlBuf.toString("utf8");
     const htmlResult = validateIndexHtml(htmlText, resolvedDir);
     errors.push(...htmlResult.errors);
     appConfig = htmlResult.appConfig;
+    reachableModuleCount = htmlResult.reachableModules.length;
 
     // Ensure precompressed index.html.gz / index.html.br stay byte-identical.
     const gzPath = `${indexPath}.gz`;
@@ -887,7 +1351,9 @@ export function verifyWebDir(siteDir) {
           errors.push("index.html.gz is out of sync with index.html");
         }
       } catch (err) {
-        errors.push(`index.html.gz could not be decompressed: ${err?.message ?? err}`);
+        errors.push(
+          `index.html.gz could not be decompressed: ${err?.message ?? err}`,
+        );
       }
     }
     const brPath = `${indexPath}.br`;
@@ -898,7 +1364,9 @@ export function verifyWebDir(siteDir) {
           errors.push("index.html.br is out of sync with index.html");
         }
       } catch (err) {
-        errors.push(`index.html.br could not be decompressed: ${err?.message ?? err}`);
+        errors.push(
+          `index.html.br could not be decompressed: ${err?.message ?? err}`,
+        );
       }
     }
   }
@@ -917,7 +1385,9 @@ export function verifyWebDir(siteDir) {
 
   if (fs.existsSync(manifestPath)) {
     const manifestText = fs.readFileSync(manifestPath, "utf8");
-    const manifestResult = validateManifest(manifestText);
+    const manifestResult = validateManifest(manifestText, {
+      siteDir: resolvedDir,
+    });
     errors.push(...manifestResult.errors);
   }
 
@@ -927,6 +1397,7 @@ export function verifyWebDir(siteDir) {
     summary: {
       siteDir: resolvedDir,
       hashedAssetCount: actualHashedPaths.length,
+      reachableModuleCount,
       hostModule: appConfig?.host ?? null,
     },
   };
@@ -957,7 +1428,7 @@ function main() {
   }
 
   console.log(
-    `✓ Verified koe Web PWA in ${result.summary.siteDir} (${result.summary.hashedAssetCount} hashed assets, host: ${result.summary.hostModule})`,
+    `✓ Verified koe Web PWA in ${result.summary.siteDir} (${result.summary.hashedAssetCount} hashed assets, ${result.summary.reachableModuleCount} reachable JS modules, host: ${result.summary.hostModule})`,
   );
 }
 

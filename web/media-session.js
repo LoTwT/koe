@@ -8,14 +8,15 @@
  * Behavior:
  * - Exports `createHost(player, options)` required by NSH Web (`nsh-start.*.js`)
  *   and headless `nsh test`.
- * - Tracks `HTMLAudioElement` playback created by NSH Web's `playerElement()`
- *   (which instantiates detached `new Audio()` elements not appended to DOM),
- *   as well as any DOM `<audio>` elements or prototype `.play()` calls.
- * - Synchronizes `navigator.mediaSession.metadata`, `playbackState`, and
- *   `setPositionState`, and registers `play`, `pause`, `seekbackward` (-3s,
- *   clamped >= 0), `seekforward`, and `stop` handlers.
- * - Degrades silently in headless QuickJS, Node, or browsers without
- *   `navigator.mediaSession`, `MediaMetadata`, or specific action handlers.
+ * - Hooks NSH Web's `playerElement()` and `playerClose()` via ref-counted
+ *   registries (plus DOM `<audio>` observation), without mutating global
+ *   `Audio.prototype.play` / `HTMLMediaElement.prototype.play` by default.
+ * - Uses per-MediaSession ownership tokens so disposing an older host never
+ *   clears a newer host's action handlers or state.
+ * - Tracks async `play()` rejections and manual `stop` races accurately so
+ *   failed playback or delayed `pause` events never corrupt `playbackState`.
+ * - Releases strong references and listeners immediately when an `Audio`
+ *   instance is closed/emptied without a valid source.
  */
 
 export const DEFAULT_MEDIA_TITLE = "koe · 英语盲听 / 日语清音";
@@ -30,6 +31,12 @@ const SUPPORTED_ACTIONS = [
   "seekforward",
   "stop",
 ];
+
+// Ownership and ref-counted hook registries (scoped per target object, GC-safe).
+const mediaSessionOwners = new WeakMap();
+const playerElementHooks = new WeakMap();
+const playerCloseHooks = new WeakMap();
+const audioProtoPlayHooks = new WeakMap();
 
 function isExternalUrl(value) {
   return typeof value === "string" && /^(https?:)?\/\//i.test(value.trim());
@@ -158,6 +165,16 @@ function getAudioSource(audio, sourceHint) {
   if (audio && typeof audio.src === "string" && audio.src) {
     return audio.src;
   }
+  if (audio && typeof audio.getAttribute === "function") {
+    try {
+      const attr = audio.getAttribute("src");
+      if (typeof attr === "string" && attr) {
+        return attr;
+      }
+    } catch {
+      // Ignore custom stub errors.
+    }
+  }
   return typeof sourceHint === "string" ? sourceHint : "";
 }
 
@@ -175,6 +192,117 @@ function isAudioElementLike(node) {
     return node.tagName.toUpperCase() === "AUDIO";
   }
   return true;
+}
+
+function attachPlayerElementHook(player, callback) {
+  if (!player || typeof player.playerElement !== "function") {
+    return null;
+  }
+  let record = playerElementHooks.get(player);
+  if (!record) {
+    const original = player.playerElement;
+    const callbacks = new Set();
+    const wrapped = function koeMediaSessionPlayerElement(entry) {
+      const el = original.call(this, entry);
+      if (el) {
+        for (const cb of [...callbacks]) {
+          try {
+            cb(el, entry);
+          } catch {
+            // Isolate observer failures from NSH runtime.
+          }
+        }
+      }
+      return el;
+    };
+    record = { original, wrapped, callbacks };
+    playerElementHooks.set(player, record);
+    player.playerElement = wrapped;
+  }
+  record.callbacks.add(callback);
+  return () => {
+    record.callbacks.delete(callback);
+    if (record.callbacks.size === 0) {
+      if (player.playerElement === record.wrapped) {
+        player.playerElement = record.original;
+      }
+      playerElementHooks.delete(player);
+    }
+  };
+}
+
+function attachPlayerCloseHook(player, callback) {
+  if (!player || typeof player.playerClose !== "function") {
+    return null;
+  }
+  let record = playerCloseHooks.get(player);
+  if (!record) {
+    const original = player.playerClose;
+    const callbacks = new Set();
+    const wrapped = function koeMediaSessionPlayerClose(id) {
+      const el = this?.audio?.players?.get?.(id)?.el ?? null;
+      const result = original.call(this, id);
+      if (el) {
+        for (const cb of [...callbacks]) {
+          try {
+            cb(el);
+          } catch {
+            // Isolate observer failures from NSH runtime.
+          }
+        }
+      }
+      return result;
+    };
+    record = { original, wrapped, callbacks };
+    playerCloseHooks.set(player, record);
+    player.playerClose = wrapped;
+  }
+  record.callbacks.add(callback);
+  return () => {
+    record.callbacks.delete(callback);
+    if (record.callbacks.size === 0) {
+      if (player.playerClose === record.wrapped) {
+        player.playerClose = record.original;
+      }
+      playerCloseHooks.delete(player);
+    }
+  };
+}
+
+function attachPrototypePlayHook(protoTarget, callback) {
+  if (!protoTarget || typeof protoTarget.play !== "function") {
+    return null;
+  }
+  let record = audioProtoPlayHooks.get(protoTarget);
+  if (!record) {
+    const original = protoTarget.play;
+    const callbacks = new Set();
+    const wrapped = function koeMediaSessionAudioPlay(...args) {
+      if (isAudioElementLike(this)) {
+        for (const cb of [...callbacks]) {
+          try {
+            cb(this);
+          } catch {
+            // Isolate observer failures.
+          }
+        }
+      }
+      return original.apply(this, args);
+    };
+    record = { original, wrapped, callbacks };
+    audioProtoPlayHooks.set(protoTarget, record);
+    protoTarget.play = wrapped;
+  }
+  record.callbacks.add(callback);
+  return () => {
+    record.callbacks.delete(callback);
+    if (record.callbacks.size === 0) {
+      if (protoTarget.play === record.wrapped) {
+        protoTarget.play = record.original;
+      }
+      audioProtoPlayHooks.delete(protoTarget);
+    }
+  };
 }
 
 /**
@@ -243,17 +371,29 @@ export function installMediaSessionBridge(options = {}) {
       : DEFAULT_SEEK_STEP_SECONDS;
 
   const supported = Boolean(mediaSession && typeof mediaSession === "object");
+  const ownerToken = Symbol("koe.mediaSession.owner");
   let disposed = false;
   let activeAudio = null;
   let activeSourceHint = "";
   let metadataOverride = null;
+  let playOpSeq = 0;
+  let stoppedAudio = null;
 
-  const boundElements = new WeakSet();
-  const cleanupCallbacks = [];
+  // Map<Audio, { cleanup: () => void, sourceHint: string }> so emptied/disposed
+  // elements are completely released without retaining strong references.
+  const boundAudioCleanups = new Map();
+  const hookCleanups = [];
   const registeredActions = [];
 
-  function setPlaybackState(state) {
+  function isCurrentOwner() {
     if (!supported || disposed) {
+      return false;
+    }
+    return mediaSessionOwners.get(mediaSession) === ownerToken;
+  }
+
+  function setPlaybackState(state) {
+    if (!isCurrentOwner()) {
       return;
     }
     try {
@@ -264,7 +404,7 @@ export function installMediaSessionBridge(options = {}) {
   }
 
   function syncMetadata(audio, sourceHint) {
-    if (!supported || disposed) {
+    if (!isCurrentOwner()) {
       return;
     }
     const src = getAudioSource(audio, sourceHint);
@@ -276,66 +416,146 @@ export function installMediaSessionBridge(options = {}) {
     }
   }
 
+  function syncPosition(audio) {
+    if (!isCurrentOwner()) {
+      return;
+    }
+    safeUpdatePositionState(mediaSession, audio);
+  }
+
   function activateAudio(audio, sourceHint, playbackState) {
+    if (disposed) {
+      return;
+    }
     activeAudio = audio;
-    if (typeof sourceHint === "string" && sourceHint.length > 0) {
-      activeSourceHint = sourceHint;
+    activeSourceHint =
+      typeof sourceHint === "string" && sourceHint.length > 0
+        ? sourceHint
+        : boundAudioCleanups.get(audio)?.sourceHint ?? "";
+    if (playbackState === "playing") {
+      stoppedAudio = null;
     }
     syncMetadata(audio, activeSourceHint);
     if (playbackState) {
       setPlaybackState(playbackState);
     }
-    safeUpdatePositionState(mediaSession, audio);
+    syncPosition(audio);
+  }
+
+  function unbindAudioElement(audio) {
+    const record = boundAudioCleanups.get(audio);
+    if (record) {
+      boundAudioCleanups.delete(audio);
+      try {
+        record.cleanup();
+      } catch {
+        // Ignore teardown errors on already-released media elements.
+      }
+    }
+    if (stoppedAudio === audio) {
+      stoppedAudio = null;
+    }
+    if (activeAudio === audio) {
+      playOpSeq += 1;
+      activeAudio = null;
+      activeSourceHint = "";
+      setPlaybackState("none");
+    }
   }
 
   function bindAudioElement(audio, bindOptions = {}) {
     if (!isAudioElementLike(audio) || disposed) {
       return false;
     }
-    if (boundElements.has(audio)) {
-      if (
-        audio === activeAudio &&
-        typeof bindOptions.sourceHint === "string" &&
-        bindOptions.sourceHint.length > 0
-      ) {
-        activeSourceHint = bindOptions.sourceHint;
-        syncMetadata(audio, activeSourceHint);
+    const nextHint =
+      typeof bindOptions.sourceHint === "string" ? bindOptions.sourceHint : "";
+
+    const existing = boundAudioCleanups.get(audio);
+    if (existing) {
+      if (nextHint) {
+        existing.sourceHint = nextHint;
+        if (audio === activeAudio) {
+          activeSourceHint = nextHint;
+          syncMetadata(audio, activeSourceHint);
+        }
       }
       return true;
     }
 
-    boundElements.add(audio);
-    const sourceHint =
-      typeof bindOptions.sourceHint === "string" ? bindOptions.sourceHint : "";
+    const record = {
+      sourceHint: nextHint,
+      cleanup: () => {},
+    };
 
-    const onPlay = () => activateAudio(audio, sourceHint, "playing");
-    const onPlaying = () => activateAudio(audio, sourceHint, "playing");
-    const onPause = () => {
-      if (activeAudio !== audio) {
+    const onPlay = () => {
+      if (disposed || !boundAudioCleanups.has(audio)) {
         return;
       }
+      // Real browsers may fire `play` before decode/policy finishes; mark active
+      // and update metadata, and only mark `playing` when not paused/ended.
+      stoppedAudio = null;
+      activeAudio = audio;
+      activeSourceHint = record.sourceHint;
+      syncMetadata(audio, record.sourceHint);
+      if (audio.paused === false && !audio.ended) {
+        setPlaybackState("playing");
+        syncPosition(audio);
+      }
+    };
+    const onPlaying = () => {
+      if (disposed || !boundAudioCleanups.has(audio)) {
+        return;
+      }
+      playOpSeq += 1;
+      stoppedAudio = null;
+      activateAudio(audio, record.sourceHint, "playing");
+    };
+    const onPause = () => {
+      if (disposed || activeAudio !== audio) {
+        return;
+      }
+      // Ignore asynchronous `pause` emitted immediately after explicit `stop`.
+      if (stoppedAudio === audio) {
+        return;
+      }
+      playOpSeq += 1;
       setPlaybackState(audio.ended ? "none" : "paused");
-      safeUpdatePositionState(mediaSession, audio);
+      syncPosition(audio);
     };
     const onEnded = () => {
-      if (activeAudio !== audio) {
+      if (disposed || activeAudio !== audio) {
         return;
       }
+      playOpSeq += 1;
+      stoppedAudio = null;
       setPlaybackState("none");
     };
     const onMetaOrSeek = () => {
-      if (activeAudio !== audio) {
+      if (disposed || activeAudio !== audio) {
         return;
       }
-      syncMetadata(audio, sourceHint);
-      safeUpdatePositionState(mediaSession, audio);
+      syncMetadata(audio, record.sourceHint);
+      syncPosition(audio);
     };
-    const onEmptiedOrError = () => {
-      if (activeAudio !== audio) {
+    const onEmptied = () => {
+      if (disposed) {
         return;
       }
+      // NSH playerClose() calls pause(), removeAttribute("src"), load() -> emptied.
+      // Release listeners and strong references immediately when source is gone.
       if (!getAudioSource(audio, "")) {
-        setPlaybackState("none");
+        unbindAudioElement(audio);
+      }
+    };
+    const onError = () => {
+      if (disposed || activeAudio !== audio) {
+        return;
+      }
+      playOpSeq += 1;
+      if (!getAudioSource(audio, "")) {
+        unbindAudioElement(audio);
+      } else {
+        setPlaybackState(audio.paused === false && !audio.ended ? "playing" : "paused");
       }
     };
 
@@ -348,8 +568,8 @@ export function installMediaSessionBridge(options = {}) {
       ["durationchange", onMetaOrSeek],
       ["ratechange", onMetaOrSeek],
       ["seeked", onMetaOrSeek],
-      ["emptied", onEmptiedOrError],
-      ["error", onEmptiedOrError],
+      ["emptied", onEmptied],
+      ["error", onError],
     ];
 
     for (const [event, fn] of listeners) {
@@ -360,7 +580,7 @@ export function installMediaSessionBridge(options = {}) {
       }
     }
 
-    cleanupCallbacks.push(() => {
+    record.cleanup = () => {
       if (typeof audio.removeEventListener !== "function") {
         return;
       }
@@ -371,46 +591,110 @@ export function installMediaSessionBridge(options = {}) {
           // Ignore teardown errors.
         }
       }
-    });
+    };
+
+    boundAudioCleanups.set(audio, record);
 
     if (audio.paused === false && !audio.ended) {
-      activateAudio(audio, sourceHint, "playing");
+      activateAudio(audio, record.sourceHint, "playing");
     }
 
     return true;
   }
 
   function handlePlay() {
-    if (!activeAudio) {
+    if (!activeAudio || disposed || !isCurrentOwner()) {
       return;
     }
+    const targetAudio = activeAudio;
+    const prevState = mediaSession?.playbackState ?? "none";
+    const opSeq = ++playOpSeq;
+    stoppedAudio = null;
+
+    let result;
     try {
-      const result = activeAudio.play();
-      if (result && typeof result.catch === "function") {
-        result.catch(() => {});
-      }
-      setPlaybackState("playing");
-      safeUpdatePositionState(mediaSession, activeAudio);
+      result = targetAudio.play();
     } catch {
-      // Ignore playback errors triggered from lock screen.
+      if (activeAudio === targetAudio && playOpSeq === opSeq) {
+        const fallbackState =
+          prevState === "none" ||
+          targetAudio.ended ||
+          !getAudioSource(targetAudio, activeSourceHint)
+            ? "none"
+            : "paused";
+        setPlaybackState(fallbackState);
+      }
+      return;
+    }
+
+    if (result && typeof result.then === "function") {
+      result.then(
+        () => {
+          if (
+            disposed ||
+            !isCurrentOwner() ||
+            activeAudio !== targetAudio ||
+            playOpSeq !== opSeq ||
+            stoppedAudio === targetAudio
+          ) {
+            return;
+          }
+          if (targetAudio.paused === false && !targetAudio.ended) {
+            setPlaybackState("playing");
+            syncPosition(targetAudio);
+          }
+        },
+        () => {
+          if (
+            disposed ||
+            !isCurrentOwner() ||
+            activeAudio !== targetAudio ||
+            playOpSeq !== opSeq
+          ) {
+            return;
+          }
+          const fallbackState =
+            stoppedAudio === targetAudio ||
+            prevState === "none" ||
+            targetAudio.ended ||
+            !getAudioSource(targetAudio, activeSourceHint)
+              ? "none"
+              : "paused";
+          setPlaybackState(fallbackState);
+          syncPosition(targetAudio);
+        },
+      );
+    } else if (
+      activeAudio === targetAudio &&
+      playOpSeq === opSeq &&
+      stoppedAudio !== targetAudio &&
+      targetAudio.paused === false &&
+      !targetAudio.ended
+    ) {
+      setPlaybackState("playing");
+      syncPosition(targetAudio);
     }
   }
 
   function handlePause() {
-    if (!activeAudio) {
+    if (!activeAudio || disposed || !isCurrentOwner()) {
       return;
     }
+    const targetAudio = activeAudio;
+    playOpSeq += 1;
     try {
-      activeAudio.pause();
-      setPlaybackState("paused");
-      safeUpdatePositionState(mediaSession, activeAudio);
+      targetAudio.pause();
     } catch {
       // Ignore pause errors.
+    }
+    if (activeAudio === targetAudio && stoppedAudio !== targetAudio) {
+      setPlaybackState(targetAudio.ended ? "none" : "paused");
+      syncPosition(targetAudio);
     }
   }
 
   function handleSeekBackward(details) {
-    if (!activeAudio) {
+    if (!activeAudio || disposed || !isCurrentOwner()) {
       return;
     }
     const rawOffset = Number(details?.seekOffset);
@@ -423,14 +707,14 @@ export function installMediaSessionBridge(options = {}) {
     const nextTime = Math.max(0, baseTime - offset);
     try {
       activeAudio.currentTime = nextTime;
-      safeUpdatePositionState(mediaSession, activeAudio);
+      syncPosition(activeAudio);
     } catch {
       // Ignore seek errors when media is not yet seekable.
     }
   }
 
   function handleSeekForward(details) {
-    if (!activeAudio) {
+    if (!activeAudio || disposed || !isCurrentOwner()) {
       return;
     }
     const rawOffset = Number(details?.seekOffset);
@@ -448,32 +732,43 @@ export function installMediaSessionBridge(options = {}) {
         : rawNext;
     try {
       activeAudio.currentTime = Math.max(0, nextTime);
-      safeUpdatePositionState(mediaSession, activeAudio);
+      syncPosition(activeAudio);
     } catch {
       // Ignore seek errors when media is not yet seekable.
     }
   }
 
   function handleStop() {
+    if (disposed || !isCurrentOwner()) {
+      return;
+    }
+    playOpSeq += 1;
     if (!activeAudio) {
+      stoppedAudio = null;
       setPlaybackState("none");
       return;
     }
+    const targetAudio = activeAudio;
+    // Mark stopped BEFORE calling pause() so synchronous or delayed `pause`
+    // events from this stop cannot overwrite `playbackState = "none"`.
+    stoppedAudio = targetAudio;
+    setPlaybackState("none");
     try {
-      activeAudio.pause();
+      targetAudio.pause();
     } catch {
       // Ignore pause errors during stop.
     }
     try {
-      activeAudio.currentTime = 0;
+      targetAudio.currentTime = 0;
     } catch {
       // Ignore reset errors if media is unloaded.
     }
     setPlaybackState("none");
-    safeUpdatePositionState(mediaSession, activeAudio);
+    syncPosition(targetAudio);
   }
 
   if (supported) {
+    mediaSessionOwners.set(mediaSession, ownerToken);
     const actionHandlers = {
       play: handlePlay,
       pause: handlePause,
@@ -489,26 +784,21 @@ export function installMediaSessionBridge(options = {}) {
     }
   }
 
-  // Hook 1: Observe NSH Web player's detached `new Audio()` instances directly.
+  // Hook 1: Observe NSH Web player's detached `new Audio()` lifecycle via ref-counted hooks.
   const player = options.player;
   if (player && typeof player === "object") {
-    if (typeof player.playerElement === "function") {
-      const originalPlayerElement = player.playerElement;
-      const wrappedPlayerElement = function koeMediaSessionPlayerElement(
-        entry,
-      ) {
-        const el = originalPlayerElement.call(this, entry);
-        if (el) {
-          bindAudioElement(el, { sourceHint: entry?.src });
-        }
-        return el;
-      };
-      player.playerElement = wrappedPlayerElement;
-      cleanupCallbacks.push(() => {
-        if (player.playerElement === wrappedPlayerElement) {
-          player.playerElement = originalPlayerElement;
-        }
-      });
+    const unhookElement = attachPlayerElementHook(player, (el, entry) => {
+      bindAudioElement(el, { sourceHint: entry?.src });
+    });
+    if (unhookElement) {
+      hookCleanups.push(unhookElement);
+    }
+
+    const unhookClose = attachPlayerCloseHook(player, (el) => {
+      unbindAudioElement(el);
+    });
+    if (unhookClose) {
+      hookCleanups.push(unhookClose);
     }
 
     const existingPlayers = player.audio?.players;
@@ -551,7 +841,7 @@ export function installMediaSessionBridge(options = {}) {
           }
         });
         observer.observe(rootNode, { childList: true, subtree: true });
-        cleanupCallbacks.push(() => {
+        hookCleanups.push(() => {
           try {
             observer.disconnect();
           } catch {
@@ -564,40 +854,39 @@ export function installMediaSessionBridge(options = {}) {
     }
   }
 
-  // Hook 3: Belt-and-suspenders prototype `.play()` hook for detached `new Audio()`.
+  // Hook 3: Opt-in ref-counted prototype `.play()` hook (disabled by default).
   const shouldWrapProto = options.wrapAudioPrototype === true;
   const protoTarget =
     AudioElementCtor?.prototype ?? MediaElementCtor?.prototype ?? null;
-  if (shouldWrapProto && protoTarget && typeof protoTarget.play === "function") {
-    const originalPlay = protoTarget.play;
-    const wrappedPlay = function koeMediaSessionAudioPlay(...args) {
-      if (isAudioElementLike(this)) {
-        bindAudioElement(this);
-        activateAudio(this, getAudioSource(this, ""), "playing");
-      }
-      return originalPlay.apply(this, args);
-    };
-    protoTarget.play = wrappedPlay;
-    cleanupCallbacks.push(() => {
-      if (protoTarget.play === wrappedPlay) {
-        protoTarget.play = originalPlay;
-      }
+  if (shouldWrapProto && protoTarget) {
+    const unhookProto = attachPrototypePlayHook(protoTarget, (audioEl) => {
+      bindAudioElement(audioEl);
     });
+    if (unhookProto) {
+      hookCleanups.push(unhookProto);
+    }
   }
 
   return {
     supported,
     registeredActions: [...registeredActions],
     bindAudioElement,
+    unbindAudioElement,
     getActiveAudio() {
       return activeAudio;
     },
+    getTrackedCount() {
+      return boundAudioCleanups.size;
+    },
     setMetadata(override) {
+      if (disposed) {
+        return;
+      }
       metadataOverride =
         override && typeof override === "object" ? { ...override } : null;
       if (activeAudio) {
         syncMetadata(activeAudio, activeSourceHint);
-      } else if (supported && !disposed) {
+      } else if (isCurrentOwner()) {
         const meta = inferTrackMetadata(activeSourceHint, metadataOverride);
         try {
           mediaSession.metadata = createMetadataObject(meta, MediaMetadataCtor);
@@ -607,7 +896,12 @@ export function installMediaSessionBridge(options = {}) {
       }
     },
     clear() {
+      if (disposed) {
+        return;
+      }
+      playOpSeq += 1;
       activeAudio = null;
+      stoppedAudio = null;
       activeSourceHint = "";
       metadataOverride = null;
       setPlaybackState("none");
@@ -616,20 +910,39 @@ export function installMediaSessionBridge(options = {}) {
       if (disposed) {
         return;
       }
+      const wasOwner = isCurrentOwner();
       disposed = true;
-      for (const cleanup of cleanupCallbacks.splice(0)) {
+      playOpSeq += 1;
+
+      for (const cleanup of hookCleanups.splice(0)) {
         try {
           cleanup();
         } catch {
-          // Ignore individual cleanup errors.
+          // Ignore individual hook teardown errors.
         }
       }
-      if (supported) {
+
+      for (const audio of [...boundAudioCleanups.keys()]) {
+        const record = boundAudioCleanups.get(audio);
+        boundAudioCleanups.delete(audio);
+        try {
+          record?.cleanup();
+        } catch {
+          // Ignore audio listener teardown errors.
+        }
+      }
+
+      if (wasOwner) {
         for (const action of registeredActions) {
           safeSetActionHandler(mediaSession, action, null);
         }
+        if (mediaSessionOwners.get(mediaSession) === ownerToken) {
+          mediaSessionOwners.delete(mediaSession);
+        }
       }
+
       activeAudio = null;
+      stoppedAudio = null;
       activeSourceHint = "";
       metadataOverride = null;
     },
@@ -640,23 +953,26 @@ export function installMediaSessionBridge(options = {}) {
  * NSH `web.host` entrypoint invoked by `nsh-start.*.js` (and headless `nsh test`)
  * before the app module starts.
  *
+ * Does not mutate global `Audio.prototype.play` by default; hooks NSH's native
+ * `player.playerElement()` / `player.playerClose()` plus DOM `<audio>` elements.
+ *
  * @param {any} player
  * @param {object} [options]
  */
 export function createHost(player, options = {}) {
   const bridge = installMediaSessionBridge({
     player,
-    wrapAudioPrototype: Boolean(
-      typeof globalThis !== "undefined" &&
-        globalThis.navigator?.mediaSession &&
-        !options.disablePrototypeWrap,
-    ),
+    wrapAudioPrototype: false,
     ...options,
   });
 
   return {
     call(name, args) {
-      if (name === "mediaSession.setMetadata" && args && typeof args === "object") {
+      if (
+        name === "mediaSession.setMetadata" &&
+        args &&
+        typeof args === "object"
+      ) {
         bridge.setMetadata(args);
         return true;
       }

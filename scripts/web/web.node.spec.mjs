@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,15 +13,22 @@ import {
   inferTrackMetadata,
   installMediaSessionBridge,
 } from "../../web/media-session.js";
-import { REPO_ROOT, buildWeb, enhanceIndexHtml } from "./build-web.mjs";
 import {
+  REPO_ROOT,
+  buildWeb,
+  enhanceIndexHtml,
+  parseArgs,
+  validateOutDir,
+} from "./build-web.mjs";
+import {
+  compilePagesPattern,
   parseHeadersFile,
   validateHeaders,
   validateManifest,
   verifyWebDir,
 } from "./verify-web.mjs";
 
-function createFakeAudio(src = "", duration = 30) {
+function createFakeAudio(src = "", duration = 30, options = {}) {
   const listeners = new Map();
   let playCalls = 0;
   let pauseCalls = 0;
@@ -49,6 +57,9 @@ function createFakeAudio(src = "", duration = 30) {
     },
     play() {
       playCalls += 1;
+      if (typeof options.onPlay === "function") {
+        return options.onPlay(audio);
+      }
       audio.paused = false;
       audio.ended = false;
       audio.dispatch("play");
@@ -58,7 +69,19 @@ function createFakeAudio(src = "", duration = 30) {
     pause() {
       pauseCalls += 1;
       audio.paused = true;
+      if (typeof options.onPause === "function") {
+        return options.onPause(audio);
+      }
       audio.dispatch("pause");
+    },
+    removeAttribute(name) {
+      if (name === "src") {
+        audio.src = "";
+        audio.currentSrc = "";
+      }
+    },
+    load() {
+      audio.dispatch("emptied");
     },
     getCounts() {
       return { playCalls, pauseCalls };
@@ -113,86 +136,123 @@ class FakeMediaMetadata {
   }
 }
 
-describe("_headers parser & strict CSP / cache policy validation", () => {
+describe("_headers parser & strict CSP / cache policy validation (R2, R7)", () => {
   const realHeaders = fs.readFileSync(
     path.join(REPO_ROOT, "web", "_headers"),
     "utf8",
   );
 
-  it("accepts the repository web/_headers file", () => {
+  it("accepts the repository web/_headers file with Cloudflare Pages single-wildcard grammar", () => {
+    const parsed = parseHeadersFile(realHeaders);
+    assert.equal(parsed.errors.length, 0, parsed.errors.join("; "));
+    for (const rule of parsed.rules) {
+      const starCount = (rule.path.match(/\*/g) ?? []).length;
+      assert.ok(
+        starCount <= 1,
+        `Rule "${rule.path}" must have at most one '*' wildcard`,
+      );
+    }
+
     const res = validateHeaders(realHeaders);
     assert.equal(res.ok, true, `Unexpected errors: ${res.errors.join("; ")}`);
   });
 
-  it("rejects CSP missing 'wasm-unsafe-eval'", () => {
-    const broken = realHeaders.replace(" 'wasm-unsafe-eval'", "");
-    const res = validateHeaders(broken);
-    assert.equal(res.ok, false);
-    assert.ok(
-      res.errors.some((e) => e.includes("wasm-unsafe-eval")),
-      `Expected wasm-unsafe-eval error, got: ${res.errors.join("; ")}`,
+  it("R2 regression: rejects rules with multiple '*' wildcards, '*'+':splat', or duplicate ':param'", () => {
+    const doubleWildcard = realHeaders.replace(
+      "/browser.:hash/*",
+      "/browser.*/*",
     );
+    const res1 = validateHeaders(doubleWildcard);
+    assert.equal(res1.ok, false);
+    assert.ok(
+      res1.errors.some((e) => e.includes("Only one wildcard (*)")),
+      `Expected single-wildcard error, got: ${res1.errors.join("; ")}`,
+    );
+
+    const facadeDoubleStar = realHeaders.replace(
+      "/facades/:name.:hash.js",
+      "/facades/*.*.js",
+    );
+    const res2 = validateHeaders(facadeDoubleStar);
+    assert.equal(res2.ok, false);
+    assert.ok(res2.errors.some((e) => e.includes("Only one wildcard (*)")));
+
+    assert.ok(compilePagesPattern("/browser.:splat/*").error);
+    assert.ok(compilePagesPattern("/facades/:id.:id.js").error);
+    assert.equal(compilePagesPattern("/browser.:hash/*").error, null);
+    assert.equal(compilePagesPattern("/facades/:name.:hash.js").error, null);
   });
 
-  it("rejects CSP containing 'unsafe-eval'", () => {
-    const broken = realHeaders.replace(
+  it("rejects CSP missing 'wasm-unsafe-eval', adding 'unsafe-eval', wildcard '*', or unauthorized domains", () => {
+    const missingWasm = realHeaders.replace(" 'wasm-unsafe-eval'", "");
+    assert.equal(validateHeaders(missingWasm).ok, false);
+
+    const withUnsafeEval = realHeaders.replace(
       "'wasm-unsafe-eval'",
       "'wasm-unsafe-eval' 'unsafe-eval'",
     );
-    const res = validateHeaders(broken);
-    assert.equal(res.ok, false);
-    assert.ok(res.errors.some((e) => e.includes("unsafe-eval")));
-  });
+    assert.equal(validateHeaders(withUnsafeEval).ok, false);
 
-  it("rejects CSP containing wildcard *", () => {
-    const broken = realHeaders.replace(
+    const withWildcard = realHeaders.replace(
       "https://koe-cdn.eruoo.dev",
       "https://koe-cdn.eruoo.dev *",
     );
-    const res = validateHeaders(broken);
-    assert.equal(res.ok, false);
-    assert.ok(res.errors.some((e) => e.includes("wildcard")));
-  });
+    assert.equal(validateHeaders(withWildcard).ok, false);
 
-  it("rejects unauthorized connect-src domains or http:// scheme", () => {
     const badDomain = realHeaders.replace(
       "https://koe-cdn.eruoo.dev;",
       "https://koe-cdn.eruoo.dev https://evil.example.com;",
     );
-    const res1 = validateHeaders(badDomain);
-    assert.equal(res1.ok, false);
-    assert.ok(res1.errors.some((e) => e.includes("evil.example.com")));
+    assert.equal(validateHeaders(badDomain).ok, false);
 
     const badScheme = realHeaders.replace(
       "https://koe-api.eruoo.dev",
       "http://koe-api.eruoo.dev",
     );
-    const res2 = validateHeaders(badScheme);
-    assert.equal(res2.ok, false);
-    assert.ok(res2.errors.some((e) => e.includes("connect-src")));
+    assert.equal(validateHeaders(badScheme).ok, false);
   });
 
-  it("rejects marking HTML or unhashed scripts as immutable", () => {
+  it("R7 regression: rejects policy-relaxing CSP override directives like script-src-elem", () => {
+    const withOverride = realHeaders.replace(
+      "; frame-ancestors 'none'",
+      "; frame-ancestors 'none'; script-src-elem https://example.org",
+    );
+    const res = validateHeaders(withOverride);
+    assert.equal(res.ok, false);
+    assert.ok(
+      res.errors.some((e) => e.includes("script-src-elem")),
+      `Expected script-src-elem error, got: ${res.errors.join("; ")}`,
+    );
+  });
+
+  it("R7 regression: rejects conflicting Cache-Control tokens (no-store with immutable, long max-age on HTML)", () => {
+    const immutableNoStore = realHeaders.replace(
+      "/app.:hash.js\n  Cache-Control: public, max-age=31536000, immutable",
+      "/app.:hash.js\n  Cache-Control: public, max-age=31536000, immutable, no-store",
+    );
+    const res1 = validateHeaders(immutableNoStore);
+    assert.equal(res1.ok, false);
+    assert.ok(
+      res1.errors.some((e) => e.includes("no-store")),
+      `Expected no-store conflict error, got: ${res1.errors.join("; ")}`,
+    );
+
+    const htmlLongMaxAge = realHeaders.replace(
+      "/index.html\n  Cache-Control: public, max-age=0, must-revalidate",
+      "/index.html\n  Cache-Control: public, no-cache, max-age=3600",
+    );
+    const res2 = validateHeaders(htmlLongMaxAge);
+    assert.equal(res2.ok, false);
+    assert.ok(res2.errors.some((e) => e.includes("max-age must be 0")));
+
     const immutableHtml = realHeaders.replace(
       "/index.html\n  Cache-Control: public, max-age=0, must-revalidate",
       "/index.html\n  Cache-Control: public, max-age=31536000, immutable",
     );
-    const res1 = validateHeaders(immutableHtml);
-    assert.equal(res1.ok, false);
-    assert.ok(
-      res1.errors.some(
-        (e) => e.includes("/index.html") && e.includes("immutable"),
-      ),
-    );
+    assert.equal(validateHeaders(immutableHtml).ok, false);
 
     const broadJsImmutable = `${realHeaders}\n/*.js\n  Cache-Control: public, max-age=31536000, immutable\n`;
-    const res2 = validateHeaders(broadJsImmutable);
-    assert.equal(res2.ok, false);
-    assert.ok(
-      res2.errors.some(
-        (e) => e.includes("/media-session.js") && e.includes("immutable"),
-      ),
-    );
+    assert.equal(validateHeaders(broadJsImmutable).ok, false);
   });
 
   it("rejects missing nosniff or frame-ancestors 'none' and malformed syntax", () => {
@@ -207,7 +267,7 @@ describe("_headers parser & strict CSP / cache policy validation", () => {
   });
 });
 
-describe("manifest.webmanifest validation", () => {
+describe("manifest.webmanifest validation (R7)", () => {
   const realManifest = fs.readFileSync(
     path.join(REPO_ROOT, "web", "manifest.webmanifest"),
     "utf8",
@@ -221,39 +281,65 @@ describe("manifest.webmanifest validation", () => {
     assert.equal(res.manifest.background_color, "#F8F8F7");
   });
 
-  it("rejects invalid JSON, non-standalone display, and external icon URLs", () => {
+  it("R7 regression: rejects ftp/cross-origin start_url or scope, icons:[null], and missing local icon files", () => {
+    const base = JSON.parse(realManifest);
+
     assert.equal(validateManifest("{not-json").ok, false);
     assert.equal(
-      validateManifest(
-        JSON.stringify({
-          name: "koe",
-          short_name: "koe",
-          display: "browser",
-          start_url: "./",
-          theme_color: "#F8F8F7",
-          background_color: "#F8F8F7",
-        }),
-      ).ok,
+      validateManifest(JSON.stringify({ ...base, display: "browser" })).ok,
       false,
     );
-    assert.equal(
-      validateManifest(
-        JSON.stringify({
-          name: "koe",
-          short_name: "koe",
-          display: "standalone",
-          start_url: "./",
-          theme_color: "#F8F8F7",
-          background_color: "#F8F8F7",
-          icons: [{ src: "https://cdn.example.com/icon.png" }],
-        }),
-      ).ok,
-      false,
+
+    const ftpStart = validateManifest(
+      JSON.stringify({ ...base, start_url: "ftp://example.org" }),
     );
+    assert.equal(ftpStart.ok, false);
+    assert.ok(ftpStart.errors.some((e) => e.includes("same-origin")));
+
+    const jsScope = validateManifest(
+      JSON.stringify({ ...base, scope: "javascript:alert(1)" }),
+    );
+    assert.equal(jsScope.ok, false);
+
+    const nullIcon = validateManifest(
+      JSON.stringify({ ...base, icons: [null] }),
+    );
+    assert.equal(nullIcon.ok, false);
+    assert.ok(nullIcon.errors.some((e) => e.includes("icons[0]")));
+
+    const externalIcon = validateManifest(
+      JSON.stringify({
+        ...base,
+        icons: [
+          {
+            src: "https://cdn.example.com/icon.png",
+            sizes: "192x192",
+            type: "image/png",
+          },
+        ],
+      }),
+    );
+    assert.equal(externalIcon.ok, false);
+
+    const missingLocalIcon = validateManifest(
+      JSON.stringify({
+        ...base,
+        icons: [
+          {
+            src: "./missing-icon.png",
+            sizes: "192x192",
+            type: "image/png",
+          },
+        ],
+      }),
+      { siteDir: path.join(REPO_ROOT, "web") },
+    );
+    assert.equal(missingLocalIcon.ok, false);
+    assert.ok(missingLocalIcon.errors.some((e) => e.includes("does not exist")));
   });
 });
 
-describe("web/media-session.js bridge", () => {
+describe("web/media-session.js bridge (R3, R4, R5)", () => {
   it("infers EN / JA / default metadata without external artwork", () => {
     const enMeta = inferTrackMetadata("https://koe-cdn.eruoo.dev/en/seg-01.m4a");
     assert.equal(enMeta.title, EN_MEDIA_TITLE);
@@ -293,7 +379,6 @@ describe("web/media-session.js bridge", () => {
       navigator: { mediaSession },
       document: undefined,
       MediaMetadata: FakeMediaMetadata,
-      disablePrototypeWrap: true,
     });
 
     assert.equal(typeof host.call, "function");
@@ -302,7 +387,6 @@ describe("web/media-session.js bridge", () => {
       ["pause", "play", "seekbackward", "seekforward", "stop"],
     );
 
-    // Trigger NSH's playerElement creation and start playback.
     const created = fakeNshPlayer.playerElement({
       src: "https://koe-cdn.eruoo.dev/en/seg-02.m4a",
     });
@@ -319,28 +403,23 @@ describe("web/media-session.js bridge", () => {
     assert.equal(mediaSession.positionStates.at(-1).playbackRate, 0.85);
     assert.equal(mediaSession.positionStates.at(-1).position, 10);
 
-    // seekbackward defaults to -3s
     mediaSession.trigger("seekbackward");
     assert.equal(audio.currentTime, 7);
 
-    // seekbackward clamps strictly >= 0
     audio.currentTime = 1.2;
     mediaSession.trigger("seekbackward");
     assert.equal(audio.currentTime, 0);
 
-    // seekbackward respects explicit seekOffset
     audio.currentTime = 8;
     mediaSession.trigger("seekbackward", { seekOffset: 5 });
     assert.equal(audio.currentTime, 3);
 
-    // seekforward defaults to +3s and clamps <= duration
     mediaSession.trigger("seekforward");
     assert.equal(audio.currentTime, 6);
     audio.currentTime = 24;
     mediaSession.trigger("seekforward", { seekOffset: 5 });
     assert.equal(audio.currentTime, 25);
 
-    // pause & play actions
     mediaSession.trigger("pause");
     assert.equal(audio.paused, true);
     assert.equal(mediaSession.playbackState, "paused");
@@ -349,7 +428,6 @@ describe("web/media-session.js bridge", () => {
     assert.equal(audio.paused, false);
     assert.equal(mediaSession.playbackState, "playing");
 
-    // Host call updates metadata override
     assert.equal(
       host.call("mediaSession.setMetadata", { title: "koe · 英语盲听 · #2" }),
       true,
@@ -357,14 +435,12 @@ describe("web/media-session.js bridge", () => {
     assert.equal(mediaSession.metadata.title, "koe · 英语盲听 · #2");
     assert.equal(host.call("unknown.op", {}), null);
 
-    // stop action pauses, resets currentTime to 0, sets playbackState to none
     audio.currentTime = 12;
     mediaSession.trigger("stop");
     assert.equal(audio.paused, true);
     assert.equal(audio.currentTime, 0);
     assert.equal(mediaSession.playbackState, "none");
 
-    // Dispose removes listeners, clears action handlers, and restores playerElement
     host.dispose();
     assert.equal(mediaSession.handlers.size, 0);
     assert.equal(audio.listenerCount("play"), 0);
@@ -374,8 +450,167 @@ describe("web/media-session.js bridge", () => {
     );
   });
 
+  it("R3 regression: interleaved host A/B dispose preserves B's handlers and restores prototypes cleanly", () => {
+    const mediaSession = createFakeMediaSession();
+    function FakeAudioCtor() {}
+    const originalProtoPlay = function origPlay() {
+      return Promise.resolve();
+    };
+    FakeAudioCtor.prototype.play = originalProtoPlay;
+
+    const originalPlayerElement = function origPlayerElement(entry) {
+      return entry.el;
+    };
+    const fakePlayer = { playerElement: originalPlayerElement };
+
+    // Default createHost must NOT touch Audio.prototype.play.
+    const defaultHost = createHost(fakePlayer, {
+      navigator: { mediaSession },
+      document: undefined,
+      HTMLAudioElement: FakeAudioCtor,
+    });
+    assert.equal(FakeAudioCtor.prototype.play, originalProtoPlay);
+    defaultHost.dispose();
+    assert.equal(fakePlayer.playerElement, originalPlayerElement);
+
+    // Interleaved A then B with opt-in prototype wrap: A.dispose() must not wipe B.
+    const hostA = createHost(fakePlayer, {
+      navigator: { mediaSession },
+      document: undefined,
+      HTMLAudioElement: FakeAudioCtor,
+      wrapAudioPrototype: true,
+    });
+    const hostB = createHost(fakePlayer, {
+      navigator: { mediaSession },
+      document: undefined,
+      HTMLAudioElement: FakeAudioCtor,
+      wrapAudioPrototype: true,
+    });
+
+    assert.equal(mediaSession.handlers.size, 5);
+    hostA.dispose();
+
+    // B still owns all 5 action handlers and active hooks.
+    assert.equal(mediaSession.handlers.size, 5);
+    assert.notEqual(fakePlayer.playerElement, originalPlayerElement);
+    assert.notEqual(FakeAudioCtor.prototype.play, originalProtoPlay);
+
+    // Disposing B cleanly clears handlers and restores BOTH playerElement & prototype.play.
+    hostB.dispose();
+    assert.equal(mediaSession.handlers.size, 0);
+    assert.equal(fakePlayer.playerElement, originalPlayerElement);
+    assert.equal(FakeAudioCtor.prototype.play, originalProtoPlay);
+  });
+
+  it("R4 regression: rejected play() never leaves 'playing' and async pause after stop never overwrites 'none'", async () => {
+    const mediaSession = createFakeMediaSession();
+
+    // 1. Rejected play() from paused state restores 'paused', never 'playing'.
+    const failingAudio = createFakeAudio(
+      "https://koe-cdn.eruoo.dev/en/seg-03.m4a",
+      20,
+      {
+        onPlay(el) {
+          el.paused = true;
+          return Promise.reject(new Error("NotAllowedError"));
+        },
+      },
+    );
+
+    const bridge = installMediaSessionBridge({
+      navigator: { mediaSession },
+      document: undefined,
+      MediaMetadata: FakeMediaMetadata,
+    });
+
+    bridge.bindAudioElement(failingAudio);
+    // Simulate previously playing then paused track.
+    failingAudio.paused = false;
+    failingAudio.dispatch("playing");
+    assert.equal(mediaSession.playbackState, "playing");
+    failingAudio.pause();
+    assert.equal(mediaSession.playbackState, "paused");
+
+    mediaSession.trigger("play");
+    assert.equal(mediaSession.playbackState, "paused");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(mediaSession.playbackState, "paused");
+
+    // 2. Async pause firing after `stop` must NOT overwrite playbackState "none".
+    const delayedPauseAudio = createFakeAudio(
+      "https://koe-cdn.eruoo.dev/en/seg-04.m4a",
+      18,
+      {
+        onPause(el) {
+          queueMicrotask(() => el.dispatch("pause"));
+        },
+      },
+    );
+    bridge.bindAudioElement(delayedPauseAudio);
+    delayedPauseAudio.play();
+    assert.equal(mediaSession.playbackState, "playing");
+
+    mediaSession.trigger("stop");
+    assert.equal(mediaSession.playbackState, "none");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(mediaSession.playbackState, "none");
+
+    // Playing again after stop re-enables normal pause transitions.
+    delayedPauseAudio.play();
+    assert.equal(mediaSession.playbackState, "playing");
+    delayedPauseAudio.pause();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(mediaSession.playbackState, "paused");
+
+    bridge.dispose();
+  });
+
+  it("R5 regression: emptied/closed Audio is unbound immediately and getActiveAudio() becomes null", () => {
+    const mediaSession = createFakeMediaSession();
+    const audio1 = createFakeAudio("asset:/audio/ja/kana/a.m4a", 1.2);
+    const audio2 = createFakeAudio("https://koe-cdn.eruoo.dev/en/seg-05.m4a", 24);
+
+    const bridge = installMediaSessionBridge({
+      navigator: { mediaSession },
+      document: undefined,
+      MediaMetadata: FakeMediaMetadata,
+    });
+
+    bridge.bindAudioElement(audio1);
+    audio1.play();
+    assert.equal(bridge.getActiveAudio(), audio1);
+    assert.equal(bridge.getTrackedCount(), 1);
+    assert.equal(mediaSession.playbackState, "playing");
+
+    // Simulate NSH playerClose(): pause(), removeAttribute("src"), load() -> emptied.
+    audio1.pause();
+    audio1.removeAttribute("src");
+    audio1.load();
+
+    assert.equal(bridge.getActiveAudio(), null);
+    assert.equal(bridge.getTrackedCount(), 0);
+    assert.equal(audio1.listenerCount("play"), 0);
+    assert.equal(audio1.listenerCount("emptied"), 0);
+    assert.equal(mediaSession.playbackState, "none");
+
+    // Switching sources cleanly tracks audio2 and ignores old unlinked audio1.
+    bridge.bindAudioElement(audio2);
+    audio2.play();
+    assert.equal(bridge.getActiveAudio(), audio2);
+    assert.equal(bridge.getTrackedCount(), 1);
+    assert.equal(mediaSession.metadata.title, EN_MEDIA_TITLE);
+
+    // Normal source swap on audio2 (src remains non-empty on emptied) stays bound.
+    audio2.src = "asset:/audio/ja/kana/i.m4a";
+    audio2.currentSrc = "asset:/audio/ja/kana/i.m4a";
+    audio2.dispatch("emptied");
+    assert.equal(bridge.getActiveAudio(), audio2);
+    assert.equal(bridge.getTrackedCount(), 1);
+
+    bridge.dispose();
+  });
+
   it("degrades gracefully without navigator.mediaSession, MediaMetadata, or unsupported actions", () => {
-    // 1. Headless QuickJS / Node: no navigator, no document, no MediaMetadata
     assert.doesNotThrow(() => {
       const host = createHost(
         {},
@@ -383,14 +618,12 @@ describe("web/media-session.js bridge", () => {
           navigator: undefined,
           document: undefined,
           MediaMetadata: undefined,
-          disablePrototypeWrap: true,
         },
       );
       assert.equal(host.call("mediaSession.clear"), true);
       host.dispose();
     });
 
-    // 2. Partial Safari MediaSession: no MediaMetadata + throws on "stop"
     const partialSession = createFakeMediaSession({
       unsupportedActions: ["stop"],
     });
@@ -418,7 +651,76 @@ describe("web/media-session.js bridge", () => {
   });
 });
 
-describe("build-web.mjs & verify-web.mjs end-to-end", () => {
+describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7)", () => {
+  it("R1 regression: rejects dangerous --out paths and flag-like values", () => {
+    for (const badArgv of [
+      ["--out=--help"],
+      ["--out", "--help"],
+      ["--out", "/"],
+      ["--out", "."],
+      ["--out", ".."],
+      ["--out=.."],
+      ["--out", REPO_ROOT],
+      ["--out", path.dirname(REPO_ROOT)],
+    ]) {
+      assert.throws(
+        () => parseArgs(badArgv, REPO_ROOT),
+        `Expected parseArgs(${JSON.stringify(badArgv)}) to throw`,
+      );
+    }
+
+    assert.throws(() => validateOutDir("/", REPO_ROOT));
+    assert.throws(() => validateOutDir(".", REPO_ROOT));
+    assert.throws(() => validateOutDir("..", REPO_ROOT));
+    assert.throws(() => validateOutDir(REPO_ROOT, REPO_ROOT));
+    assert.throws(() => validateOutDir(path.dirname(REPO_ROOT), REPO_ROOT));
+    assert.throws(() => validateOutDir("--help", REPO_ROOT));
+  });
+
+  it("R1 regression: protects unmanaged sentinel directory and preserves existing build on nsh failure", () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-r1-"));
+    try {
+      // 1. Unmanaged sentinel directory must NEVER be deleted or overwritten.
+      const sentinelSite = path.join(tmpBase, "sentinel", "koe");
+      fs.mkdirSync(sentinelSite, { recursive: true });
+      const sentinelFile = path.join(sentinelSite, "keep.txt");
+      fs.writeFileSync(sentinelFile, "user-data", "utf8");
+
+      assert.throws(
+        () =>
+          buildWeb({
+            outDir: path.join(tmpBase, "sentinel"),
+            quiet: true,
+          }),
+        /unmanaged directory/i,
+      );
+      assert.equal(fs.readFileSync(sentinelFile, "utf8"), "user-data");
+
+      // 2. Existing valid build must remain completely untouched when nsh fails.
+      const failOut = path.join(tmpBase, "fail-preserve");
+      const existingSite = path.join(failOut, "koe");
+      fs.mkdirSync(existingSite, { recursive: true });
+      const existingIndex = path.join(existingSite, "index.html");
+      const existingHtml =
+        '<!doctype html><script type="application/json" id="nsh-app">{"id":"dev.eruoo.koe"}</script>';
+      fs.writeFileSync(existingIndex, existingHtml, "utf8");
+
+      const run = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts/web/build-web.mjs"), "--out", failOut],
+        {
+          cwd: REPO_ROOT,
+          env: { ...process.env, NSH_BIN: "/usr/bin/false" },
+          encoding: "utf8",
+        },
+      );
+      assert.notEqual(run.status, 0);
+      assert.equal(fs.readFileSync(existingIndex, "utf8"), existingHtml);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
   it("enhanceIndexHtml is strictly idempotent", () => {
     const sample = `<!doctype html>
 <html lang="en">
@@ -442,7 +744,7 @@ describe("build-web.mjs & verify-web.mjs end-to-end", () => {
     assert.doesNotMatch(once, /http:\/\/koe-api/);
   });
 
-  it("builds koe Web PWA into a temp directory, verifies clean pass, detects tampering, and cleans up", () => {
+  it("R6 & R7 E2E: builds cleanly, verifies full graph, and rejects all sabotage scenarios", () => {
     const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-e2e-"));
     try {
       const built = buildWeb({ outDir: tmpOut, quiet: true });
@@ -455,23 +757,113 @@ describe("build-web.mjs & verify-web.mjs end-to-end", () => {
         true,
         `Expected clean verification, got errors:\n${verified.errors.join("\n")}`,
       );
-      assert.ok(verified.summary.hashedAssetCount >= 8);
+      assert.ok(verified.summary.hashedAssetCount >= 40);
+      assert.ok(verified.summary.reachableModuleCount >= 8);
 
-      // Tampering check: injecting an inline executable script must be rejected
-      const indexPath = path.join(built.siteDir, "index.html");
-      const originalIndex = fs.readFileSync(indexPath, "utf8");
-      fs.writeFileSync(
-        indexPath,
-        originalIndex.replace("</body>", "<script>alert(1)</script></body>"),
-        "utf8",
-      );
-      const tampered = verifyWebDir(built.siteDir);
-      assert.equal(tampered.ok, false);
+      // Helper to test an isolated copy of built.siteDir with one sabotage mutation.
+      const withSabotage = (name, mutateFn) => {
+        const copyDir = path.join(tmpOut, `sabotage-${name}`);
+        fs.cpSync(built.siteDir, copyDir, { recursive: true });
+        mutateFn(copyDir);
+        return verifyWebDir(copyDir);
+      };
+
+      // R6-1: delete facades/nsh.*.js
+      const noFacade = withSabotage("no-facade", (dir) => {
+        const facadesDir = path.join(dir, "facades");
+        const target = fs
+          .readdirSync(facadesDir)
+          .find((f) => /^nsh\.[0-9a-f]+\.js$/i.test(f));
+        assert.ok(target);
+        fs.rmSync(path.join(facadesDir, target));
+      });
+      assert.equal(noFacade.ok, false);
       assert.ok(
-        tampered.errors.some((e) => e.includes("executable inline <script")),
+        noFacade.errors.some((e) => e.includes("Missing runtime dependency")),
+      );
+
+      // R6-2: delete browser.*/runtime.js
+      const noBrowserRuntime = withSabotage("no-browser-runtime", (dir) => {
+        const browserDir = fs
+          .readdirSync(dir)
+          .find((f) => /^browser\.[0-9a-f]+$/i.test(f));
+        assert.ok(browserDir);
+        fs.rmSync(path.join(dir, browserDir, "runtime.js"));
+      });
+      assert.equal(noBrowserRuntime.ok, false);
+      assert.ok(
+        noBrowserRuntime.errors.some((e) => e.includes("runtime.js")),
+      );
+
+      // R6-3: replace #nsh-app payload with null
+      const nullNshApp = withSabotage("null-nsh-app", (dir) => {
+        const p = path.join(dir, "index.html");
+        const html = fs
+          .readFileSync(p, "utf8")
+          .replace(
+            /<script type="application\/json" id="nsh-app">[\s\S]*?<\/script>/,
+            '<script type="application/json" id="nsh-app">null</script>',
+          );
+        fs.writeFileSync(p, html, "utf8");
+      });
+      assert.equal(nullNshApp.ok, false);
+      assert.ok(
+        nullNshApp.errors.some((e) => e.includes("must be a non-null object")),
+      );
+
+      // R6-4: remove <script type="module" src="nsh-start.*.js">
+      const noStartScript = withSabotage("no-start-script", (dir) => {
+        const p = path.join(dir, "index.html");
+        const html = fs
+          .readFileSync(p, "utf8")
+          .replace(/<script type="module" src="nsh-start\.[^"]+"><\/script>/, "");
+        fs.writeFileSync(p, html, "utf8");
+      });
+      assert.equal(noStartScript.ok, false);
+      assert.ok(
+        noStartScript.errors.some((e) => e.includes("nsh-start")),
+      );
+
+      // R6-5: remove href from <link rel="manifest">
+      const noManifestHref = withSabotage("no-manifest-href", (dir) => {
+        const p = path.join(dir, "index.html");
+        const html = fs
+          .readFileSync(p, "utf8")
+          .replace(/<link rel="manifest" href="[^"]+">/, '<link rel="manifest">');
+        fs.writeFileSync(p, html, "utf8");
+      });
+      assert.equal(noManifestHref.ok, false);
+      assert.ok(
+        noManifestHref.errors.some((e) => e.includes("manifest") && e.includes("href")),
+      );
+
+      // R7-1: remove HTML <meta http-equiv="Content-Security-Policy">
+      const noMetaCsp = withSabotage("no-meta-csp", (dir) => {
+        const p = path.join(dir, "index.html");
+        const html = fs
+          .readFileSync(p, "utf8")
+          .replace(/<meta http-equiv="Content-Security-Policy"[^>]*>\n?/, "");
+        fs.writeFileSync(p, html, "utf8");
+      });
+      assert.equal(noMetaCsp.ok, false);
+      assert.ok(
+        noMetaCsp.errors.some((e) => e.includes("Content-Security-Policy")),
+      );
+
+      // Inline executable script + stale index.html.gz check
+      const inlineScript = withSabotage("inline-script", (dir) => {
+        const p = path.join(dir, "index.html");
+        const html = fs
+          .readFileSync(p, "utf8")
+          .replace("</body>", "<script>alert(1)</script></body>");
+        fs.writeFileSync(p, html, "utf8");
+      });
+      assert.equal(inlineScript.ok, false);
+      assert.ok(
+        inlineScript.errors.some((e) => e.includes("executable inline <script")),
       );
       assert.ok(
-        tampered.errors.some((e) => e.includes("index.html.gz is out of sync")),
+        inlineScript.errors.some((e) => e.includes("index.html.gz is out of sync")),
       );
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });

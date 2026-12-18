@@ -2,16 +2,20 @@
 /**
  * Deterministic Web PWA builder for koe (Cloudflare Pages: https://koe.eruoo.dev).
  *
- * Wraps `nsh package --target web --out <outDir>` (which emits `<outDir>/koe/`,
- * including the content-hashed `nsh.json` `web.host` module `host.<hash>.js`),
- * then idempotently applies:
- * - iOS Add-to-Home-Screen meta tags, Paper/Ink `theme-color`, `./manifest.webmanifest`,
- *   and HTTPS-only meta CSP in `index.html` (plus synced `index.html.gz` / `index.html.br`);
- * - `web/manifest.webmanifest` -> `<outDir>/koe/manifest.webmanifest`;
- * - `web/_headers` -> `<outDir>/koe/_headers`.
+ * Safety invariants:
+ * - Strictly validates `--out` (rejecting empty values, flag-like values such as
+ *   `--out=--help`, filesystem root `/`, `.`, `..`, home directory, or any path
+ *   resolving to the repository root or its ancestors).
+ * - Builds and assembles everything inside an isolated temporary staging directory
+ *   before touching the target output directory, so build failures never corrupt or
+ *   delete existing files.
+ * - Refuses to overwrite or delete an existing non-empty `<outDir>/koe` directory
+ *   unless it is a verified koe web build directory (contains `index.html` with
+ *   `#nsh-app` `id === "dev.eruoo.koe"`).
  */
 
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +26,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 export const APP_OUTPUT_SUBDIR = "koe";
+export const KOE_APP_ID = "dev.eruoo.koe";
 
 const STRICT_META_CSP =
   "connect-src 'self' https://koe-api.eruoo.dev https://koe-cdn.eruoo.dev";
@@ -33,8 +38,95 @@ const IOS_PWA_META_BLOCK = [
   '<meta name="apple-mobile-web-app-title" content="koe">',
 ];
 
-export function parseArgs(argv) {
-  let outDir = path.join(REPO_ROOT, "dist");
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missingSegments = [];
+  let cursor = abs;
+
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    missingSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+
+  let realBase = cursor;
+  try {
+    realBase = fs.realpathSync(cursor);
+  } catch {
+    realBase = cursor;
+  }
+
+  return missingSegments.length > 0
+    ? path.join(realBase, ...missingSegments)
+    : realBase;
+}
+
+function isSameOrAncestorPath(candidate, descendant) {
+  const rel = path.relative(candidate, descendant);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Validate a requested output directory (`--out` or `buildWeb({ outDir })`).
+ * Rejects dangerous paths that could touch `/`, `.`, `..`, home, or the repo root.
+ *
+ * @param {string} rawValue
+ * @param {string} [repoRoot]
+ * @returns {{ outDir: string; siteDir: string }}
+ */
+export function validateOutDir(rawValue, repoRoot = REPO_ROOT) {
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    throw new Error("Output directory (--out) must be a non-empty path");
+  }
+  const trimmed = rawValue.trim();
+  if (trimmed.startsWith("-")) {
+    throw new Error(
+      `Invalid output directory "${trimmed}": path must not start with '-'`,
+    );
+  }
+  if (trimmed === "." || trimmed === "..") {
+    throw new Error(
+      `Refusing dangerous output directory "${trimmed}": specify a dedicated build directory (e.g. dist or /tmp/koe-web)`,
+    );
+  }
+
+  const resolvedRepo = resolveCanonicalPath(repoRoot);
+  const resolvedOut = resolveCanonicalPath(trimmed);
+  const resolvedSite = path.join(resolvedOut, APP_OUTPUT_SUBDIR);
+
+  const parsedOut = path.parse(resolvedOut);
+  if (resolvedOut === parsedOut.root) {
+    throw new Error(`Refusing filesystem root as output directory: ${resolvedOut}`);
+  }
+
+  const resolvedHome = resolveCanonicalPath(os.homedir());
+  if (resolvedOut === resolvedHome) {
+    throw new Error(`Refusing home directory as output directory: ${resolvedOut}`);
+  }
+
+  if (isSameOrAncestorPath(resolvedOut, resolvedRepo)) {
+    throw new Error(
+      `Refusing output directory "${trimmed}" (${resolvedOut}): must not be the repository root or its ancestor`,
+    );
+  }
+
+  if (isSameOrAncestorPath(resolvedSite, resolvedRepo)) {
+    throw new Error(
+      `Refusing output directory "${trimmed}": site directory (${resolvedSite}) overlaps repository root`,
+    );
+  }
+
+  return {
+    outDir: path.resolve(trimmed),
+    siteDir: path.join(path.resolve(trimmed), APP_OUTPUT_SUBDIR),
+  };
+}
+
+export function parseArgs(argv, repoRoot = REPO_ROOT) {
+  let rawOut = null;
   let showHelp = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -44,22 +136,114 @@ export function parseArgs(argv) {
     } else if (arg === "--out" || arg === "-o") {
       const next = argv[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error(`Missing directory value after ${arg}`);
+        throw new Error(`Missing or invalid directory value after ${arg}`);
       }
-      outDir = path.resolve(next);
+      rawOut = next;
       i += 1;
     } else if (arg.startsWith("--out=")) {
       const value = arg.slice("--out=".length);
-      if (!value) {
-        throw new Error("Missing directory value in --out=<dir>");
+      if (!value || value.trim().startsWith("-")) {
+        throw new Error(
+          `Missing or invalid directory value in --out=${value}`,
+        );
       }
-      outDir = path.resolve(value);
+      rawOut = value;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
 
-  return { outDir, showHelp };
+  if (showHelp) {
+    return {
+      outDir: path.join(repoRoot, "dist"),
+      showHelp: true,
+    };
+  }
+
+  const effectiveOut = rawOut ?? path.join(repoRoot, "dist");
+  const { outDir } = validateOutDir(effectiveOut, repoRoot);
+  return { outDir, showHelp: false };
+}
+
+/**
+ * Determine whether an existing directory is safe to replace with a fresh koe Web build.
+ * Only empty directories or previously generated koe builds (`index.html` containing
+ * `#nsh-app` with `id === "dev.eruoo.koe"`) are eligible.
+ *
+ * @param {string} siteDir
+ * @returns {{ safe: boolean; reason?: string }}
+ */
+export function checkTargetSiteDirSafety(siteDir) {
+  let stat;
+  try {
+    stat = fs.lstatSync(siteDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { safe: true };
+    }
+    throw err;
+  }
+
+  if (stat.isSymbolicLink()) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite symlink at target site directory: ${siteDir}`,
+    };
+  }
+  if (!stat.isDirectory()) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite non-directory at target site directory: ${siteDir}`,
+    };
+  }
+
+  const entries = fs.readdirSync(siteDir);
+  if (entries.length === 0) {
+    return { safe: true };
+  }
+
+  const indexPath = path.join(siteDir, "index.html");
+  if (!fs.existsSync(indexPath)) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite non-empty unmanaged directory (missing koe index.html): ${siteDir}`,
+    };
+  }
+
+  let html;
+  try {
+    html = fs.readFileSync(indexPath, "utf8");
+  } catch {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite unreadable target directory: ${siteDir}`,
+    };
+  }
+
+  const match =
+    /<script\s+type=["']application\/json["']\s+id=["']nsh-app["']\s*>([\s\S]*?)<\/script>/i.exec(
+      html,
+    );
+  if (!match) {
+    return {
+      safe: false,
+      reason: `Refusing to overwrite unmanaged directory (index.html lacks #nsh-app): ${siteDir}`,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(match[1]);
+    if (parsed && typeof parsed === "object" && parsed.id === KOE_APP_ID) {
+      return { safe: true };
+    }
+  } catch {
+    // Fall through to unmanaged rejection.
+  }
+
+  return {
+    safe: false,
+    reason: `Refusing to overwrite directory whose index.html does not belong to ${KOE_APP_ID}: ${siteDir}`,
+  };
 }
 
 function replaceOrInsertHeadTag(html, regex, replacement) {
@@ -165,8 +349,22 @@ function syncCompressedVariants(filePath, contentBuffer) {
   }
 }
 
+function moveOrCopyDir(srcDir, destDir) {
+  try {
+    fs.renameSync(srcDir, destDir);
+  } catch (err) {
+    if (err && err.code === "EXDEV") {
+      fs.cpSync(srcDir, destDir, { recursive: true, force: false, errorOnExist: true });
+      fs.rmSync(srcDir, { recursive: true, force: true });
+      return;
+    }
+    throw err;
+  }
+}
+
 /**
- * Run `nsh package --target web` and assemble the Cloudflare Pages site in `<outDir>/koe/`.
+ * Run `nsh package --target web` inside an isolated temp staging directory and
+ * safely publish the assembled Cloudflare Pages site into `<outDir>/koe/`.
  *
  * @param {{ outDir?: string; repoRoot?: string; quiet?: boolean }} [options]
  */
@@ -174,10 +372,18 @@ export function buildWeb(options = {}) {
   const repoRoot = options.repoRoot
     ? path.resolve(options.repoRoot)
     : REPO_ROOT;
-  const outDir = options.outDir
-    ? path.resolve(options.outDir)
-    : path.join(repoRoot, "dist");
-  const siteDir = path.join(outDir, APP_OUTPUT_SUBDIR);
+  const requestedOut =
+    options.outDir !== undefined
+      ? options.outDir
+      : path.join(repoRoot, "dist");
+
+  const { outDir, siteDir } = validateOutDir(requestedOut, repoRoot);
+
+  // Fast-fail before invoking nsh if target siteDir is an unmanaged directory.
+  const preCheck = checkTargetSiteDirSafety(siteDir);
+  if (!preCheck.safe) {
+    throw new Error(preCheck.reason);
+  }
 
   const webDir = path.join(repoRoot, "web");
   const headersSrc = path.join(webDir, "_headers");
@@ -194,76 +400,121 @@ export function buildWeb(options = {}) {
   const manifestText = fs.readFileSync(manifestSrc, "utf8");
   JSON.parse(manifestText);
 
-  // Clean previous siteDir so stale hashed files never accumulate.
-  fs.rmSync(siteDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  // Build in an isolated temporary directory so failures never touch target outDir/siteDir.
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-stage-"));
+  const stagedSiteDir = path.join(stagingRoot, APP_OUTPUT_SUBDIR);
 
-  const nshBin = resolveNshBinary();
-  const result = spawnSync(
-    nshBin,
-    ["package", "--target", "web", "--out", outDir],
-    {
-      cwd: repoRoot,
-      env: buildRuntimeEnv(),
-      encoding: "utf8",
-      stdio: options.quiet ? "pipe" : "inherit",
-    },
-  );
-
-  if (result.error) {
-    throw new Error(`Failed to execute ${nshBin}: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
-    throw new Error(
-      `nsh package --target web failed with exit code ${result.status}${stderr ? `\n${stderr}` : ""}`,
+  try {
+    const nshBin = resolveNshBinary();
+    const result = spawnSync(
+      nshBin,
+      ["package", "--target", "web", "--out", stagingRoot],
+      {
+        cwd: repoRoot,
+        env: buildRuntimeEnv(),
+        encoding: "utf8",
+        stdio: options.quiet ? "pipe" : "inherit",
+      },
     );
-  }
 
-  const indexPath = path.join(siteDir, "index.html");
-  if (!fs.existsSync(indexPath)) {
-    throw new Error(`Expected NSH web entrypoint not found: ${indexPath}`);
-  }
+    if (result.error) {
+      throw new Error(`Failed to execute ${nshBin}: ${result.error.message}`);
+    }
+    if (result.status !== 0) {
+      const stderr =
+        typeof result.stderr === "string" ? result.stderr.trim() : "";
+      throw new Error(
+        `nsh package --target web failed with exit code ${result.status}${stderr ? `\n${stderr}` : ""}`,
+      );
+    }
 
-  const rawHtml = fs.readFileSync(indexPath, "utf8");
-  const appJsonMatch =
-    /<script\s+type=["']application\/json["']\s+id=["']nsh-app["']\s*>([\s\S]*?)<\/script>/i.exec(
-      rawHtml,
+    const stagedIndexPath = path.join(stagedSiteDir, "index.html");
+    if (!fs.existsSync(stagedIndexPath)) {
+      throw new Error(
+        `Expected NSH web entrypoint not found: ${stagedIndexPath}`,
+      );
+    }
+
+    const rawHtml = fs.readFileSync(stagedIndexPath, "utf8");
+    const appJsonMatch =
+      /<script\s+type=["']application\/json["']\s+id=["']nsh-app["']\s*>([\s\S]*?)<\/script>/i.exec(
+        rawHtml,
+      );
+    if (!appJsonMatch) {
+      throw new Error("Generated index.html is missing #nsh-app JSON payload");
+    }
+    const appConfig = JSON.parse(appJsonMatch[1]);
+    if (
+      !appConfig ||
+      typeof appConfig !== "object" ||
+      typeof appConfig.host !== "string" ||
+      !appConfig.host.trim()
+    ) {
+      throw new Error(
+        'Generated #nsh-app payload has no "host" module; check nsh.json web.host',
+      );
+    }
+    const stagedHostPath = path.resolve(stagedSiteDir, appConfig.host);
+    if (!fs.existsSync(stagedHostPath)) {
+      throw new Error(
+        `Referenced NSH web.host bundle is missing: ${appConfig.host}`,
+      );
+    }
+
+    // Enhance staged index.html and keep precompressed .gz/.br files in sync.
+    const enhancedHtml = enhanceIndexHtml(rawHtml);
+    fs.writeFileSync(stagedIndexPath, enhancedHtml, "utf8");
+    syncCompressedVariants(stagedIndexPath, Buffer.from(enhancedHtml, "utf8"));
+
+    // Assemble manifest.webmanifest and Cloudflare Pages _headers inside staging dir.
+    fs.writeFileSync(
+      path.join(stagedSiteDir, "manifest.webmanifest"),
+      manifestText,
+      "utf8",
     );
-  if (!appJsonMatch) {
-    throw new Error("Generated index.html is missing #nsh-app JSON payload");
-  }
-  const appConfig = JSON.parse(appJsonMatch[1]);
-  if (typeof appConfig.host !== "string" || !appConfig.host.trim()) {
-    throw new Error(
-      'Generated #nsh-app payload has no "host" module; check nsh.json web.host',
-    );
-  }
-  const hostPath = path.resolve(siteDir, appConfig.host);
-  if (!fs.existsSync(hostPath)) {
-    throw new Error(
-      `Referenced NSH web.host bundle is missing: ${appConfig.host}`,
-    );
-  }
+    fs.copyFileSync(headersSrc, path.join(stagedSiteDir, "_headers"));
 
-  // Enhance index.html and keep precompressed .gz/.br files in sync.
-  const enhancedHtml = enhanceIndexHtml(rawHtml);
-  fs.writeFileSync(indexPath, enhancedHtml, "utf8");
-  syncCompressedVariants(indexPath, Buffer.from(enhancedHtml, "utf8"));
+    // Re-verify target directory safety immediately before swap.
+    const swapCheck = checkTargetSiteDirSafety(siteDir);
+    if (!swapCheck.safe) {
+      throw new Error(swapCheck.reason);
+    }
 
-  // Assemble manifest.webmanifest and Cloudflare Pages _headers.
-  fs.writeFileSync(
-    path.join(siteDir, "manifest.webmanifest"),
-    manifestText,
-    "utf8",
-  );
-  fs.copyFileSync(headersSrc, path.join(siteDir, "_headers"));
+    fs.mkdirSync(outDir, { recursive: true });
 
-  return {
-    outDir,
-    siteDir,
-    hostModule: appConfig.host,
-  };
+    const nonce = crypto.randomBytes(6).toString("hex");
+    const backupDir = path.join(outDir, `.koe-web-backup-${nonce}`);
+    const hadExisting = fs.existsSync(siteDir);
+
+    if (hadExisting) {
+      fs.renameSync(siteDir, backupDir);
+    }
+
+    try {
+      moveOrCopyDir(stagedSiteDir, siteDir);
+    } catch (swapErr) {
+      if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(siteDir)) {
+        try {
+          fs.renameSync(backupDir, siteDir);
+        } catch {
+          // Preserve original error.
+        }
+      }
+      throw swapErr;
+    }
+
+    if (hadExisting && fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+
+    return {
+      outDir,
+      siteDir,
+      hostModule: appConfig.host,
+    };
+  } finally {
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
 }
 
 function main() {
