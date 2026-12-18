@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "nsh build",
+    "build:web": "node scripts/web/build-web.mjs",
+    "verify:web": "node scripts/web/verify-web.mjs",
     "check": "nsh check --tsc ./node_modules/.bin/tsc",
     "check:ts7": "nsh check",
     "typecheck": "tsc --noEmit",
