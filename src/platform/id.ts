@@ -29,35 +29,62 @@ export interface DeviceIdResult {
   readonly quotaError?: StorageQuotaError;
 }
 
+const inflightDeviceIdByStorage = new WeakMap<
+  KoeStorage,
+  Promise<DeviceIdResult>
+>();
+
 /**
  * Loads the persisted device ID from `meta`, or generates a ULID-backed ID
  * (`dev_<ULID>`) and persists it back to `meta` without overwriting existing fields.
+ *
+ * Concurrent callers sharing the same `KoeStorage` instance share one serialized
+ * initialization promise so the first cold-start race never produces two IDs.
  */
-export async function getOrCreateDeviceId(
+export function getOrCreateDeviceId(
   storage: KoeStorage,
   options: UlidFactoryOptions = {},
 ): Promise<DeviceIdResult> {
-  const meta = await storage.readMeta();
-  if (typeof meta.device_id === "string" && meta.device_id.trim().length > 0) {
-    return { deviceId: meta.device_id, persisted: true };
+  const existingPromise = inflightDeviceIdByStorage.get(storage);
+  if (existingPromise !== undefined) {
+    return existingPromise;
   }
 
-  const nextId = createEventIdFactory(options);
-  const deviceId = `${DEVICE_ID_PREFIX}${nextId()}`;
-  const write = await storage.writeMeta({
-    ...meta,
-    device_id: deviceId,
-  });
+  const initPromise = storage
+    .withMetaLock(async (): Promise<DeviceIdResult> => {
+      const meta = await storage.readMeta();
+      if (
+        typeof meta.device_id === "string" &&
+        meta.device_id.trim().length > 0
+      ) {
+        return { deviceId: meta.device_id, persisted: true };
+      }
 
-  if (!write.ok) {
-    return {
-      deviceId,
-      persisted: false,
-      quotaError: write.error,
-    };
-  }
+      const nextId = createEventIdFactory(options);
+      const deviceId = `${DEVICE_ID_PREFIX}${nextId()}`;
+      const write = await storage.writeMeta({
+        ...meta,
+        device_id: deviceId,
+      });
 
-  return { deviceId, persisted: true };
+      if (!write.ok) {
+        return {
+          deviceId,
+          persisted: false,
+          quotaError: write.error,
+        };
+      }
+
+      return { deviceId, persisted: true };
+    })
+    .finally(() => {
+      if (inflightDeviceIdByStorage.get(storage) === initPromise) {
+        inflightDeviceIdByStorage.delete(storage);
+      }
+    });
+
+  inflightDeviceIdByStorage.set(storage, initPromise);
+  return initPromise;
 }
 
 export type ReviewEventInput =

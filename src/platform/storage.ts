@@ -240,10 +240,40 @@ export class KoeStorage {
   private readonly backend: StorageBackend;
   private readonly onQuotaExceeded?: (error: StorageQuotaError) => void;
   private lastQuotaErrorValue: StorageQuotaError | null = null;
+  private metaLockTail: Promise<void> = Promise.resolve();
+  private outboxLockTail: Promise<void> = Promise.resolve();
 
   constructor(options: KoeStorageOptions = {}) {
     this.backend = options.backend ?? Storage;
     this.onQuotaExceeded = options.onQuotaExceeded;
+  }
+
+  /**
+   * Serializes read-modify-write operations on `meta` for this storage instance.
+   */
+  withMetaLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.metaLockTail;
+    let release!: () => void;
+    this.metaLockTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return previous.then(fn).finally(() => {
+      release();
+    });
+  }
+
+  /**
+   * Serializes read-modify-write operations on `outbox` for this storage instance.
+   */
+  withOutboxLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.outboxLockTail;
+    let release!: () => void;
+    this.outboxLockTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return previous.then(fn).finally(() => {
+      release();
+    });
   }
 
   get lastQuotaError(): StorageQuotaError | null {

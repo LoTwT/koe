@@ -17,7 +17,7 @@ import {
   STORAGE_BUDGET_BYTES,
   STORAGE_HARD_LIMIT_BYTES,
   STORAGE_WARNING_BYTES,
-  validateAllowedUrl,
+  validateSyncApiUrl,
   VoicePlayer,
   type AppSettings,
   type StorageUsage,
@@ -171,7 +171,7 @@ export class ShellStore {
 
     let litCount = 0;
     for (const snap of jaSnapshots) {
-      if (snap.channel === "ja" && snap.state.status === "lit") {
+      if (snap.channel === "ja" && snap.state?.status === "lit") {
         litCount += 1;
       }
     }
@@ -179,7 +179,7 @@ export class ShellStore {
 
     let vocabCount = 0;
     for (const snap of enSnapshots) {
-      if (snap.channel === "en" && !snap.state.archived) {
+      if (snap.channel === "en" && snap.state && !snap.state.archived) {
         vocabCount += 1;
       }
     }
@@ -231,10 +231,14 @@ export class ShellStore {
   async saveSyncConfig(apiUrl: string, token: string): Promise<boolean> {
     const trimmedUrl = apiUrl.trim();
     const trimmedToken = token.trim();
-    const check = validateAllowedUrl(trimmedUrl);
+    const check = validateSyncApiUrl(trimmedUrl, {
+      allowLocalDevOrigins: this.networkClient.allowLocalDevOrigins,
+    });
     if (!check.ok) {
       this.configMessage.set(
-        "同步节点仅允许 https://koe-api.eruoo.dev 或 https://koe-cdn.eruoo.dev",
+        this.networkClient.allowLocalDevOrigins
+          ? "同步节点仅允许 https://koe-api.eruoo.dev 或本地开发地址（http://127.0.0.1:<port> / http://localhost:<port>）"
+          : "同步节点仅允许 https://koe-api.eruoo.dev",
       );
       return false;
     }

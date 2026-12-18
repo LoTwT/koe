@@ -70,7 +70,11 @@ export interface VoicePlayerOptions {
 }
 
 function validateRate(rate: number): number {
-  if (!Number.isFinite(rate) || rate < MIN_PLAYBACK_RATE || rate > MAX_PLAYBACK_RATE) {
+  if (
+    !Number.isFinite(rate) ||
+    rate < MIN_PLAYBACK_RATE ||
+    rate > MAX_PLAYBACK_RATE
+  ) {
     throw new RangeError(
       `VoicePlayer rate must be between ${MIN_PLAYBACK_RATE} and ${MAX_PLAYBACK_RATE}, got ${rate}`,
     );
@@ -108,7 +112,10 @@ export class VoicePlayer {
   private activePlayer: AudioPlayerLike | null = null;
   private activePlayerDisposed = false;
   private activeUnsubs: Array<() => void> = [];
-  private generation = 0;
+  /** Incremented whenever the underlying AudioPlayer instance changes or is disposed. */
+  private instanceGeneration = 0;
+  /** Incremented on every play/pause/stop transition to invalidate stale async play() promises. */
+  private playOpSeq = 0;
 
   private currentSrc: string | null = null;
   private currentState: AudioPlayerState = "idle";
@@ -235,7 +242,9 @@ export class VoicePlayer {
 
     if (canReuse && this.activePlayer !== null) {
       const player = this.activePlayer;
-      const gen = this.generation;
+      const instanceGen = this.instanceGeneration;
+      const opSeq = ++this.playOpSeq;
+
       player.rate = nextRate;
       player.volume = nextVolume;
       if (options.loop !== undefined) {
@@ -252,18 +261,14 @@ export class VoicePlayer {
       }
       this.currentState = "loading";
       this.emitState();
-      await player.play();
-      if (this.generation !== gen || this.activePlayer !== player) {
-        return;
-      }
-      this.currentState = "playing";
-      this.emitState();
+      await this.executePlay(player, src, instanceGen, opSeq);
       return;
     }
 
     // Strict mutual exclusion: always dispose previous player before opening a new one.
     this.disposeActivePlayer();
-    const gen = ++this.generation;
+    const instanceGen = ++this.instanceGeneration;
+    const opSeq = ++this.playOpSeq;
 
     const player = this.createPlayer(src, {
       rate: nextRate,
@@ -279,7 +284,7 @@ export class VoicePlayer {
     this.isBuffering = false;
     this.currentState = "loading";
 
-    this.attachPlayerListeners(player, src, gen);
+    this.attachPlayerListeners(player, src, instanceGen);
 
     if (startAt !== undefined && startAt > 0) {
       player.seek(startAt);
@@ -288,19 +293,51 @@ export class VoicePlayer {
     this.emitState();
     this.emitProgress();
 
+    await this.executePlay(player, src, instanceGen, opSeq);
+  }
+
+  private async executePlay(
+    player: AudioPlayerLike,
+    src: string,
+    instanceGen: number,
+    opSeq: number,
+  ): Promise<void> {
     try {
       await player.play();
-      if (this.generation !== gen || this.activePlayer !== player) {
+      if (
+        this.playOpSeq !== opSeq ||
+        this.instanceGeneration !== instanceGen ||
+        this.activePlayer !== player
+      ) {
+        // If pause() arrived while player.play() was still in flight on the same
+        // instance, re-assert pause on the underlying player and preserve "paused".
+        if (
+          this.instanceGeneration === instanceGen &&
+          this.activePlayer === player &&
+          !this.activePlayerDisposed &&
+          this.currentState === "paused"
+        ) {
+          try {
+            player.pause();
+          } catch {
+            // Ignore pause failures when settling a superseded play().
+          }
+        }
         return;
       }
       this.currentState = "playing";
       this.emitState();
     } catch (err) {
-      if (this.generation !== gen) {
+      if (
+        this.playOpSeq !== opSeq ||
+        this.instanceGeneration !== instanceGen ||
+        this.activePlayer !== player
+      ) {
         return;
       }
       const info = toAudioErrorInfo(err);
       this.lastErrorInfo = info;
+      this.isBuffering = false;
       this.currentState = "idle";
       this.emitState();
       this.emitError(info, src);
@@ -309,6 +346,7 @@ export class VoicePlayer {
   }
 
   pause(): void {
+    this.playOpSeq += 1;
     if (this.activePlayer === null || this.activePlayerDisposed) {
       return;
     }
@@ -349,7 +387,8 @@ export class VoicePlayer {
   }
 
   stop(): void {
-    this.generation += 1;
+    this.playOpSeq += 1;
+    this.instanceGeneration += 1;
     this.disposeActivePlayer();
     this.currentSrc = null;
     this.currentState = "idle";
@@ -371,13 +410,13 @@ export class VoicePlayer {
   private attachPlayerListeners(
     player: AudioPlayerLike,
     src: string,
-    gen: number,
+    instanceGen: number,
   ): void {
     const unsubs: Array<() => void> = [];
 
     unsubs.push(
       player.on("load", (load) => {
-        if (this.generation !== gen) {
+        if (this.instanceGeneration !== instanceGen) {
           return;
         }
         this.durationSec = load.duration;
@@ -388,7 +427,7 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("progress", (progress) => {
-        if (this.generation !== gen) {
+        if (this.instanceGeneration !== instanceGen) {
           return;
         }
         this.currentTimeSec = progress.currentTime;
@@ -402,7 +441,7 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("buffer", (buffer) => {
-        if (this.generation !== gen) {
+        if (this.instanceGeneration !== instanceGen) {
           return;
         }
         this.isBuffering = buffer.buffering;
@@ -412,7 +451,7 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("end", () => {
-        if (this.generation !== gen) {
+        if (this.instanceGeneration !== instanceGen) {
           return;
         }
         this.currentState = "ended";
@@ -430,7 +469,7 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("error", (error) => {
-        if (this.generation !== gen) {
+        if (this.instanceGeneration !== instanceGen) {
           return;
         }
         this.lastErrorInfo = error;

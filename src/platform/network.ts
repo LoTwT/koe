@@ -3,17 +3,37 @@ import { network } from "nsh";
 export const DEFAULT_API_BASE_URL = "https://koe-api.eruoo.dev";
 export const DEFAULT_CDN_BASE_URL = "https://koe-cdn.eruoo.dev";
 
+export const ALLOWED_SYNC_API_HOSTS = ["koe-api.eruoo.dev"] as const;
+export const ALLOWED_CDN_HOSTS = ["koe-cdn.eruoo.dev"] as const;
 export const ALLOWED_NETWORK_HOSTS = [
   "koe-api.eruoo.dev",
   "koe-cdn.eruoo.dev",
 ] as const;
 
+const ALLOWED_SYNC_API_HOST_SET = new Set<string>(ALLOWED_SYNC_API_HOSTS);
+const ALLOWED_CDN_HOST_SET = new Set<string>(ALLOWED_CDN_HOSTS);
 const ALLOWED_HOST_SET = new Set<string>(ALLOWED_NETWORK_HOSTS);
+const LOCAL_DEV_HOST_SET = new Set<string>(["127.0.0.1", "localhost"]);
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
 
+export type UrlTargetKind = "any" | "sync_api" | "cdn";
+
+export interface UrlValidationOptions {
+  /**
+   * Explicitly opt in to `http://127.0.0.1:<port>` and `http://localhost:<port>`
+   * for local development/testing. Disabled (`false`) by default.
+   */
+  readonly allowLocalDevOrigins?: boolean;
+  /**
+   * Restrict host validation to a specific role (`sync_api` vs public read-only `cdn`).
+   */
+  readonly target?: UrlTargetKind;
+}
+
 export type NetworkErrorKind =
   | "disallowed_host"
+  | "disallowed_credentials"
   | "offline"
   | "timeout"
   | "aborted"
@@ -58,6 +78,7 @@ export type FetchLike = (
 export interface NetworkClientOptions {
   readonly apiBaseUrl?: string;
   readonly cdnBaseUrl?: string;
+  readonly allowLocalDevOrigins?: boolean;
   readonly fetchFn?: FetchLike;
   readonly isOnline?: () => boolean;
   readonly defaultTimeoutMs?: number;
@@ -71,12 +92,15 @@ export interface JsonRequestOptions {
   readonly body?: unknown;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly target?: UrlTargetKind;
 }
 
 export interface UrlValidationResult {
   readonly ok: true;
   readonly normalizedUrl: string;
   readonly host: string;
+  readonly isLocalDev: boolean;
+  readonly isPublicCdn: boolean;
 }
 
 export interface UrlValidationFailure {
@@ -84,9 +108,21 @@ export interface UrlValidationFailure {
   readonly reason: string;
 }
 
+function isValidExplicitPort(portStr: string): boolean {
+  if (!/^\d+$/.test(portStr)) {
+    return false;
+  }
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function validateAllowedUrl(
   rawUrl: string,
+  options: UrlValidationOptions = {},
 ): UrlValidationResult | UrlValidationFailure {
+  const allowLocalDevOrigins = options.allowLocalDevOrigins === true;
+  const target: UrlTargetKind = options.target ?? "any";
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -94,18 +130,47 @@ export function validateAllowedUrl(
     return { ok: false, reason: `Malformed URL: ${rawUrl}` };
   }
 
-  if (parsed.protocol !== "https:") {
+  if (parsed.username !== "" || parsed.password !== "") {
     return {
       ok: false,
-      reason: `Only HTTPS is permitted for koe network requests (got ${parsed.protocol})`,
+      reason: "Embedded URL credentials are not permitted",
     };
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (!ALLOWED_HOST_SET.has(host)) {
+
+  if (parsed.protocol === "http:") {
+    if (!allowLocalDevOrigins) {
+      return {
+        ok: false,
+        reason: `Only HTTPS is permitted for koe network requests (got ${parsed.protocol})`,
+      };
+    }
+    if (!LOCAL_DEV_HOST_SET.has(host)) {
+      return {
+        ok: false,
+        reason: `HTTP local dev origin only permits 127.0.0.1 or localhost (got "${host}")`,
+      };
+    }
+    if (!isValidExplicitPort(parsed.port)) {
+      return {
+        ok: false,
+        reason: `Local dev origin http://${host} must specify an explicit port (1-65535)`,
+      };
+    }
+    return {
+      ok: true,
+      normalizedUrl: parsed.toString(),
+      host,
+      isLocalDev: true,
+      isPublicCdn: false,
+    };
+  }
+
+  if (parsed.protocol !== "https:") {
     return {
       ok: false,
-      reason: `Host "${host}" is not allowed; permitted hosts: ${ALLOWED_NETWORK_HOSTS.join(", ")}`,
+      reason: `Only HTTPS is permitted for koe network requests (got ${parsed.protocol})`,
     };
   }
 
@@ -116,15 +181,51 @@ export function validateAllowedUrl(
     };
   }
 
+  if (target === "sync_api") {
+    if (!ALLOWED_SYNC_API_HOST_SET.has(host)) {
+      return {
+        ok: false,
+        reason: `Sync API host "${host}" is not allowed; permitted hosts: ${ALLOWED_SYNC_API_HOSTS.join(", ")}`,
+      };
+    }
+  } else if (target === "cdn") {
+    if (!ALLOWED_CDN_HOST_SET.has(host)) {
+      return {
+        ok: false,
+        reason: `CDN host "${host}" is not allowed; permitted hosts: ${ALLOWED_CDN_HOSTS.join(", ")}`,
+      };
+    }
+  } else if (!ALLOWED_HOST_SET.has(host)) {
+    return {
+      ok: false,
+      reason: `Host "${host}" is not allowed; permitted hosts: ${ALLOWED_NETWORK_HOSTS.join(", ")}`,
+    };
+  }
+
   return {
     ok: true,
     normalizedUrl: parsed.toString(),
     host,
+    isLocalDev: false,
+    isPublicCdn: ALLOWED_CDN_HOST_SET.has(host),
   };
 }
 
-export function assertAllowedUrl(rawUrl: string): string {
-  const result = validateAllowedUrl(rawUrl);
+export function validateSyncApiUrl(
+  rawUrl: string,
+  options: Pick<UrlValidationOptions, "allowLocalDevOrigins"> = {},
+): UrlValidationResult | UrlValidationFailure {
+  return validateAllowedUrl(rawUrl, {
+    allowLocalDevOrigins: options.allowLocalDevOrigins,
+    target: "sync_api",
+  });
+}
+
+export function assertAllowedUrl(
+  rawUrl: string,
+  options: UrlValidationOptions = {},
+): string {
+  const result = validateAllowedUrl(rawUrl, options);
   if (!result.ok) {
     throw new NetworkError({
       kind: "disallowed_host",
@@ -134,6 +235,16 @@ export function assertAllowedUrl(rawUrl: string): string {
     });
   }
   return result.normalizedUrl;
+}
+
+export function assertSyncApiUrl(
+  rawUrl: string,
+  options: Pick<UrlValidationOptions, "allowLocalDevOrigins"> = {},
+): string {
+  return assertAllowedUrl(rawUrl, {
+    allowLocalDevOrigins: options.allowLocalDevOrigins,
+    target: "sync_api",
+  });
 }
 
 export function joinEndpointUrl(baseUrl: string, path: string): string {
@@ -177,9 +288,24 @@ function isOfflineLikeMessage(err: unknown): boolean {
   );
 }
 
+function hasAuthorizationHeader(
+  headers: Record<string, string> | undefined,
+): boolean {
+  if (!headers) {
+    return false;
+  }
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === "authorization" && headers[key].trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class KoeNetworkClient {
   private readonly apiBaseUrl: string;
   private readonly cdnBaseUrl: string;
+  readonly allowLocalDevOrigins: boolean;
   private readonly fetchFn: FetchLike;
   private readonly checkOnline: () => boolean;
   private readonly defaultTimeoutMs: number;
@@ -187,6 +313,7 @@ export class KoeNetworkClient {
   constructor(options: NetworkClientOptions = {}) {
     this.apiBaseUrl = options.apiBaseUrl ?? DEFAULT_API_BASE_URL;
     this.cdnBaseUrl = options.cdnBaseUrl ?? DEFAULT_CDN_BASE_URL;
+    this.allowLocalDevOrigins = options.allowLocalDevOrigins === true;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.checkOnline = options.isOnline ?? defaultIsOnline;
     this.defaultTimeoutMs =
@@ -195,12 +322,17 @@ export class KoeNetworkClient {
 
   resolveApiUrl(path: string, overrideBaseUrl?: string): string {
     const candidate = joinEndpointUrl(overrideBaseUrl ?? this.apiBaseUrl, path);
-    return assertAllowedUrl(candidate);
+    return assertSyncApiUrl(candidate, {
+      allowLocalDevOrigins: this.allowLocalDevOrigins,
+    });
   }
 
   resolveCdnUrl(path: string, overrideBaseUrl?: string): string {
     const candidate = joinEndpointUrl(overrideBaseUrl ?? this.cdnBaseUrl, path);
-    return assertAllowedUrl(candidate);
+    return assertAllowedUrl(candidate, {
+      allowLocalDevOrigins: this.allowLocalDevOrigins,
+      target: "cdn",
+    });
   }
 
   isOnline(): boolean {
@@ -208,7 +340,34 @@ export class KoeNetworkClient {
   }
 
   async requestJson<T>(options: JsonRequestOptions): Promise<T> {
-    const url = assertAllowedUrl(options.url);
+    const validated = validateAllowedUrl(options.url, {
+      allowLocalDevOrigins: this.allowLocalDevOrigins,
+      target: options.target ?? "any",
+    });
+    if (!validated.ok) {
+      throw new NetworkError({
+        kind: "disallowed_host",
+        message: validated.reason,
+        url: options.url,
+        retryable: false,
+      });
+    }
+
+    const url = validated.normalizedUrl;
+    const trimmedToken = options.token?.trim() ?? "";
+
+    // Public read-only CDN origins must NEVER receive Authorization / Bearer credentials.
+    if (
+      validated.isPublicCdn &&
+      (trimmedToken.length > 0 || hasAuthorizationHeader(options.headers))
+    ) {
+      throw new NetworkError({
+        kind: "disallowed_credentials",
+        message: `Refusing to attach Authorization credentials to public CDN host "${validated.host}"`,
+        url,
+        retryable: false,
+      });
+    }
 
     if (!this.checkOnline()) {
       throw new NetworkError({
@@ -226,29 +385,49 @@ export class KoeNetworkClient {
       );
     }
 
+    if (options.signal?.aborted) {
+      throw new NetworkError({
+        kind: "aborted",
+        message: "Request aborted before dispatch",
+        url,
+        retryable: false,
+        cause: options.signal.reason,
+      });
+    }
+
     const controller = new AbortController();
     let timedOut = false;
+    let rejectOnAbort!: (error: Error) => void;
+    const abortRacePromise = new Promise<never>((_resolve, reject) => {
+      rejectOnAbort = reject;
+    });
+    // Suppress potential unhandled-rejection warnings if abort occurs after settling.
+    abortRacePromise.catch(() => {});
+
+    const fireAbort = (reason?: unknown) => {
+      if (!controller.signal.aborted) {
+        controller.abort(reason);
+      }
+      const err = new Error(
+        timedOut
+          ? `Request timed out after ${timeoutMs}ms`
+          : "Request was aborted",
+      );
+      err.name = "AbortError";
+      rejectOnAbort(err);
+    };
 
     const onExternalAbort = () => {
-      controller.abort(options.signal?.reason);
+      fireAbort(options.signal?.reason);
     };
 
     if (options.signal) {
-      if (options.signal.aborted) {
-        throw new NetworkError({
-          kind: "aborted",
-          message: "Request aborted before dispatch",
-          url,
-          retryable: false,
-          cause: options.signal.reason,
-        });
-      }
       options.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
     const timeoutId = setTimeout(() => {
       timedOut = true;
-      controller.abort();
+      fireAbort();
     }, timeoutMs);
 
     const headers: Record<string, string> = {
@@ -256,7 +435,6 @@ export class KoeNetworkClient {
       ...(options.headers ?? {}),
     };
 
-    const trimmedToken = options.token?.trim() ?? "";
     if (trimmedToken.length > 0) {
       headers.Authorization = `Bearer ${trimmedToken}`;
     }
@@ -267,16 +445,62 @@ export class KoeNetworkClient {
       serializedBody = JSON.stringify(options.body);
     }
 
-    let response: Response;
+    let response: Response | null = null;
+    let phase: "fetch" | "body" = "fetch";
+
     try {
-      response = await this.fetchFn(url, {
+      // Single timeout & abort lifecycle spanning dispatch, status check, and body read.
+      const fetchPromise = this.fetchFn(url, {
         method: options.method ?? "GET",
         headers,
         body: serializedBody,
         signal: controller.signal,
       });
+      // Prevent late unhandled rejections if abortRacePromise settles first.
+      fetchPromise.catch(() => {});
+      response = await Promise.race([fetchPromise, abortRacePromise]);
+
+      if (!response.ok) {
+        const status = response.status;
+        if (status === 401 || status === 403) {
+          throw new NetworkError({
+            kind: "unauthorized",
+            message: `Authorization rejected with HTTP ${status}`,
+            url,
+            status,
+            retryable: false,
+          });
+        }
+        if (status >= 500) {
+          throw new NetworkError({
+            kind: "server_error",
+            message: `Server error HTTP ${status}`,
+            url,
+            status,
+            retryable: true,
+          });
+        }
+        throw new NetworkError({
+          kind: "client_error",
+          message: `Client error HTTP ${status}`,
+          url,
+          status,
+          retryable: status === 408 || status === 429,
+        });
+      }
+
+      phase = "body";
+      const jsonPromise = response.json();
+      jsonPromise.catch(() => {});
+      return (await Promise.race([jsonPromise, abortRacePromise])) as T;
     } catch (err) {
+      if (err instanceof NetworkError) {
+        throw err;
+      }
       if (timedOut) {
+        if (response?.body) {
+          void response.body.cancel().catch(() => {});
+        }
         throw new NetworkError({
           kind: "timeout",
           message: `Request timed out after ${timeoutMs}ms`,
@@ -286,10 +510,23 @@ export class KoeNetworkClient {
         });
       }
       if (options.signal?.aborted || isAbortLike(err)) {
+        if (response?.body) {
+          void response.body.cancel().catch(() => {});
+        }
         throw new NetworkError({
           kind: "aborted",
           message: "Request was aborted",
           url,
+          retryable: false,
+          cause: err,
+        });
+      }
+      if (phase === "body") {
+        throw new NetworkError({
+          kind: "invalid_response",
+          message: "Failed to parse JSON response body",
+          url,
+          status: response?.status,
           retryable: false,
           cause: err,
         });
@@ -315,48 +552,6 @@ export class KoeNetworkClient {
       if (options.signal) {
         options.signal.removeEventListener("abort", onExternalAbort);
       }
-    }
-
-    if (!response.ok) {
-      const status = response.status;
-      if (status === 401 || status === 403) {
-        throw new NetworkError({
-          kind: "unauthorized",
-          message: `Authorization rejected with HTTP ${status}`,
-          url,
-          status,
-          retryable: false,
-        });
-      }
-      if (status >= 500) {
-        throw new NetworkError({
-          kind: "server_error",
-          message: `Server error HTTP ${status}`,
-          url,
-          status,
-          retryable: true,
-        });
-      }
-      throw new NetworkError({
-        kind: "client_error",
-        message: `Client error HTTP ${status}`,
-        url,
-        status,
-        retryable: status === 408 || status === 429,
-      });
-    }
-
-    try {
-      return (await response.json()) as T;
-    } catch (err) {
-      throw new NetworkError({
-        kind: "invalid_response",
-        message: "Failed to parse JSON response body",
-        url,
-        status: response.status,
-        retryable: false,
-        cause: err,
-      });
     }
   }
 }

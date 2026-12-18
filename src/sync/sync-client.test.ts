@@ -363,3 +363,298 @@ test("SyncClient: quota exceeded on snapshot persist preserves outbox and cursor
   expect(loopRun.errorCode).toBe("ZERO_ACCEPTED");
   expect((await loopClient.getPendingEvents())).toHaveLength(1);
 });
+
+test("Regression R1: concurrent outbox enqueues and interleaved sync cleanup never lose events", async () => {
+  const base = createMemoryBackend();
+  const delayedBackend: StorageBackend = {
+    async getItem(key) {
+      await new Promise((r) => setTimeout(r, 4));
+      return base.getItem(key);
+    },
+    async setItem(key, value) {
+      await new Promise((r) => setTimeout(r, 4));
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: delayedBackend });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000005",
+    now: () => 1_700_000_000_000,
+  });
+
+  const evA = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:a",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+  const evB = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:i",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+  const evDuringCleanup = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:u",
+    kind: "ja_kana_listen",
+    payload: { source: "drill" },
+  });
+
+  let callNum = 0;
+  let clientRef: ReturnType<typeof createSyncClient> | null = null;
+
+  const client = createSyncClient({
+    storage,
+    maxBatchSize: 2,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async (_url, init) => {
+        callNum += 1;
+        const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+        if (callNum === 1) {
+          // Enqueue right as the response returns so cleanup & enqueue contend on the outbox lock.
+          setTimeout(() => {
+            void clientRef!.enqueueEvent(evDuringCleanup);
+          }, 0);
+        }
+        return Response.json({
+          accepted_event_ids: req.events.map((e) => e.event_id),
+          snapshots: [],
+          cursor: callNum * 10,
+          server_seq: callNum * 10,
+        } satisfies SyncResponse);
+      },
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+  clientRef = client;
+
+  // Concurrent enqueue of A and B -> both MUST be preserved.
+  const [resA, resB] = await Promise.all([
+    client.enqueueEvent(evA),
+    client.enqueueEvent(evB),
+  ]);
+  expect(resA.ok).toBe(true);
+  expect(resB.ok).toBe(true);
+
+  const pendingAfterConcurrent = await client.getPendingEvents();
+  expect(pendingAfterConcurrent.map((e) => e.event_id)).toEqual([
+    evA.event_id,
+    evB.event_id,
+  ]);
+
+  // Flush and wait for interleaved enqueue; all 3 events must be accounted for with zero loss.
+  await client.syncNow();
+  await new Promise((r) => setTimeout(r, 30));
+  const remaining = await client.getPendingEvents();
+  if (remaining.length > 0) {
+    expect(remaining.map((e) => e.event_id)).toEqual([evDuringCleanup.event_id]);
+    const secondRun = await client.syncNow();
+    expect(secondRun.ok).toBe(true);
+    expect(secondRun.acceptedCount).toBe(1);
+  }
+  expect(await client.getPendingEvents()).toHaveLength(0);
+});
+
+test("Regression R2: unexpected accepted_event_ids outside submitted batch fail protocol check without deleting unsent events", async () => {
+  const storage = createKoeStorage({ backend: createMemoryBackend() });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000006",
+    now: () => 1_700_000_000_000,
+  });
+
+  const ev1 = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:a",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+  const ev2 = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:i",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+
+  const client = createSyncClient({
+    storage,
+    maxBatchSize: 1, // Only ev1 is submitted in batch 1.
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () =>
+        Response.json({
+          // Buggy server claims ev2 (not in submitted batch) was accepted!
+          accepted_event_ids: [ev1.event_id, ev2.event_id],
+          snapshots: [makeJaSnapshot("ja:a", 5, 3)],
+          cursor: 5,
+          server_seq: 5,
+        } satisfies SyncResponse),
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+
+  await client.enqueueEvents([ev1, ev2]);
+  const run = await client.syncNow();
+
+  expect(run.ok).toBe(false);
+  expect(run.status).toBe("error");
+  expect(run.errorCode).toBe("PROTOCOL_UNEXPECTED_ACCEPTED_ID");
+  // Neither outbox, nor snapshots, nor cursor may be modified on protocol violation.
+  expect((await client.getPendingEvents()).map((e) => e.event_id)).toEqual([
+    ev1.event_id,
+    ev2.event_id,
+  ]);
+  expect(await storage.getSnapshot("ja:a")).toBeNull();
+  expect(client.getState().cursor).toBe(0);
+});
+
+test("Regression R3: malformed or incomplete snapshots fail validation before touching storage, outbox, or cursor", async () => {
+  const storage = createKoeStorage({ backend: createMemoryBackend() });
+  const existingSnap = makeJaSnapshot("ja:a", 2, 1);
+  await storage.putSnapshot(existingSnap);
+  await storage.writeMeta({
+    schema_version: 1,
+    device_id: "dev_01J00000000000000000000007",
+    sync_cursor: 2,
+    last_server_seq: 2,
+    last_synced_at: 1_700_000_000_000,
+  });
+
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000007",
+    now: () => 1_700_000_000_000,
+  });
+  const ev = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: "ja:a",
+    kind: "ja_kana_listen",
+    payload: { source: "chart" },
+  });
+
+  // Malformed JA snapshot missing `state` and `entity_type`.
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () =>
+        Response.json({
+          accepted_event_ids: [ev.event_id],
+          snapshots: [
+            {
+              channel: "ja",
+              entity_id: "ja:a",
+              last_seq: 4,
+              updated_at: 1_700_000_004_000,
+            },
+          ],
+          cursor: 4,
+          server_seq: 4,
+        }),
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+
+  await client.hydrate();
+  await client.enqueueEvent(ev);
+  const run = await client.syncNow();
+
+  expect(run.ok).toBe(false);
+  expect(run.status).toBe("error");
+  expect(run.errorCode).toBe("invalid_response");
+
+  // Original snapshot, outbox, and cursor MUST remain completely intact.
+  expect(await storage.getSnapshot("ja:a")).toEqual(existingSnap);
+  expect((await client.getPendingEvents())).toHaveLength(1);
+  expect(client.getState().cursor).toBe(2);
+  expect((await storage.readMeta()).sync_cursor).toBe(2);
+});
+
+test("Regression R8: SyncClient rejects CDN sync URL, freezes config per run, and cancels in-flight sync on configure()", async () => {
+  // 1) CDN host cannot be used as Sync API endpoint.
+  const cdnStorage = createKoeStorage({ backend: createMemoryBackend() });
+  const cdnSyncClient = createSyncClient({
+    storage: cdnStorage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () => {
+        throw new Error("Should not dispatch request to CDN");
+      },
+    }),
+    apiBaseUrl: "https://koe-cdn.eruoo.dev",
+    token: "secret-tok",
+  });
+
+  const cdnRun = await cdnSyncClient.syncNow();
+  expect(cdnRun.ok).toBe(false);
+  expect(cdnRun.errorCode).toBe("disallowed_host");
+
+  // 2) Changing token mid-flight aborts the old request and restarts cleanly with the new token.
+  const storage = createKoeStorage({ backend: createMemoryBackend() });
+  const seenTokens: string[] = [];
+  let firstSignalAborted = false;
+
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const auth = headers.Authorization ?? "";
+        seenTokens.push(auth);
+        if (seenTokens.length === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              firstSignalAborted = true;
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return Response.json({
+          accepted_event_ids: [],
+          snapshots: [],
+          cursor: 77,
+          server_seq: 77,
+        } satisfies SyncResponse);
+      },
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "old-token",
+  });
+
+  const firstRunPromise = client.syncNow();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Reconfigure token while first sync is still in flight -> must abort old request.
+  client.configure({ token: "new-token" });
+  const secondRunPromise = client.syncNow();
+
+  const [firstRun, secondRun] = await Promise.all([
+    firstRunPromise,
+    secondRunPromise,
+  ]);
+
+  expect(firstSignalAborted).toBe(true);
+  expect(firstRun.ok).toBe(false);
+  expect(firstRun.errorCode).toBe("CONFIG_CHANGED");
+
+  expect(secondRun.ok).toBe(true);
+  expect(secondRun.status).toBe("synced");
+  expect(secondRun.cursor).toBe(77);
+  expect(seenTokens).toEqual(["Bearer old-token", "Bearer new-token"]);
+});

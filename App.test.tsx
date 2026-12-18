@@ -188,3 +188,40 @@ test("Responsive desktop shell (>=900px) renders 248px sidebar + workspace and s
   expect(app.shows("id:mobile-top-bar")).toBe(true);
   expect(app.shows("id:desktop-sidebar")).toBe(false);
 });
+
+test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders label upcoming PRs honestly", async () => {
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    network: {
+      "POST *": () => ({
+        status: 500,
+        body: { error: "should not be called" },
+      }),
+    },
+  });
+
+  // R9: JA placeholder clearly labels upcoming PR-5 without overpromising audio controls.
+  const jaText = app.texts().join(" ");
+  expect(jaText).toContain("PR-5");
+  expect(jaText).not.toContain("日语工作台就绪");
+
+  await app.press("id:channel-tab-en");
+  const enText = app.texts().join(" ");
+  expect(enText).toContain("PR-7");
+  expect(enText).not.toContain("英语工作台就绪");
+
+  // R8: Attempting to configure koe-cdn.eruoo.dev as sync endpoint is rejected inline.
+  await app.press("id:sync-dot-trigger");
+  await app.clear("id:sync-endpoint-input");
+  await app.type("id:sync-endpoint-input", "https://koe-cdn.eruoo.dev");
+  await app.type("id:sync-token-input", "do-not-send-to-cdn");
+  await app.press("id:sync-now-button");
+
+  expect(app.shows("id:sync-config-message")).toBe(true);
+  expect(app.texts().join(" ")).toContain(
+    "同步节点仅允许 https://koe-api.eruoo.dev",
+  );
+  expect(app.requests()).toHaveLength(0);
+});

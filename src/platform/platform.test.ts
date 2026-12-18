@@ -12,6 +12,7 @@ import type { EntitySnapshot, JaKanaSnapshot } from "../core/sync-types.ts";
 import { isValidUlid } from "../core/ulid.ts";
 import {
   assertAllowedUrl,
+  assertSyncApiUrl,
   cardBucketKey,
   classifyStorageBudget,
   createKoeStorage,
@@ -25,6 +26,7 @@ import {
   STORAGE_HARD_LIMIT_BYTES,
   STORAGE_WARNING_BYTES,
   utf8ByteLength,
+  validateSyncApiUrl,
   type AudioPlayerLike,
   type StorageBackend,
   type StorageQuotaError,
@@ -464,6 +466,81 @@ test("VoicePlayer: real NSH AudioPlayer trace verifies close-before-open, rate/s
   ).toBe(true);
 });
 
+test("Regression R5: pause() invalidates in-flight async play() and reuse branch handles play rejection", async () => {
+  let resolveFirstPlay!: () => void;
+  let rejectReusePlay!: (err: Error) => void;
+  let playCallCount = 0;
+  let pauseCalls = 0;
+
+  const asyncPlayer: AudioPlayerLike = {
+    on: () => () => {},
+    play() {
+      playCallCount += 1;
+      if (playCallCount === 1) {
+        return new Promise<void>((resolve) => {
+          resolveFirstPlay = resolve;
+        });
+      }
+      return new Promise<void>((_resolve, reject) => {
+        rejectReusePlay = reject;
+      });
+    },
+    preload() {},
+    pause() {
+      pauseCalls += 1;
+    },
+    seek() {},
+    volume: 1,
+    rate: 1,
+    loop: false,
+    currentTime: 0,
+    duration: 10,
+    state: "idle",
+    dispose() {},
+  };
+
+  const player = createVoicePlayer({
+    createPlayer: () => asyncPlayer,
+  });
+
+  // 1) Start play(), immediately pause() before play() settles -> state MUST stay "paused".
+  const pendingPlay = player.play("asset:/audio/ja/a.m4a");
+  expect(player.state).toBe("loading");
+  player.pause();
+  expect(player.state).toBe("paused");
+  const pausesBeforeSettle = pauseCalls;
+
+  resolveFirstPlay();
+  await pendingPlay;
+
+  expect(player.state).toBe("paused");
+  expect(pauseCalls).toBeGreaterThan(pausesBeforeSettle);
+
+  // 2) Same-source reuse play() rejection must be caught cleanly and emitted via onError.
+  const errors: Array<{ code: string; src: string | null }> = [];
+  player.onError((err, src) => {
+    errors.push({ code: err.code, src });
+  });
+
+  const reusePromise = player.play("asset:/audio/ja/a.m4a");
+  const playErr = new Error("Not allowed") as Error & { code: string };
+  playErr.code = "not-allowed";
+  rejectReusePlay(playErr);
+
+  let caught: unknown;
+  try {
+    await reusePromise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBe(playErr);
+  expect(player.state).toBe("idle");
+  expect(errors).toEqual([
+    { code: "not-allowed", src: "asset:/audio/ja/a.m4a" },
+  ]);
+  player.dispose();
+});
+
 test("Network: host allowlist, Bearer token injection, and structured error classification", async () => {
   expect(assertAllowedUrl("https://koe-api.eruoo.dev/sync")).toBe(
     "https://koe-api.eruoo.dev/sync",
@@ -553,6 +630,142 @@ test("Network: host allowlist, Bearer token injection, and structured error clas
   expect((timeoutErr as NetworkError).retryable).toBe(true);
 });
 
+test("Regression R6 & R8: opt-in local dev origins, Sync API vs CDN separation, and CDN credential block", async () => {
+  // R6: Local dev HTTP origins are disabled by default.
+  expect(() => assertAllowedUrl("http://127.0.0.1:8787/sync")).toThrow(
+    NetworkError,
+  );
+  expect(() => assertAllowedUrl("http://localhost:8787/sync")).toThrow(
+    NetworkError,
+  );
+  expect(validateSyncApiUrl("http://127.0.0.1:8787").ok).toBe(false);
+
+  // R6: Explicitly enabling allowLocalDevOrigins permits localhost/127.0.0.1 with explicit port only.
+  expect(
+    assertSyncApiUrl("http://127.0.0.1:8787/sync", {
+      allowLocalDevOrigins: true,
+    }),
+  ).toBe("http://127.0.0.1:8787/sync");
+  expect(
+    assertSyncApiUrl("http://localhost:8787/sync", {
+      allowLocalDevOrigins: true,
+    }),
+  ).toBe("http://localhost:8787/sync");
+  expect(
+    validateSyncApiUrl("http://127.0.0.1/sync", { allowLocalDevOrigins: true })
+      .ok,
+  ).toBe(false);
+  expect(
+    validateSyncApiUrl("http://example.com:8787/sync", {
+      allowLocalDevOrigins: true,
+    }).ok,
+  ).toBe(false);
+
+  // R8: Public read-only CDN cannot be configured as Sync API and must NEVER receive Bearer credentials.
+  expect(validateSyncApiUrl("https://koe-cdn.eruoo.dev").ok).toBe(false);
+
+  let fetchInvocations = 0;
+  let lastCdnHeaders: Record<string, string> | undefined;
+  const client = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (_url, init) => {
+      fetchInvocations += 1;
+      lastCdnHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return Response.json({ clips: [] });
+    },
+  });
+
+  expect(() =>
+    client.resolveApiUrl("/sync", "https://koe-cdn.eruoo.dev"),
+  ).toThrow(NetworkError);
+
+  let cdnTokenErr: unknown;
+  try {
+    await client.requestJson({
+      url: "https://koe-cdn.eruoo.dev/seed-pack.json",
+      token: "must-never-leak",
+    });
+  } catch (err) {
+    cdnTokenErr = err;
+  }
+  expect(cdnTokenErr instanceof NetworkError).toBe(true);
+  expect((cdnTokenErr as NetworkError).kind).toBe("disallowed_credentials");
+
+  let cdnHeaderErr: unknown;
+  try {
+    await client.requestJson({
+      url: "https://koe-cdn.eruoo.dev/seed-pack.json",
+      headers: { authorization: "Bearer raw-leak" },
+    });
+  } catch (err) {
+    cdnHeaderErr = err;
+  }
+  expect(cdnHeaderErr instanceof NetworkError).toBe(true);
+  expect((cdnHeaderErr as NetworkError).kind).toBe("disallowed_credentials");
+  expect(fetchInvocations).toBe(0);
+
+  // Public unauthenticated CDN read works cleanly without Authorization header.
+  const pack = await client.requestJson<{ clips: unknown[] }>({
+    url: client.resolveCdnUrl("/seed-pack.json"),
+  });
+  expect(pack.clips).toEqual([]);
+  expect(fetchInvocations).toBe(1);
+  expect(lastCdnHeaders?.Authorization).toBeUndefined();
+});
+
+test("Regression R7: request timeout and external abort cover stalled response body reads", async () => {
+  // 1) Headers resolve immediately, but response.json() hangs -> must hit timeout.
+  const stalledBodyClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      }) as unknown as Response,
+  });
+
+  let bodyTimeoutErr: unknown;
+  try {
+    await stalledBodyClient.requestJson({
+      url: "https://koe-api.eruoo.dev/sync",
+      timeoutMs: 20,
+    });
+  } catch (err) {
+    bodyTimeoutErr = err;
+  }
+  expect(bodyTimeoutErr instanceof NetworkError).toBe(true);
+  expect((bodyTimeoutErr as NetworkError).kind).toBe("timeout");
+  expect((bodyTimeoutErr as NetworkError).retryable).toBe(true);
+
+  // 2) External AbortController aborts while response.json() is pending -> must classify as aborted.
+  const abortController = new AbortController();
+  const abortBodyClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      }) as unknown as Response,
+  });
+
+  setTimeout(() => abortController.abort(), 10);
+  let bodyAbortErr: unknown;
+  try {
+    await abortBodyClient.requestJson({
+      url: "https://koe-api.eruoo.dev/sync",
+      timeoutMs: 5000,
+      signal: abortController.signal,
+    });
+  } catch (err) {
+    bodyAbortErr = err;
+  }
+  expect(bodyAbortErr instanceof NetworkError).toBe(true);
+  expect((bodyAbortErr as NetworkError).kind).toBe("aborted");
+  expect((bodyAbortErr as NetworkError).retryable).toBe(false);
+});
+
 test("ID factory: persists stable device_id in meta and emits monotonic ULID review events", async () => {
   const backend = createMemoryBackend();
   const storage = createKoeStorage({ backend });
@@ -589,4 +802,35 @@ test("ID factory: persists stable device_id in meta and emits monotonic ULID rev
   expect(isValidUlid(e2.event_id)).toBe(true);
   expect(e1.event_id < e2.event_id).toBe(true);
   expect(e1.device_id).toBe(first.deviceId);
+});
+
+test("Regression R4: concurrent cold-start getOrCreateDeviceId returns one identical persisted ID", async () => {
+  const base = createMemoryBackend();
+  const delayedBackend: StorageBackend = {
+    async getItem(key) {
+      await new Promise((r) => setTimeout(r, 5));
+      return base.getItem(key);
+    },
+    async setItem(key, value) {
+      await new Promise((r) => setTimeout(r, 5));
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: delayedBackend });
+  const [r1, r2, r3] = await Promise.all([
+    getOrCreateDeviceId(storage),
+    getOrCreateDeviceId(storage),
+    getOrCreateDeviceId(storage),
+  ]);
+
+  expect(r1.persisted).toBe(true);
+  expect(r2.persisted).toBe(true);
+  expect(r3.persisted).toBe(true);
+  expect(r2.deviceId).toBe(r1.deviceId);
+  expect(r3.deviceId).toBe(r1.deviceId);
+  expect((await storage.readMeta()).device_id).toBe(r1.deviceId);
 });

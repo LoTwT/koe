@@ -123,11 +123,11 @@ export function DefaultJaWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().surface.textSecondary,
           }}
         >
-          46 平假名清音图鉴、5 音听辨快刷与入门真词将接入此工作台，按自己的节奏静心点亮。
+          当前展示本机已同步的平假名点亮统计；完整练习视图将在后续 PR 开放。
         </Text>
       </View>
 
-      {/* Channel Action Preview Slot */}
+      {/* Channel Slot Placeholder for PR-5 */}
       <View
         style={{
           padding: store.theme().spacing[4],
@@ -145,7 +145,7 @@ export function DefaultJaWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().channel.accent,
           }}
         >
-          日语工作台就绪
+          日语学习模块待接入（后续 PR-5 开放）
         </Text>
         <Text
           style={{
@@ -154,7 +154,7 @@ export function DefaultJaWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().surface.textSecondary,
           }}
         >
-          支持离线语音播音与本地分桶进度保存，静音环境下也可配合提示轻松完成一局。
+          46 平假名清音图鉴、5 音听辨快刷与入门真词将由 PR-5 接入此工作台；当前版本仅提供双频道壳、主题切换与同步底座。
         </Text>
       </View>
     </Scroll>
@@ -259,11 +259,11 @@ export function DefaultEnWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().surface.textSecondary,
           }}
         >
-          技术短段盲听、揭晓拆解与复听顿悟闭环将接入此工作台，随时收听下一段。
+          当前展示本机已同步的待唤醒词库统计；完整盲听与词库视图将在后续 PR 开放。
         </Text>
       </View>
 
-      {/* Channel Action Preview Slot */}
+      {/* Channel Slot Placeholder for PR-7 / PR-8 / PR-9 */}
       <View
         style={{
           padding: store.theme().spacing[4],
@@ -281,7 +281,7 @@ export function DefaultEnWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().channel.accent,
           }}
         >
-          英语工作台就绪
+          英语学习模块待接入（后续 PR-7 / PR-8 / PR-9 开放）
         </Text>
         <Text
           style={{
@@ -290,7 +290,7 @@ export function DefaultEnWorkspace(props: DefaultWorkspaceProps) {
             color: store.theme().surface.textSecondary,
           }}
         >
-          支持 0.85x / 1.0x 原调播音、点词定位与小声跟读，全流程可静音浏览。
+          技术短段盲听、揭晓拆解、复听逐词跟进与待唤醒词库将由后续 PR 接入此工作台；当前版本仅提供双频道壳、主题切换与同步底座。
         </Text>
       </View>
     </Scroll>

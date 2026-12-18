@@ -527,7 +527,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   color: store.theme().surface.textMuted,
                 }}
               >
-                离线音频架构：日语清音由 VOICEVOX 离线合成，英语短段由 Kokoro-82M 本地生成。按自己的节奏练习，随时开始与暂停。
+                规划语音署名：日语清音 VOICEVOX · 英语短段 Kokoro-82M。按自己的节奏练习，随时开始与暂停。
               </Text>
             </View>
           </Scroll>

@@ -41,8 +41,11 @@ export {
 } from "./audio.ts";
 
 export {
+  ALLOWED_CDN_HOSTS,
   ALLOWED_NETWORK_HOSTS,
+  ALLOWED_SYNC_API_HOSTS,
   assertAllowedUrl,
+  assertSyncApiUrl,
   createNetworkClient,
   DEFAULT_API_BASE_URL,
   DEFAULT_CDN_BASE_URL,
@@ -51,12 +54,15 @@ export {
   KoeNetworkClient,
   NetworkError,
   validateAllowedUrl,
+  validateSyncApiUrl,
   type FetchLike,
   type JsonRequestOptions,
   type NetworkClientOptions,
   type NetworkErrorKind,
   type NetworkErrorOptions,
+  type UrlTargetKind,
   type UrlValidationFailure,
+  type UrlValidationOptions,
   type UrlValidationResult,
 } from "./network.ts";
 
