@@ -128,6 +128,42 @@ export type SnapshotBatchWriteResult =
       readonly previousPreserved: true;
     };
 
+export type SnapshotBatchCommitResult =
+  | {
+      readonly ok: true;
+      readonly writtenEntityIds: readonly string[];
+      readonly touchedBuckets: readonly string[];
+      /**
+       * Atomically rolls back every bucket mutated by this call while the enclosing
+       * `withCardsLock` is still held. Rejects if any bucket fails to restore.
+       */
+      readonly rollback: () => Promise<void>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "ERR_NSH_QUOTA_EXCEEDED";
+      readonly error: StorageQuotaError;
+      readonly writtenEntityIds: readonly string[];
+      readonly failedEntityIds: readonly string[];
+      readonly previousPreserved: true;
+    };
+
+export interface CardsTransaction {
+  getSnapshot(entityId: string): Promise<EntitySnapshot | null>;
+  getAllSnapshots(): Promise<EntitySnapshot[]>;
+  putSnapshot(snapshot: EntitySnapshot): Promise<StorageWriteResult>;
+  putSnapshots(
+    snapshots: readonly EntitySnapshot[],
+  ): Promise<SnapshotBatchCommitResult>;
+  deleteSnapshot(entityId: string): Promise<StorageWriteResult>;
+}
+
+interface CommittedBucketRecord {
+  readonly bucketKey: string;
+  readonly originalRaw: string | null;
+  readonly writtenRaw: string;
+}
+
 export interface KoeStorageOptions {
   readonly backend?: StorageBackend;
   readonly onQuotaExceeded?: (error: StorageQuotaError) => void;
@@ -242,6 +278,7 @@ export class KoeStorage {
   private lastQuotaErrorValue: StorageQuotaError | null = null;
   private metaLockTail: Promise<void> = Promise.resolve();
   private outboxLockTail: Promise<void> = Promise.resolve();
+  private cardsLockTail: Promise<void> = Promise.resolve();
 
   constructor(options: KoeStorageOptions = {}) {
     this.backend = options.backend ?? Storage;
@@ -250,6 +287,9 @@ export class KoeStorage {
 
   /**
    * Serializes read-modify-write operations on `meta` for this storage instance.
+   *
+   * Lock ordering invariant: `withMetaLock` is independent and must never be nested
+   * with `withOutboxLock` or `withCardsLock`.
    */
   withMetaLock<T>(fn: () => Promise<T>): Promise<T> {
     const previous = this.metaLockTail;
@@ -264,6 +304,9 @@ export class KoeStorage {
 
   /**
    * Serializes read-modify-write operations on `outbox` for this storage instance.
+   *
+   * Lock ordering invariant: always acquire `withOutboxLock` BEFORE `withCardsLock`
+   * when both are needed; never nest in reverse or with `withMetaLock`.
    */
   withOutboxLock<T>(fn: () => Promise<T>): Promise<T> {
     const previous = this.outboxLockTail;
@@ -274,6 +317,60 @@ export class KoeStorage {
     return previous.then(fn).finally(() => {
       release();
     });
+  }
+
+  /**
+   * Serializes snapshot read/write/delete/rollback operations on `cards:*` buckets
+   * for this storage instance so batch rollbacks can never clobber concurrent writes.
+   *
+   * Callers inside `fn` must use the provided `CardsTransaction` methods rather than
+   * calling the public `KoeStorage` snapshot methods (which re-acquire `withCardsLock`).
+   *
+   * Lock ordering invariant: `withOutboxLock` -> `withCardsLock` only; never acquire
+   * `withOutboxLock` or `withMetaLock` inside `withCardsLock`.
+   */
+  withCardsLock<T>(fn: (tx: CardsTransaction) => Promise<T>): Promise<T> {
+    const previous = this.cardsLockTail;
+    let release!: () => void;
+    this.cardsLockTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let lockActive = true;
+    const assertLockActive = (): void => {
+      if (!lockActive) {
+        throw new Error(
+          "CardsTransaction cannot be used after withCardsLock has been released",
+        );
+      }
+    };
+    const tx: CardsTransaction = {
+      getSnapshot: async (entityId) => {
+        assertLockActive();
+        return this.getSnapshotUnlocked(entityId);
+      },
+      getAllSnapshots: async () => {
+        assertLockActive();
+        return this.getAllSnapshotsUnlocked();
+      },
+      putSnapshot: async (snapshot) => {
+        assertLockActive();
+        return this.putSnapshotUnlocked(snapshot);
+      },
+      putSnapshots: async (snapshots) => {
+        assertLockActive();
+        return this.putSnapshotsUnlocked(snapshots, () => lockActive);
+      },
+      deleteSnapshot: async (entityId) => {
+        assertLockActive();
+        return this.deleteSnapshotUnlocked(entityId);
+      },
+    };
+    return previous
+      .then(() => fn(tx))
+      .finally(() => {
+        lockActive = false;
+        release();
+      });
   }
 
   get lastQuotaError(): StorageQuotaError | null {
@@ -424,23 +521,100 @@ export class KoeStorage {
     return { ...(parsed as CardBucketMap) };
   }
 
-  async getSnapshot(entityId: string): Promise<EntitySnapshot | null> {
+  private async getSnapshotUnlocked(
+    entityId: string,
+  ): Promise<EntitySnapshot | null> {
     const bucket = await this.readCardBucket(cardBucketKey(entityId));
     return Object.hasOwn(bucket, entityId) ? bucket[entityId] : null;
   }
 
-  async putSnapshot(snapshot: EntitySnapshot): Promise<StorageWriteResult> {
+  private async putSnapshotUnlocked(
+    snapshot: EntitySnapshot,
+  ): Promise<StorageWriteResult> {
     const bucketKey = cardBucketKey(snapshot.entity_id);
     const bucket = await this.readCardBucket(bucketKey);
     bucket[snapshot.entity_id] = snapshot;
     return this.writeJsonSafe(bucketKey, bucket);
   }
 
-  async putSnapshots(
+  private async rollbackCommittedBuckets(
+    committed: readonly CommittedBucketRecord[],
+  ): Promise<void> {
+    let firstRollbackError: Error | null = null;
+    const recordError = (bucketKey: string, err: unknown): void => {
+      if (firstRollbackError === null) {
+        const message = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(
+          `Failed to roll back snapshot bucket "${bucketKey}": ${message}`,
+        ) as Error & { cause?: unknown };
+        wrapped.cause = err;
+        firstRollbackError = wrapped;
+      }
+    };
+
+    // Phase 1: Remove newly created buckets first (strictly frees quota headroom).
+    for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+      const entry = committed[idx];
+      if (entry.originalRaw !== null) {
+        continue;
+      }
+      try {
+        await this.backend.removeItem(entry.bucketKey);
+      } catch (err) {
+        recordError(entry.bucketKey, err);
+      }
+    }
+
+    // Phase 2: Restore existing buckets whose size grew or stayed equal
+    // so space is reclaimed before expanding any bucket that shrank in this batch.
+    for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+      const entry = committed[idx];
+      if (entry.originalRaw === null) {
+        continue;
+      }
+      if (utf8ByteLength(entry.originalRaw) > utf8ByteLength(entry.writtenRaw)) {
+        continue;
+      }
+      try {
+        await this.backend.setItem(entry.bucketKey, entry.originalRaw);
+      } catch (err) {
+        recordError(entry.bucketKey, err);
+      }
+    }
+
+    // Phase 3: Restore existing buckets that shrank during this batch.
+    // Because Phases 1-2 already reclaimed all net growth, every write fits in <= pre-batch usage.
+    for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+      const entry = committed[idx];
+      if (entry.originalRaw === null) {
+        continue;
+      }
+      if (utf8ByteLength(entry.originalRaw) <= utf8ByteLength(entry.writtenRaw)) {
+        continue;
+      }
+      try {
+        await this.backend.setItem(entry.bucketKey, entry.originalRaw);
+      } catch (err) {
+        recordError(entry.bucketKey, err);
+      }
+    }
+
+    if (firstRollbackError !== null) {
+      throw firstRollbackError;
+    }
+  }
+
+  private async putSnapshotsUnlocked(
     snapshots: readonly EntitySnapshot[],
-  ): Promise<SnapshotBatchWriteResult> {
+    isLockActive: () => boolean,
+  ): Promise<SnapshotBatchCommitResult> {
     if (snapshots.length === 0) {
-      return { ok: true, writtenEntityIds: [], touchedBuckets: [] };
+      return {
+        ok: true,
+        writtenEntityIds: [],
+        touchedBuckets: [],
+        rollback: async () => {},
+      };
     }
 
     const grouped = new Map<string, EntitySnapshot[]>();
@@ -454,46 +628,100 @@ export class KoeStorage {
       }
     }
 
-    const writtenEntityIds: string[] = [];
-    const touchedBuckets: string[] = [];
     const bucketKeys = Array.from(grouped.keys()).sort((a, b) =>
       a < b ? -1 : a > b ? 1 : 0,
     );
 
-    for (let i = 0; i < bucketKeys.length; i += 1) {
-      const bucketKey = bucketKeys[i];
+    // Record exact pre-batch raw values for every affected bucket before writing
+    // so any mid-batch quota/backend error or caller-requested rollback restores verbatim.
+    const prepared: Array<{
+      readonly bucketKey: string;
+      readonly items: readonly EntitySnapshot[];
+      readonly originalRaw: string | null;
+      readonly writtenRaw: string;
+    }> = [];
+
+    for (const bucketKey of bucketKeys) {
       const items = grouped.get(bucketKey)!;
-      const bucket = await this.readCardBucket(bucketKey);
+      const originalRaw = await this.backend.getItem(bucketKey);
+      const parsed = parseJsonSafe<unknown>(originalRaw);
+      const nextBucket: CardBucketMap = isPlainRecord(parsed)
+        ? { ...(parsed as CardBucketMap) }
+        : {};
       for (const item of items) {
-        bucket[item.entity_id] = item;
+        nextBucket[item.entity_id] = item;
       }
-      const result = await this.writeJsonSafe(bucketKey, bucket);
+      prepared.push({
+        bucketKey,
+        items,
+        originalRaw,
+        writtenRaw: JSON.stringify(nextBucket),
+      });
+    }
+
+    const committed: CommittedBucketRecord[] = [];
+    const writtenEntityIds: string[] = [];
+    const touchedBuckets: string[] = [];
+
+    for (const entry of prepared) {
+      let result: StorageWriteResult;
+      try {
+        result = await this.setRawSafe(entry.bucketKey, entry.writtenRaw);
+      } catch (err) {
+        await this.rollbackCommittedBuckets(committed);
+        throw err;
+      }
       if (!result.ok) {
+        await this.rollbackCommittedBuckets(committed);
         const failedEntityIds: string[] = [];
-        for (let j = i; j < bucketKeys.length; j += 1) {
-          for (const remaining of grouped.get(bucketKeys[j])!) {
-            failedEntityIds.push(remaining.entity_id);
+        for (const itemEntry of prepared) {
+          for (const item of itemEntry.items) {
+            failedEntityIds.push(item.entity_id);
           }
         }
         return {
           ok: false,
           code: "ERR_NSH_QUOTA_EXCEEDED",
           error: result.error,
-          writtenEntityIds,
+          writtenEntityIds: [],
           failedEntityIds,
           previousPreserved: true,
         };
       }
-      touchedBuckets.push(bucketKey);
-      for (const item of items) {
+      committed.push({
+        bucketKey: entry.bucketKey,
+        originalRaw: entry.originalRaw,
+        writtenRaw: entry.writtenRaw,
+      });
+      touchedBuckets.push(entry.bucketKey);
+      for (const item of entry.items) {
         writtenEntityIds.push(item.entity_id);
       }
     }
 
-    return { ok: true, writtenEntityIds, touchedBuckets };
+    let rolledBack = false;
+    return {
+      ok: true,
+      writtenEntityIds,
+      touchedBuckets,
+      rollback: async () => {
+        if (!isLockActive()) {
+          throw new Error(
+            "Cannot roll back snapshot batch after withCardsLock has been released",
+          );
+        }
+        if (rolledBack) {
+          return;
+        }
+        await this.rollbackCommittedBuckets(committed);
+        rolledBack = true;
+      },
+    };
   }
 
-  async deleteSnapshot(entityId: string): Promise<StorageWriteResult> {
+  private async deleteSnapshotUnlocked(
+    entityId: string,
+  ): Promise<StorageWriteResult> {
     const bucketKey = cardBucketKey(entityId);
     const bucket = await this.readCardBucket(bucketKey);
     if (!Object.hasOwn(bucket, entityId)) {
@@ -507,7 +735,7 @@ export class KoeStorage {
     return this.writeJsonSafe(bucketKey, bucket);
   }
 
-  async getAllSnapshots(): Promise<EntitySnapshot[]> {
+  private async getAllSnapshotsUnlocked(): Promise<EntitySnapshot[]> {
     const allKeys = await this.backend.keys();
     const cardKeys = allKeys
       .filter((key) => key.startsWith(STORAGE_KEYS.CARDS_PREFIX))
@@ -525,6 +753,38 @@ export class KoeStorage {
       a.entity_id < b.entity_id ? -1 : a.entity_id > b.entity_id ? 1 : 0,
     );
     return snapshots;
+  }
+
+  async getSnapshot(entityId: string): Promise<EntitySnapshot | null> {
+    return this.withCardsLock((tx) => tx.getSnapshot(entityId));
+  }
+
+  async putSnapshot(snapshot: EntitySnapshot): Promise<StorageWriteResult> {
+    return this.withCardsLock((tx) => tx.putSnapshot(snapshot));
+  }
+
+  async putSnapshots(
+    snapshots: readonly EntitySnapshot[],
+  ): Promise<SnapshotBatchWriteResult> {
+    return this.withCardsLock(async (tx): Promise<SnapshotBatchWriteResult> => {
+      const result = await tx.putSnapshots(snapshots);
+      if (!result.ok) {
+        return result;
+      }
+      return {
+        ok: true,
+        writtenEntityIds: result.writtenEntityIds,
+        touchedBuckets: result.touchedBuckets,
+      };
+    });
+  }
+
+  async deleteSnapshot(entityId: string): Promise<StorageWriteResult> {
+    return this.withCardsLock((tx) => tx.deleteSnapshot(entityId));
+  }
+
+  async getAllSnapshots(): Promise<EntitySnapshot[]> {
+    return this.withCardsLock((tx) => tx.getAllSnapshots());
   }
 
   async getSnapshotsByChannel(channel: Channel): Promise<EntitySnapshot[]> {

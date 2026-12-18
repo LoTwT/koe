@@ -291,7 +291,6 @@ test("R2 regression: JaAudioService marks preempted, stopped, and disposed in-fl
   // 1. Concurrent playKana("あ") then playKana("い") through NshExclusiveAudioPlayer
   const disposedSrcs: string[] = [];
   const pendingRejects = new Map<string, (err: Error) => void>();
-  const pendingResolves = new Map<string, () => void>();
 
   const makeDeferredPlayer = (src: string): NshAudioPlayerLike => {
     let isDisposed = false;
@@ -301,8 +300,7 @@ test("R2 regression: JaAudioService marks preempted, stopped, and disposed in-fl
       },
       play() {
         if (src === "asset:/ja/kana/a.m4a") {
-          return new Promise<void>((res, rej) => {
-            pendingResolves.set(src, res);
+          return new Promise<void>((_res, rej) => {
             pendingRejects.set(src, rej);
           });
         }
@@ -414,5 +412,5 @@ test("R2 regression: JaAudioService marks preempted, stopped, and disposed in-fl
     assetPath: "ja/kana/a.m4a",
   });
   expect(customService.getActiveItemId()).toBe("ja:kana:i");
-  expect(pendingResolves.size).toBeGreaterThanOrEqual(0);
+  expect(pendingRejects.size).toBe(0);
 });

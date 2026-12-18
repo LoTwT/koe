@@ -165,6 +165,182 @@ test("Storage: catches ERR_NSH_QUOTA_EXCEEDED structurally and preserves existin
   expect(await storage.getSnapshot("ja:a")).toEqual(initialSnap);
 });
 
+test("Storage: putSnapshots rolls back earlier buckets atomically on 2nd-bucket quota failure (new and existing buckets)", async () => {
+  // Pick two entities guaranteed to hash into distinct sorted cards:xx buckets.
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const distinctByBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const bucketKey = cardBucketKey(id);
+    if (!distinctByBucket.has(bucketKey)) {
+      distinctByBucket.set(bucketKey, id);
+    }
+  }
+  const sortedEntries = Array.from(distinctByBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  expect(sortedEntries.length).toBeGreaterThanOrEqual(2);
+  const [firstBucketKey, firstId] = sortedEntries[0];
+  const [secondBucketKey, secondId] = sortedEntries[1];
+
+  // Case 1: 1st bucket is brand-new, 2nd bucket hits ERR_NSH_QUOTA_EXCEEDED -> 1st bucket must be removed.
+  {
+    const base = createMemoryBackend();
+    const failSecondBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey) {
+          const err = new Error("quota exceeded on 2nd bucket") as Error & {
+            code: string;
+          };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+    const storage = createKoeStorage({ backend: failSecondBackend });
+    const res = await storage.putSnapshots([
+      makeJaSnapshot(firstId, 5),
+      makeJaSnapshot(secondId, 6),
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ERR_NSH_QUOTA_EXCEEDED");
+      expect(res.previousPreserved).toBe(true);
+      expect(res.writtenEntityIds).toEqual([]);
+      expect(res.failedEntityIds).toEqual([firstId, secondId]);
+    }
+    expect(await base.getItem(firstBucketKey)).toBeNull();
+    expect(await base.getItem(secondBucketKey)).toBeNull();
+    expect(await storage.getSnapshot(firstId)).toBeNull();
+    expect(await storage.getSnapshot(secondId)).toBeNull();
+  }
+
+  // Case 2: 1st bucket already exists, 2nd bucket hits ERR_NSH_QUOTA_EXCEEDED -> 1st bucket restored verbatim.
+  {
+    const base = createMemoryBackend();
+    const originalFirst = makeJaSnapshot(firstId, 1);
+    const seedStorage = createKoeStorage({ backend: base });
+    const seeded = await seedStorage.putSnapshot(originalFirst);
+    expect(seeded.ok).toBe(true);
+    const originalFirstRaw = await base.getItem(firstBucketKey);
+    expect(originalFirstRaw).not.toBeNull();
+
+    const failSecondBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey) {
+          const err = new Error("quota exceeded on 2nd bucket") as Error & {
+            code: string;
+          };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+    const storage = createKoeStorage({ backend: failSecondBackend });
+    const res = await storage.putSnapshots([
+      makeJaSnapshot(firstId, 9),
+      makeJaSnapshot(secondId, 10),
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ERR_NSH_QUOTA_EXCEEDED");
+      expect(res.writtenEntityIds).toEqual([]);
+      expect(res.failedEntityIds).toEqual([firstId, secondId]);
+    }
+    expect(await base.getItem(firstBucketKey)).toBe(originalFirstRaw);
+    expect(await storage.getSnapshot(firstId)).toEqual(originalFirst);
+    expect(await storage.getSnapshot(secondId)).toBeNull();
+  }
+});
+
+test("Regression R2: withCardsLock serializes putSnapshot against putSnapshots rollback so concurrent successful writes are never clobbered", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const distinctByBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const bucketKey = cardBucketKey(id);
+    if (!distinctByBucket.has(bucketKey)) {
+      distinctByBucket.set(bucketKey, id);
+    }
+  }
+  const sortedEntries = Array.from(distinctByBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [_firstBucketKey, firstId] = sortedEntries[0];
+  const [secondBucketKey, secondId] = sortedEntries[1];
+
+  const base = createMemoryBackend();
+  const seedStorage = createKoeStorage({ backend: base });
+  await seedStorage.putSnapshot(makeJaSnapshot(firstId, 1));
+
+  let secondBucketEntered!: () => void;
+  const secondBucketEnteredPromise = new Promise<void>((resolve) => {
+    secondBucketEntered = resolve;
+  });
+  let failSecondBucket!: () => void;
+
+  const hookedBackend: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      if (key === secondBucketKey) {
+        secondBucketEntered();
+        await new Promise<void>((resolve) => {
+          failSecondBucket = resolve;
+        });
+        throw new Error("Simulated non-quota backend failure on 2nd bucket");
+      }
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: hookedBackend });
+
+  // Start batch writing A=2 and B=2; pause on B before throwing.
+  const batchPromise = storage.putSnapshots([
+    makeJaSnapshot(firstId, 2),
+    makeJaSnapshot(secondId, 2),
+  ]);
+  await secondBucketEnteredPromise;
+
+  // Concurrently write A=9 while batch is paused on 2nd bucket -> MUST wait for withCardsLock.
+  let concurrentFinishedBeforeBatch = false;
+  const concurrentWritePromise = storage
+    .putSnapshot(makeJaSnapshot(firstId, 9))
+    .then((res) => {
+      concurrentFinishedBeforeBatch = true;
+      return res;
+    });
+
+  await new Promise((r) => setTimeout(r, 10));
+  expect(concurrentFinishedBeforeBatch).toBe(false);
+
+  // Let 2nd bucket fail -> batch rolls back A to 1, releases lock, then A=9 executes cleanly.
+  failSecondBucket();
+  let batchErr: unknown;
+  try {
+    await batchPromise;
+  } catch (err) {
+    batchErr = err;
+  }
+  expect(batchErr instanceof Error).toBe(true);
+
+  const concurrentRes = await concurrentWritePromise;
+  expect(concurrentRes.ok).toBe(true);
+  expect((await storage.getSnapshot(firstId))?.last_seq).toBe(9);
+  expect(await storage.getSnapshot(secondId)).toBeNull();
+});
+
 interface FakeAudioTrace {
   readonly op: string;
   readonly src: string;
@@ -356,7 +532,7 @@ test("VoicePlayer: mutual-exclusion dispose() on source switch, plus rate/seek/p
   created[0].emitProgress(9.9);
 
   expect(player.src).toBe("https://koe-cdn.eruoo.dev/en/clip-01.m4a");
-  expect(player.rate).toBe(0.85);
+  expect(player.rate).toBe(1.0);
   expect(player.currentTime).toBe(3.0);
 
   const disposeIdx = trace.findIndex(
@@ -404,6 +580,345 @@ test("VoicePlayer: mutual-exclusion dispose() on source switch, plus rate/seek/p
 
   unsub();
   player.dispose();
+});
+
+test("Regression PR-7 R4.2: VoicePlayer resets default rate when switching sources without explicit rate, while preserving same-source rate", async () => {
+  const trace: FakeAudioTrace[] = [];
+  const created: FakeAudioPlayer[] = [];
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (src, opts) => {
+      const inst = new FakeAudioPlayer(src, opts, trace);
+      created.push(inst);
+      return inst;
+    },
+  });
+
+  const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+  const jaSrc = "asset:/ja/a.m4a";
+
+  // 1) EN playing at 0.85x -> JA directly takes over without `rate` -> resets to 1.0x.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  expect(created[0].rate).toBe(0.85);
+
+  await voicePlayer.play(jaSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(voicePlayer.rate).toBe(1.0);
+  expect(created[1].rate).toBe(1.0);
+
+  // 2) EN playing at 0.85x -> stop() -> JA plays without `rate` -> also resets to 1.0x.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  voicePlayer.stop();
+
+  await voicePlayer.play(jaSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(created[3].rate).toBe(1.0);
+
+  // 3) Same source paused at 0.85x -> resumed without `rate` preserves 0.85x; explicit { rate: 0.9 } overrides.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  const enPlayer = created[4];
+  voicePlayer.pause();
+  expect(voicePlayer.state).toBe("paused");
+
+  await voicePlayer.play(enSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  expect(enPlayer.rate).toBe(0.85);
+
+  await voicePlayer.play(enSrc, { rate: 0.9 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.9);
+  expect(enPlayer.rate).toBe(0.9);
+
+  voicePlayer.dispose();
+});
+
+test("Regression R4: synchronous createPlayer() or init throw disposes old player, resets consistent idle/error state, and emits onError once", async () => {
+  const trace: FakeAudioTrace[] = [];
+  const created: FakeAudioPlayer[] = [];
+  let failOnSrc: string | null = null;
+  let throwOnSeekSrc: string | null = null;
+
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (src, opts) => {
+      if (src === failOnSrc) {
+        const err = new Error("Audio device init failed") as Error & {
+          code: string;
+        };
+        err.code = "init-failed";
+        throw err;
+      }
+      const inst = new FakeAudioPlayer(src, opts, trace);
+      if (src === throwOnSeekSrc) {
+        inst.seek = () => {
+          const err = new Error("Initial seek failed") as Error & {
+            code: string;
+          };
+          err.code = "seek-failed";
+          throw err;
+        };
+      }
+      created.push(inst);
+      return inst;
+    },
+  });
+
+  const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+  const jaSrc = "asset:/ja/a.m4a";
+  const jaSeekFailSrc = "asset:/ja/i.m4a";
+
+  const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+  const snapshots: Array<ReturnType<typeof voicePlayer.getSnapshot>> = [];
+  voicePlayer.onError((err, src) => {
+    emittedErrors.push({ code: err.code, message: err.message, src });
+  });
+  voicePlayer.onStateChange((snap) => {
+    snapshots.push(snap);
+  });
+
+  // 1) EN playing at 0.85x -> switch to JA while createPlayer() throws synchronously.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().state).toBe("playing");
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+
+  failOnSrc = jaSrc;
+  let caughtCreateErr: unknown;
+  try {
+    await voicePlayer.play(jaSrc);
+  } catch (err) {
+    caughtCreateErr = err;
+  }
+  expect(caughtCreateErr instanceof Error).toBe(true);
+
+  // Old EN player MUST be disposed, and snapshot MUST be clean idle with recorded error.
+  expect(
+    trace.filter((t) => t.op === "dispose" && t.src === enSrc),
+  ).toHaveLength(1);
+  const snapAfterCreateFail = voicePlayer.getSnapshot();
+  expect(snapAfterCreateFail.src).toBeNull();
+  expect(snapAfterCreateFail.state).toBe("idle");
+  expect(snapAfterCreateFail.currentTime).toBe(0);
+  expect(Number.isNaN(snapAfterCreateFail.duration)).toBe(true);
+  expect(snapAfterCreateFail.rate).toBe(1.0);
+  expect(snapAfterCreateFail.buffering).toBe(false);
+  expect(snapAfterCreateFail.lastError).toEqual({
+    code: "init-failed",
+    message: "Audio device init failed",
+  });
+  expect(snapshots[snapshots.length - 1]).toEqual(snapAfterCreateFail);
+  expect(emittedErrors).toEqual([
+    { code: "init-failed", message: "Audio device init failed", src: jaSrc },
+  ]);
+
+  // 2) If createPlayer() succeeds but initial seek() throws synchronously, new instance is disposed cleanly and onError fires once.
+  failOnSrc = null;
+  throwOnSeekSrc = jaSeekFailSrc;
+  let caughtSeekErr: unknown;
+  try {
+    await voicePlayer.play(jaSeekFailSrc, { rate: 1.25, startAt: 1.5 });
+  } catch (err) {
+    caughtSeekErr = err;
+  }
+  expect(caughtSeekErr instanceof Error).toBe(true);
+  expect(
+    trace.filter((t) => t.op === "dispose" && t.src === jaSeekFailSrc),
+  ).toHaveLength(1);
+  const snapAfterSeekFail = voicePlayer.getSnapshot();
+  expect(snapAfterSeekFail.src).toBeNull();
+  expect(snapAfterSeekFail.state).toBe("idle");
+  expect(snapAfterSeekFail.rate).toBe(1.0);
+  expect(snapAfterSeekFail.lastError).toEqual({
+    code: "seek-failed",
+    message: "Initial seek failed",
+  });
+  expect(emittedErrors).toHaveLength(2);
+  expect(emittedErrors[1]).toEqual({
+    code: "seek-failed",
+    message: "Initial seek failed",
+    src: jaSeekFailSrc,
+  });
+
+  voicePlayer.dispose();
+});
+
+test("Regression Fix R4.1: dual error+throw during initial seek resets full init state so retry uses defaultRate (1.0 and custom)", async () => {
+  const runCase = async (defaultRate?: number) => {
+    const expectedDefaultRate = defaultRate ?? 1.0;
+    let createCount = 0;
+    const openedRates: number[] = [];
+    const disposedFlags: boolean[] = [];
+
+    const voicePlayer = createVoicePlayer({
+      ...(defaultRate !== undefined ? { defaultRate } : {}),
+      createPlayer: (_src, opts) => {
+        const idx = createCount++;
+        openedRates.push(opts?.rate ?? 1.0);
+        disposedFlags.push(false);
+        const errorListeners = new Set<(err: AudioErrorInfo) => void>();
+        return {
+          on(event: string, listener: (...args: any[]) => void) {
+            if (event === "error") {
+              errorListeners.add(listener);
+              return () => {
+                errorListeners.delete(listener);
+              };
+            }
+            return () => {};
+          },
+          async play() {},
+          preload() {},
+          pause() {},
+          seek(_seconds: number) {
+            if (idx === 0) {
+              // Emit synchronous error event FIRST, then throw (dual error path during init).
+              for (const fn of errorListeners) {
+                fn({ code: "seek-error", message: "Seek failed during init" });
+              }
+              const err = new Error("Seek threw during init") as Error & {
+                code: string;
+              };
+              err.code = "seek-error";
+              throw err;
+            }
+          },
+          volume: opts?.volume ?? 1,
+          rate: opts?.rate ?? 1,
+          loop: opts?.loop ?? false,
+          currentTime: 0,
+          duration: 10,
+          state: "idle",
+          dispose() {
+            disposedFlags[idx] = true;
+          },
+        };
+      },
+    });
+
+    const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+    voicePlayer.onError((err, src) => {
+      emittedErrors.push({ code: err.code, message: err.message, src });
+    });
+
+    const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+    let caught: unknown;
+    try {
+      await voicePlayer.play(enSrc, { rate: 0.85, startAt: 2 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught instanceof Error).toBe(true);
+    expect(disposedFlags[0]).toBe(true);
+    expect(emittedErrors).toEqual([
+      { code: "seek-error", message: "Seek failed during init", src: enSrc },
+    ]);
+
+    // Full init reset: src=null, state=idle, currentTime=0, duration=NaN, rate=defaultRate.
+    const snapAfterFail = voicePlayer.getSnapshot();
+    expect(snapAfterFail.src).toBeNull();
+    expect(snapAfterFail.state).toBe("idle");
+    expect(snapAfterFail.currentTime).toBe(0);
+    expect(Number.isNaN(snapAfterFail.duration)).toBe(true);
+    expect(snapAfterFail.buffering).toBe(false);
+    expect(snapAfterFail.rate).toBe(expectedDefaultRate);
+    expect(snapAfterFail.lastError).toEqual({
+      code: "seek-error",
+      message: "Seek failed during init",
+    });
+
+    // Retry without explicit rate MUST use defaultRate (never polluted 0.85).
+    await voicePlayer.play(enSrc);
+    expect(openedRates).toEqual([0.85, expectedDefaultRate]);
+    expect(voicePlayer.getSnapshot().src).toBe(enSrc);
+    expect(voicePlayer.getSnapshot().state).toBe("playing");
+    expect(voicePlayer.getSnapshot().rate).toBe(expectedDefaultRate);
+    expect(emittedErrors).toHaveLength(1);
+
+    voicePlayer.dispose();
+  };
+
+  await runCase(undefined);
+  await runCase(1.15);
+});
+
+test("Regression Fix R4.2: mid-registration listener throw unsubscribes prior listeners, disposes player, emits onError once, and allows clean recovery", async () => {
+  const loadListeners = new Set<(load: AudioLoad) => void>();
+  let firstDisposed = false;
+  let createCount = 0;
+
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (_src, opts) => {
+      const idx = createCount++;
+      if (idx === 0) {
+        return {
+          on(event: string, listener: (...args: any[]) => void) {
+            if (event === "load") {
+              loadListeners.add(listener);
+              return () => {
+                loadListeners.delete(listener);
+              };
+            }
+            if (event === "progress") {
+              const err = new Error("Failed to register progress listener") as Error & {
+                code: string;
+              };
+              err.code = "listener-failed";
+              throw err;
+            }
+            return () => {};
+          },
+          async play() {},
+          preload() {},
+          pause() {},
+          seek() {},
+          volume: opts?.volume ?? 1,
+          rate: opts?.rate ?? 1,
+          loop: opts?.loop ?? false,
+          currentTime: 0,
+          duration: 5,
+          state: "idle",
+          dispose() {
+            firstDisposed = true;
+          },
+        };
+      }
+      return new FakeAudioPlayer(_src, opts, []);
+    },
+  });
+
+  const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+  voicePlayer.onError((err, src) => {
+    emittedErrors.push({ code: err.code, message: err.message, src });
+  });
+
+  const src = "asset:/ja/a.m4a";
+  let caught: unknown;
+  try {
+    await voicePlayer.play(src, { rate: 0.85 });
+  } catch (err) {
+    caught = err;
+  }
+
+  expect(caught instanceof Error).toBe(true);
+  expect(firstDisposed).toBe(true);
+  expect(loadListeners.size).toBe(0);
+  expect(emittedErrors).toEqual([
+    {
+      code: "listener-failed",
+      message: "Failed to register progress listener",
+      src,
+    },
+  ]);
+  expect(voicePlayer.getSnapshot().src).toBeNull();
+  expect(voicePlayer.getSnapshot().state).toBe("idle");
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+
+  // Subsequent play recovers cleanly on a fresh player at default rate 1.0.
+  await voicePlayer.play(src);
+  expect(voicePlayer.getSnapshot().src).toBe(src);
+  expect(voicePlayer.getSnapshot().state).toBe("playing");
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(emittedErrors).toHaveLength(1);
+
+  voicePlayer.dispose();
 });
 
 test("VoicePlayer: real NSH AudioPlayer trace verifies close-before-open, rate/seek, and endAudio", async () => {
