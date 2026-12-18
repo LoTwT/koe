@@ -1,5 +1,8 @@
 import { expect, test } from "nsh/test";
-import { createInitialJaKanaState } from "../core/ja-leitner.ts";
+import {
+  applyJaKanaEvent,
+  createInitialJaKanaState,
+} from "../core/ja-leitner.ts";
 import {
   MAX_SYNC_BATCH_SIZE,
   type JaKanaSnapshot,
@@ -7,6 +10,7 @@ import {
   type SyncResponse,
 } from "../core/sync-types.ts";
 import {
+  cardBucketKey,
   createKoeStorage,
   createNetworkClient,
   createReviewEventFactory,
@@ -1051,5 +1055,716 @@ test("Regression L1: concurrent enqueue while readMeta() is blocked is never ove
     expect(client.getState().configured).toBe(false);
     expect(client.getState().status).toBe("idle");
     expect(client.getState().cursor).toBe(20);
+  }
+});
+
+test("Regression PR-5 N2: 2nd-bucket quota failure during sync rolls back 1st bucket, preserves both outbox events, and prevents double-counting across restarts", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const byBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const key = cardBucketKey(id);
+    if (!byBucket.has(key)) {
+      byBucket.set(key, id);
+    }
+  }
+  const sorted = Array.from(byBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [firstBucketKey, firstEntity] = sorted[0];
+  const [secondBucketKey, secondEntity] = sorted[1];
+
+  const base = createMemoryBackend();
+  const quotaOnSecondBucket: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      if (key === secondBucketKey) {
+        const err = new Error("quota exceeded on 2nd bucket") as Error & {
+          code: string;
+        };
+        err.code = "ERR_NSH_QUOTA_EXCEEDED";
+        throw err;
+      }
+      return base.setItem(key, value);
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: quotaOnSecondBucket });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000012",
+    now: () => 1_700_000_000_000,
+  });
+
+  const ev1 = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: firstEntity,
+    kind: "ja_kana_quiz",
+    payload: { correct: true },
+    occurred_at: 1_700_000_001_000,
+  });
+  const ev2 = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: secondEntity,
+    kind: "ja_kana_quiz",
+    payload: { correct: true },
+    occurred_at: 1_700_000_002_000,
+  });
+
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () =>
+        Response.json({
+          accepted_event_ids: [ev1.event_id, ev2.event_id],
+          snapshots: [
+            makeJaSnapshot(firstEntity, 10, 1),
+            makeJaSnapshot(secondEntity, 11, 1),
+          ],
+          cursor: 11,
+          server_seq: 11,
+        } satisfies SyncResponse),
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+
+  await client.enqueueEvents([ev1, ev2]);
+  const run = await client.syncNow();
+
+  expect(run.ok).toBe(false);
+  expect(run.status).toBe("error");
+  expect(run.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+
+  const assertZeroDoubleCount = async (targetStorage: ReturnType<typeof createKoeStorage>) => {
+    const view = await targetStorage.withOutboxLock(async () => ({
+      snapshots: await targetStorage.getAllSnapshots(),
+      outbox: await targetStorage.readOutbox(),
+    }));
+    // Neither bucket may retain half-committed snapshots, and both outbox events remain.
+    expect(view.snapshots).toHaveLength(0);
+    expect(view.outbox.map((e) => e.event_id)).toEqual([ev1.event_id, ev2.event_id]);
+
+    // Replaying pending outbox events on top of persisted snapshots yields exact seen_count === 1 (zero double-counting).
+    for (const entityId of [firstEntity, secondEntity]) {
+      const persisted = view.snapshots.find((s) => s.entity_id === entityId);
+      let state =
+        persisted?.channel === "ja"
+          ? persisted.state
+          : createInitialJaKanaState();
+      for (const ev of view.outbox) {
+        if (ev.entity_id === entityId && ev.channel === "ja") {
+          state = applyJaKanaEvent(state, ev);
+        }
+      }
+      expect(state.seen_count).toBe(1);
+      expect(state.correct_count).toBe(1);
+      expect(state.box).toBe(1);
+    }
+  };
+
+  expect(await base.getItem(firstBucketKey)).toBeNull();
+  expect(await base.getItem(secondBucketKey)).toBeNull();
+  await assertZeroDoubleCount(storage);
+
+  // Recreate storage and client over the same backend (simulating app restart).
+  const restartedStorage = createKoeStorage({ backend: base });
+  const restartedClient = createSyncClient({
+    storage: restartedStorage,
+    networkClient: createNetworkClient({ isOnline: () => true }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+  await restartedClient.hydrate();
+  expect(restartedClient.getState().pendingCount).toBe(2);
+  expect(restartedClient.getState().cursor).toBe(0);
+  await assertZeroDoubleCount(restartedStorage);
+});
+
+test("Regression PR-5 N1: concurrent withOutboxLock reader never observes new snapshot paired with uncleaned outbox", async () => {
+  const base = createMemoryBackend();
+  const targetEntity = "ja:a";
+  const targetBucketKey = cardBucketKey(targetEntity);
+
+  let releaseSnapshotWrite!: () => void;
+  let snapshotWriteEntered!: () => void;
+  const snapshotWriteEnteredPromise = new Promise<void>((resolve) => {
+    snapshotWriteEntered = resolve;
+  });
+
+  const hookedBackend: StorageBackend = {
+    getItem: (k) => base.getItem(k),
+    async setItem(key, value) {
+      await base.setItem(key, value);
+      if (key === targetBucketKey) {
+        // Pause immediately AFTER the new snapshot bucket has been written,
+        // BEFORE outbox cleanup runs -> without a unified withOutboxLock critical section,
+        // a concurrent reader would observe (new snapshot, old uncleaned outbox).
+        snapshotWriteEntered();
+        await new Promise<void>((resolve) => {
+          releaseSnapshotWrite = resolve;
+        });
+      }
+    },
+    removeItem: (k) => base.removeItem(k),
+    keys: () => base.keys(),
+    clear: () => base.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: hookedBackend });
+  const makeEvent = createReviewEventFactory({
+    deviceId: "dev_01J00000000000000000000013",
+    now: () => 1_700_000_000_000,
+  });
+  const ev = makeEvent({
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: targetEntity,
+    kind: "ja_kana_quiz",
+    payload: { correct: true },
+  });
+
+  const client = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () =>
+        Response.json({
+          accepted_event_ids: [ev.event_id],
+          snapshots: [makeJaSnapshot(targetEntity, 5, 1)],
+          cursor: 5,
+          server_seq: 5,
+        } satisfies SyncResponse),
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "tok",
+  });
+
+  await client.enqueueEvent(ev);
+  const syncPromise = client.syncNow();
+
+  // Wait until snapshot bucket is written on disk while outbox still has [ev].
+  await snapshotWriteEnteredPromise;
+  expect(await base.getItem(targetBucketKey)).not.toBeNull();
+  expect(JSON.parse((await base.getItem("outbox")) ?? "[]")).toHaveLength(1);
+
+  // Launch a concurrent reader through storage.withOutboxLock().
+  let readerSettledBeforeRelease = false;
+  const readerPromise = storage.withOutboxLock(async () => {
+    const snapshots = await storage.getAllSnapshots();
+    const outbox = await storage.readOutbox();
+    return { snapshots, outbox };
+  });
+  void readerPromise.then(() => {
+    readerSettledBeforeRelease = true;
+  });
+
+  // Yield macrotask to confirm reader is blocked while sync holds the lock.
+  await new Promise((r) => setTimeout(r, 10));
+  expect(readerSettledBeforeRelease).toBe(false);
+
+  // Unblock snapshot write so sync finishes outbox cleanup inside the same lock.
+  releaseSnapshotWrite();
+  const [observed, run] = await Promise.all([readerPromise, syncPromise]);
+
+  expect(run.ok).toBe(true);
+  // Reader MUST observe mutually consistent (new snapshot, cleaned empty outbox).
+  expect(observed.snapshots).toHaveLength(1);
+  expect(observed.snapshots[0].entity_id).toBe(targetEntity);
+  expect(observed.snapshots[0].last_seq).toBe(5);
+  expect(observed.outbox).toHaveLength(0);
+});
+
+test("Regression Fix R1: outbox write failure at exact quota ceiling rolls back shrinking+growing buckets regardless of response order and propagates rollback errors", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const byBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const key = cardBucketKey(id);
+    if (!byBucket.has(key)) {
+      byBucket.set(key, id);
+    }
+  }
+  const sorted = Array.from(byBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [bucketAKey, entityA] = sorted[0];
+  const [bucketBKey, entityB] = sorted[1];
+
+  // Bucket A SHRINKS on update (larger originalRaw -> smaller writtenRaw).
+  // Bucket B GROWS on update (smaller originalRaw -> larger writtenRaw).
+  const oldSnapA: JaKanaSnapshot = {
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: entityA,
+    last_seq: 1,
+    updated_at: 1_700_000_001_000,
+    state: {
+      ...createInitialJaKanaState(),
+      status: "learning",
+      box: 2,
+      seen_count: 100000,
+      correct_count: 100000,
+      wrong_count: 100000,
+      streak: 100000,
+      last_reviewed_at: 1_700_000_001_000,
+      next_due_at: 1_700_000_999_999,
+    },
+  };
+  const newSnapA: JaKanaSnapshot = {
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: entityA,
+    last_seq: 5,
+    updated_at: 1_700_000_005_000,
+    state: {
+      ...createInitialJaKanaState(),
+      status: "lit",
+      box: 5,
+      seen_count: 5,
+      correct_count: 5,
+      wrong_count: 0,
+      streak: 5,
+      last_reviewed_at: null,
+      next_due_at: null,
+    },
+  };
+  const oldSnapB: JaKanaSnapshot = {
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: entityB,
+    last_seq: 1,
+    updated_at: 1_700_000_001_000,
+    state: {
+      ...createInitialJaKanaState(),
+      status: "lit",
+      box: 1,
+      seen_count: 1,
+      correct_count: 1,
+      wrong_count: 0,
+      streak: 1,
+      last_reviewed_at: null,
+      next_due_at: null,
+    },
+  };
+  const newSnapB: JaKanaSnapshot = {
+    channel: "ja",
+    entity_type: "ja_kana",
+    entity_id: entityB,
+    last_seq: 5,
+    updated_at: 1_700_000_005_000,
+    state: {
+      ...createInitialJaKanaState(),
+      status: "learning",
+      box: 2,
+      seen_count: 10000000,
+      correct_count: 10000000,
+      wrong_count: 10000000,
+      streak: 10000000,
+      last_reviewed_at: 1_700_000_005_000,
+      next_due_at: 1_700_000_999_999,
+    },
+  };
+
+  // Sanity-check the size asymmetry: A strictly shrinks, B strictly grows more than A shrinks.
+  const oldRawA = JSON.stringify({ [entityA]: oldSnapA });
+  const newRawA = JSON.stringify({ [entityA]: newSnapA });
+  const oldRawB = JSON.stringify({ [entityB]: oldSnapB });
+  const newRawB = JSON.stringify({ [entityB]: newSnapB });
+  expect(utf8ByteLength(newRawA)).toBeLessThan(utf8ByteLength(oldRawA));
+  expect(utf8ByteLength(newRawB)).toBeGreaterThan(utf8ByteLength(oldRawB));
+  expect(
+    utf8ByteLength(newRawA) + utf8ByteLength(newRawB),
+  ).toBeGreaterThan(utf8ByteLength(oldRawA) + utf8ByteLength(oldRawB));
+
+  // Part A: Exact quota ceiling + reverse response order [B, A] + injected outbox write failure.
+  {
+    const map = new Map<string, string>();
+    let quotaCapBytes: number | undefined;
+    let failNextOutboxTrim = false;
+
+    const totalBytesWith = (nextKey?: string, nextVal?: string): number => {
+      let total = 0;
+      for (const [k, v] of map.entries()) {
+        if (k === nextKey) continue;
+        total += utf8ByteLength(k) + utf8ByteLength(v);
+      }
+      if (nextKey !== undefined && nextVal !== undefined) {
+        total += utf8ByteLength(nextKey) + utf8ByteLength(nextVal);
+      }
+      return total;
+    };
+
+    const cappedBackend: StorageBackend = {
+      async getItem(key) {
+        return map.has(key) ? map.get(key)! : null;
+      },
+      async setItem(key, value) {
+        if (key === "outbox" && failNextOutboxTrim) {
+          failNextOutboxTrim = false;
+          const err = new Error("Injected outbox write quota failure") as Error & {
+            code: string;
+          };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        if (
+          quotaCapBytes !== undefined &&
+          totalBytesWith(key, value) > quotaCapBytes
+        ) {
+          const err = new Error("Quota ceiling hit") as Error & { code: string };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        map.set(key, value);
+      },
+      async removeItem(key) {
+        map.delete(key);
+      },
+      async keys() {
+        return Array.from(map.keys());
+      },
+      async clear() {
+        map.clear();
+      },
+    };
+
+    const storage = createKoeStorage({ backend: cappedBackend });
+    await storage.putSnapshots([oldSnapA, oldSnapB]);
+    await storage.writeMeta({
+      schema_version: 1,
+      device_id: "dev_01J00000000000000000000014",
+      sync_cursor: 0,
+      last_server_seq: 0,
+      last_synced_at: null,
+    });
+
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000014",
+      now: () => 1_700_000_005_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: entityA,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev.event_id],
+            // Intentionally return [B, A] in reverse bucket order!
+            snapshots: [newSnapB, newSnapA],
+            cursor: 5,
+            server_seq: 5,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    await client.enqueueEvent(ev);
+
+    // Freeze quota cap at EXACT post-snapshot-write usage (A shrunk + B grew + existing meta/outbox).
+    // If rollback attempted to restore A before shrinking B back, it would exceed quotaCapBytes!
+    const preSyncBytes = totalBytesWith();
+    const netGrowthBytes =
+      utf8ByteLength(newRawA) +
+      utf8ByteLength(newRawB) -
+      (utf8ByteLength(oldRawA) + utf8ByteLength(oldRawB));
+    quotaCapBytes = preSyncBytes + netGrowthBytes;
+    failNextOutboxTrim = true;
+
+    const run = await client.syncNow();
+    expect(run.ok).toBe(false);
+    expect(run.errorCode).toBe("ERR_NSH_QUOTA_EXCEEDED");
+    expect(run.appliedSnapshots).toBe(0);
+    expect(run.acceptedCount).toBe(0);
+
+    // Both A and B MUST be completely restored to last_seq=1, with outbox intact and cursor=0.
+    const verified = await storage.withOutboxLock(async () => ({
+      a: await storage.getSnapshot(entityA),
+      b: await storage.getSnapshot(entityB),
+      outbox: await storage.readOutbox(),
+      meta: await storage.readMeta(),
+    }));
+    expect(verified.a?.last_seq).toBe(1);
+    expect(verified.b?.last_seq).toBe(1);
+    expect(map.get(bucketAKey)).toBe(oldRawA);
+    expect(map.get(bucketBKey)).toBe(oldRawB);
+    expect(verified.outbox).toHaveLength(1);
+    expect(verified.meta.sync_cursor).toBe(0);
+  }
+
+  // Part B: If rollback itself encounters a backend error, SyncClient MUST propagate it loudly (never silently report appliedSnapshots=0).
+  {
+    const base = createMemoryBackend();
+    let failOutboxOnce = false;
+    let failRollbackBucketA = false;
+
+    const brokenRollbackBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === "outbox" && failOutboxOnce) {
+          failOutboxOnce = false;
+          failRollbackBucketA = true;
+          const err = new Error("outbox write failed") as Error & { code: string };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        if (key === bucketAKey && failRollbackBucketA) {
+          failRollbackBucketA = false;
+          throw new Error("disk error during rollback");
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: brokenRollbackBackend });
+    await storage.putSnapshots([oldSnapA, oldSnapB]);
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000015",
+      now: () => 1_700_000_005_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: entityA,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev.event_id],
+            snapshots: [newSnapB, newSnapA],
+            cursor: 5,
+            server_seq: 5,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    await client.enqueueEvent(ev);
+    failOutboxOnce = true;
+
+    let propagatedErr: unknown;
+    try {
+      await client.syncNow();
+    } catch (err) {
+      propagatedErr = err;
+    }
+    expect(propagatedErr instanceof Error).toBe(true);
+    expect((propagatedErr as Error).message).toContain("Failed to roll back snapshot bucket");
+  }
+});
+
+test("Regression Fix R3: configure() while putSnapshots() is in flight rolls back buckets and leaves outbox intact; writeOutbox() defines atomic commit boundary", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const byBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const key = cardBucketKey(id);
+    if (!byBucket.has(key)) {
+      byBucket.set(key, id);
+    }
+  }
+  const sorted = Array.from(byBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [firstBucketKey, firstEntity] = sorted[0];
+  const [secondBucketKey, secondEntity] = sorted[1];
+
+  // Part A: configure({ token: "" }) arrives after 1st bucket wrote, before putSnapshots() returns.
+  // Both buckets MUST be rolled back, outbox MUST remain intact, cursor MUST stay 0.
+  {
+    const base = createMemoryBackend();
+    let secondBucketStarted!: () => void;
+    const secondBucketStartedPromise = new Promise<void>((resolve) => {
+      secondBucketStarted = resolve;
+    });
+    let releaseSecondBucket!: () => void;
+    let interceptSecondOnce = true;
+
+    const hookedBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey && interceptSecondOnce) {
+          interceptSecondOnce = false;
+          secondBucketStarted();
+          await new Promise<void>((resolve) => {
+            releaseSecondBucket = resolve;
+          });
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: hookedBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000016",
+      now: () => 1_700_000_000_000,
+    });
+    const ev1 = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: firstEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+    const ev2 = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: secondEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev1.event_id, ev2.event_id],
+            snapshots: [
+              makeJaSnapshot(firstEntity, 10, 2),
+              makeJaSnapshot(secondEntity, 11, 2),
+            ],
+            cursor: 11,
+            server_seq: 11,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "active-token",
+    });
+
+    await client.enqueueEvents([ev1, ev2]);
+    const syncPromise = client.syncNow();
+
+    // Wait until 1st bucket has been written and 2nd bucket is in flight inside putSnapshots().
+    await secondBucketStartedPromise;
+    expect(await base.getItem(firstBucketKey)).not.toBeNull();
+
+    // Supersede config BEFORE putSnapshots() returns.
+    client.configure({ token: "" });
+    releaseSecondBucket();
+
+    const run = await syncPromise;
+    expect(run.ok).toBe(false);
+    expect(run.errorCode).toBe("CONFIG_CHANGED");
+    expect(run.appliedSnapshots).toBe(0);
+    expect(run.acceptedCount).toBe(0);
+    expect(run.pendingCount).toBe(2);
+
+    // Both snapshots rolled back, outbox completely untouched, cursor still 0.
+    expect(await base.getItem(firstBucketKey)).toBeNull();
+    expect(await base.getItem(secondBucketKey)).toBeNull();
+    expect(await storage.getAllSnapshots()).toHaveLength(0);
+    expect((await storage.readOutbox()).map((e) => e.event_id)).toEqual([
+      ev1.event_id,
+      ev2.event_id,
+    ]);
+    expect((await storage.readMeta()).sync_cursor).toBe(0);
+    expect(client.getState().configured).toBe(false);
+    expect(client.getState().pendingCount).toBe(2);
+  }
+
+  // Part B: configure({ token: "" }) arrives DURING writeOutbox() (the atomic commit point).
+  // Both snapshots and outbox trim stay committed together, and reconciled state matches persistence.
+  {
+    const base = createMemoryBackend();
+    let outboxWriteStarted!: () => void;
+    const outboxWriteStartedPromise = new Promise<void>((resolve) => {
+      outboxWriteStarted = resolve;
+    });
+    let releaseOutboxWrite!: () => void;
+    let interceptOutboxTrim = false;
+
+    const hookedBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === "outbox" && interceptOutboxTrim) {
+          interceptOutboxTrim = false;
+          outboxWriteStarted();
+          await new Promise<void>((resolve) => {
+            releaseOutboxWrite = resolve;
+          });
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: hookedBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000017",
+      now: () => 1_700_000_000_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: firstEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev.event_id],
+            snapshots: [makeJaSnapshot(firstEntity, 10, 2)],
+            cursor: 10,
+            server_seq: 10,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "active-token",
+    });
+
+    await client.enqueueEvent(ev);
+    interceptOutboxTrim = true;
+    const syncPromise = client.syncNow();
+
+    await outboxWriteStartedPromise;
+    client.configure({ token: "" });
+    releaseOutboxWrite();
+
+    const run = await syncPromise;
+    expect(run.ok).toBe(false);
+    expect(run.errorCode).toBe("CONFIG_CHANGED");
+    expect(run.appliedSnapshots).toBe(1);
+    expect(run.acceptedCount).toBe(1);
+    expect(run.pendingCount).toBe(0);
+
+    // Persisted snapshots and trimmed outbox are mutually consistent, matching reconciled state.
+    expect((await storage.getSnapshot(firstEntity))?.last_seq).toBe(10);
+    expect(await storage.readOutbox()).toHaveLength(0);
+    expect(client.getState().configured).toBe(false);
+    expect(client.getState().status).toBe("idle");
+    expect(client.getState().pendingCount).toBe(0);
   }
 });

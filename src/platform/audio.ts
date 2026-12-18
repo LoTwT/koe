@@ -109,6 +109,7 @@ function validateSeekSeconds(seconds: number): number {
  */
 export class VoicePlayer {
   private readonly createPlayer: AudioPlayerFactory;
+  private readonly defaultRate: number;
   private activePlayer: AudioPlayerLike | null = null;
   private activePlayerDisposed = false;
   private activeUnsubs: Array<() => void> = [];
@@ -120,6 +121,8 @@ export class VoicePlayer {
   private activeInstancePlayOpSeq = 0;
   /** Non-null while `activePlayer.play()` is still pending; blocks overlapping reuse (M2). */
   private inFlightPlayOpSeq: number | null = null;
+  /** Non-null during synchronous new-player initialization (`createPlayer`/listeners/initial `seek`). */
+  private initializingOpSeq: number | null = null;
   /** Last `playOpSeq` for which failure handling and `onError` already ran (deduplicates dual paths). */
   private reportedErrorOpSeq = -1;
 
@@ -147,7 +150,8 @@ export class VoicePlayer {
     this.createPlayer =
       options.createPlayer ??
       ((src, playerOptions) => new AudioPlayer(src, playerOptions));
-    this.playbackRate = validateRate(options.defaultRate ?? 1.0);
+    this.defaultRate = validateRate(options.defaultRate ?? 1.0);
+    this.playbackRate = this.defaultRate;
     this.playbackVolume = validateVolume(options.defaultVolume ?? 1.0);
   }
 
@@ -223,10 +227,13 @@ export class VoicePlayer {
       throw new RangeError("VoicePlayer.play requires a non-empty source");
     }
 
+    const isSourceSwitch = this.currentSrc !== src;
     const nextRate =
       options.rate !== undefined
         ? validateRate(options.rate)
-        : this.playbackRate;
+        : isSourceSwitch
+          ? this.defaultRate
+          : this.playbackRate;
     const nextVolume =
       options.volume !== undefined
         ? validateVolume(options.volume)
@@ -281,24 +288,48 @@ export class VoicePlayer {
     const opSeq = ++this.playOpSeq;
     this.activeInstancePlayOpSeq = opSeq;
 
-    const player = this.createPlayer(src, {
-      rate: nextRate,
-      volume: nextVolume,
-      loop: options.loop ?? false,
-    });
+    let player: AudioPlayerLike;
+    this.initializingOpSeq = opSeq;
+    try {
+      player = this.createPlayer(src, {
+        rate: nextRate,
+        volume: nextVolume,
+        loop: options.loop ?? false,
+      });
 
-    this.activePlayer = player;
-    this.activePlayerDisposed = false;
-    this.currentSrc = src;
-    this.currentTimeSec = startAt ?? 0;
-    this.durationSec = Number.NaN;
-    this.isBuffering = false;
-    this.currentState = "loading";
+      this.activePlayer = player;
+      this.activePlayerDisposed = false;
+      this.currentSrc = src;
+      this.currentTimeSec = startAt ?? 0;
+      this.durationSec = Number.NaN;
+      this.isBuffering = false;
+      this.currentState = "loading";
 
-    this.attachPlayerListeners(player, src, instanceGen);
+      this.attachPlayerListeners(player, src, instanceGen);
 
-    if (startAt !== undefined && startAt > 0) {
-      player.seek(startAt);
+      if (startAt !== undefined && startAt > 0) {
+        player.seek(startAt);
+      }
+    } catch (err) {
+      this.handleInitializationFailure(
+        src,
+        instanceGen,
+        opSeq,
+        toAudioErrorInfo(err),
+      );
+      throw err;
+    } finally {
+      if (this.initializingOpSeq === opSeq) {
+        this.initializingOpSeq = null;
+      }
+    }
+
+    if (
+      this.playOpSeq !== opSeq ||
+      this.instanceGeneration !== instanceGen ||
+      this.activePlayer !== player
+    ) {
+      return;
     }
 
     this.emitState();
@@ -393,6 +424,46 @@ export class VoicePlayer {
     return true;
   }
 
+  /**
+   * Handles synchronous failures during `createPlayer()`, listener wiring, or initial seek:
+   * - Cleans up any partially initialized player instance.
+   * - Resets playback snapshot to a clean, consistent idle state (`src: null`, `state: "idle"`,
+   *   `rate: defaultRate`, `buffering: false`, `lastError: errorInfo`).
+   * - Deduplicates `onError` notification via `reportedErrorOpSeq`.
+   */
+  private handleInitializationFailure(
+    src: string,
+    instanceGen: number,
+    opSeq: number,
+    errorInfo: AudioErrorInfo,
+  ): boolean {
+    if (
+      this.instanceGeneration !== instanceGen ||
+      this.playOpSeq !== opSeq ||
+      this.reportedErrorOpSeq === opSeq
+    ) {
+      return false;
+    }
+    this.reportedErrorOpSeq = opSeq;
+    if (this.initializingOpSeq === opSeq) {
+      this.initializingOpSeq = null;
+    }
+
+    this.instanceGeneration += 1;
+    this.disposeActivePlayer();
+    this.currentSrc = null;
+    this.currentState = "idle";
+    this.currentTimeSec = 0;
+    this.durationSec = Number.NaN;
+    this.isBuffering = false;
+    this.playbackRate = this.defaultRate;
+    this.lastErrorInfo = errorInfo;
+    this.emitProgress();
+    this.emitState();
+    this.emitError(errorInfo, src);
+    return true;
+  }
+
   pause(): void {
     this.playOpSeq += 1;
     if (this.activePlayer === null || this.activePlayerDisposed) {
@@ -460,7 +531,11 @@ export class VoicePlayer {
     src: string,
     instanceGen: number,
   ): void {
+    // Bind `this.activeUnsubs` BEFORE registering the first listener so that if any
+    // mid-registration `player.on(...)` throws, `disposeActivePlayer()` unsubscribes
+    // every previously registered listener cleanly.
     const unsubs: Array<() => void> = [];
+    this.activeUnsubs = unsubs;
 
     unsubs.push(
       player.on("load", (load) => {
@@ -517,17 +592,14 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("error", (error) => {
-        this.handlePlaybackFailure(
-          player,
-          src,
-          instanceGen,
-          this.activeInstancePlayOpSeq,
-          error,
-        );
+        const opSeq = this.activeInstancePlayOpSeq;
+        if (this.initializingOpSeq === opSeq) {
+          this.handleInitializationFailure(src, instanceGen, opSeq, error);
+        } else {
+          this.handlePlaybackFailure(player, src, instanceGen, opSeq, error);
+        }
       }),
     );
-
-    this.activeUnsubs = unsubs;
   }
 
   private disposeActivePlayer(): void {

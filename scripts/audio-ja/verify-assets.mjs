@@ -21,6 +21,8 @@ import {
 } from "../../src/ja/kana-manifest.ts";
 
 export const EXPECTED_CODEC = "aac";
+export const EXPECTED_FORMAT_TOKENS = ["mp4", "m4a", "mov"];
+export const EXPECTED_MAJOR_BRANDS = ["m4a", "mp42", "isom", "iso2", "mp41"];
 export const EXPECTED_SAMPLE_RATE = 44100;
 export const EXPECTED_CHANNELS = 1;
 export const MAX_DURATION_SECONDS = 5.0;
@@ -44,7 +46,7 @@ export function probeAudioFile(filePath, options = {}) {
         "-v",
         "error",
         "-show_entries",
-        "format=duration,format_name:stream=codec_name,codec_type,sample_rate,channels",
+        "format=duration,format_name:format_tags=major_brand:stream=codec_name,codec_type,sample_rate,channels",
         "-of",
         "json",
         absPath,
@@ -76,6 +78,7 @@ export function probeAudioFile(filePath, options = {}) {
     filePath: absPath,
     fileSizeBytes: st.size,
     formatName: String(parsed.format?.format_name ?? ""),
+    majorBrand: String(parsed.format?.tags?.major_brand ?? "").trim(),
     codecName: String(audioStream.codec_name ?? ""),
     sampleRate,
     channels,
@@ -85,6 +88,11 @@ export function probeAudioFile(filePath, options = {}) {
 
 export function validateAudioProbe(probe, constraints = {}) {
   const expectedCodec = constraints.expectedCodec ?? EXPECTED_CODEC;
+  const expectedFormatTokens =
+    constraints.expectedFormatTokens ?? EXPECTED_FORMAT_TOKENS;
+  const expectedMajorBrands = (
+    constraints.expectedMajorBrands ?? EXPECTED_MAJOR_BRANDS
+  ).map((brand) => String(brand).trim().toLowerCase());
   const expectedSampleRate =
     constraints.expectedSampleRate ?? EXPECTED_SAMPLE_RATE;
   const expectedChannels = constraints.expectedChannels ?? EXPECTED_CHANNELS;
@@ -93,6 +101,30 @@ export function validateAudioProbe(probe, constraints = {}) {
   const errors = [];
   if (probe.fileSizeBytes <= 0) {
     errors.push("file is empty");
+  }
+  const formatTokens = String(probe.formatName ?? "")
+    .toLowerCase()
+    .split(",")
+    .map((token) => token.trim())
+    .filter(Boolean);
+  const hasExpectedContainer = formatTokens.some((token) =>
+    expectedFormatTokens.includes(token),
+  );
+  if (!hasExpectedContainer) {
+    errors.push(
+      `expected M4A/MP4 container (${expectedFormatTokens.join("/")}), got "${probe.formatName}"`,
+    );
+  }
+  const normalizedMajorBrand = String(probe.majorBrand ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    !normalizedMajorBrand ||
+    !expectedMajorBrands.includes(normalizedMajorBrand)
+  ) {
+    errors.push(
+      `expected M4A/MP4 major_brand (${expectedMajorBrands.join("/")}), got "${probe.majorBrand ?? ""}"`,
+    );
   }
   if (probe.codecName !== expectedCodec) {
     errors.push(
