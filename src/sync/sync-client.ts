@@ -523,37 +523,80 @@ export class SyncClient {
   }
 
   /**
+   * Shared persisted-state reader (L1):
+   * Reads `meta` under `withMetaLock` first, then enters `withOutboxLock` to read
+   * the freshest outbox length and publish state inside the same critical section.
+   * Prevents an enqueue completed during `readMeta()` from being overwritten by a
+   * stale `pendingCount`.
+   */
+  private async readAndPublishPersistedState(
+    expectedConfigVersion: number,
+    mode: "hydrate" | "reconcile",
+  ): Promise<{
+    readonly versionMatched: boolean;
+    readonly pendingCount: number;
+    readonly cursor: number;
+  }> {
+    const meta = await this.storage.withMetaLock(() => this.storage.readMeta());
+    return this.storage.withOutboxLock(async () => {
+      const pendingCount = (await this.storage.readOutbox()).length;
+      if (this.configVersion !== expectedConfigVersion) {
+        return {
+          versionMatched: false,
+          pendingCount,
+          cursor: meta.sync_cursor,
+        };
+      }
+      // Do not stomp an active sync run that already owns this configVersion.
+      if (this.inflightConfigVersion !== expectedConfigVersion) {
+        const configured = this.isConfigured();
+        if (mode === "hydrate") {
+          const offline = !this.networkClient.isOnline();
+          const status: SyncStatus = !configured
+            ? "idle"
+            : offline
+              ? "offline"
+              : meta.last_synced_at !== null && pendingCount === 0
+                ? "synced"
+                : "idle";
+          this.setState({
+            cursor: meta.sync_cursor,
+            lastServerSeq: meta.last_server_seq,
+            lastSyncedAt: meta.last_synced_at,
+            pendingCount,
+            configured,
+            status,
+          });
+        } else {
+          const nextStatus: SyncStatus | undefined = !configured
+            ? "idle"
+            : pendingCount > 0 && this.stateValue.status === "synced"
+              ? "idle"
+              : undefined;
+          this.setState({
+            cursor: meta.sync_cursor,
+            lastServerSeq: meta.last_server_seq,
+            lastSyncedAt: meta.last_synced_at,
+            pendingCount,
+            configured,
+            ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+          });
+        }
+      }
+      return {
+        versionMatched: true,
+        pendingCount,
+        cursor: meta.sync_cursor,
+      };
+    });
+  }
+
+  /**
    * Hydrates cursor, last sync metadata, and pending outbox count from storage.
    * Unconfigured clients always restore to local mode (`status: "idle"`).
    */
   async hydrate(): Promise<SyncState> {
-    const startConfigVersion = this.configVersion;
-    const [meta, pendingCount] = await Promise.all([
-      this.storage.withMetaLock(() => this.storage.readMeta()),
-      this.storage.withOutboxLock(
-        async () => (await this.storage.readOutbox()).length,
-      ),
-    ]);
-    if (this.configVersion !== startConfigVersion) {
-      return this.stateValue;
-    }
-    const configured = this.isConfigured();
-    const offline = !this.networkClient.isOnline();
-    const status: SyncStatus = !configured
-      ? "idle"
-      : offline
-        ? "offline"
-        : meta.last_synced_at !== null && pendingCount === 0
-          ? "synced"
-          : "idle";
-    this.setState({
-      cursor: meta.sync_cursor,
-      lastServerSeq: meta.last_server_seq,
-      lastSyncedAt: meta.last_synced_at,
-      pendingCount,
-      configured,
-      status,
-    });
+    await this.readAndPublishPersistedState(this.configVersion, "hydrate");
     return this.stateValue;
   }
 
@@ -569,33 +612,17 @@ export class SyncClient {
     let attempts = 0;
     while (true) {
       const observedVersion = this.configVersion;
-      const [meta, pendingCount] = await Promise.all([
-        this.storage.withMetaLock(() => this.storage.readMeta()),
-        this.storage.withOutboxLock(
-          async () => (await this.storage.readOutbox()).length,
-        ),
-      ]);
-
-      if (this.configVersion === observedVersion) {
-        const configured = this.isConfigured();
-        // Do not stomp an active newer sync run that has already claimed this configVersion.
-        if (this.inflightConfigVersion !== observedVersion) {
-          this.setState({
-            cursor: meta.sync_cursor,
-            lastServerSeq: meta.last_server_seq,
-            lastSyncedAt: meta.last_synced_at,
-            pendingCount,
-            configured,
-            ...(!configured ? { status: "idle" } : {}),
-          });
-        }
-        return { pendingCount, cursor: meta.sync_cursor };
+      const result = await this.readAndPublishPersistedState(
+        observedVersion,
+        "reconcile",
+      );
+      if (result.versionMatched || attempts >= 2) {
+        return {
+          pendingCount: result.pendingCount,
+          cursor: result.cursor,
+        };
       }
-
       attempts += 1;
-      if (attempts >= 3) {
-        return { pendingCount, cursor: meta.sync_cursor };
-      }
     }
   }
 

@@ -863,3 +863,193 @@ test("Regression N2: configure() during post-response persistence/meta write nev
   expect(rehydrated.pendingCount).toBe(0);
   expect(rehydrated.cursor).toBe(10);
 });
+
+test("Regression L1: concurrent enqueue while readMeta() is blocked is never overwritten by hydrate() or config-cancel reconcile", async () => {
+  // Part A: Configured hydrate() when meta was previously synced and an enqueue lands during readMeta().
+  {
+    const base = createMemoryBackend();
+    await base.setItem(
+      "meta",
+      JSON.stringify({
+        schema_version: 1,
+        device_id: "dev_01J00000000000000000000010",
+        sync_cursor: 15,
+        last_server_seq: 15,
+        last_synced_at: 1_700_000_000_000,
+      }),
+    );
+
+    let metaReadEntered!: () => void;
+    const metaReadEnteredPromise = new Promise<void>((resolve) => {
+      metaReadEntered = resolve;
+    });
+    let releaseMetaRead!: () => void;
+    let blockedOnce = false;
+
+    const hookedBackend: StorageBackend = {
+      async getItem(key) {
+        if (key === "meta" && !blockedOnce) {
+          blockedOnce = true;
+          metaReadEntered();
+          await new Promise<void>((resolve) => {
+            releaseMetaRead = resolve;
+          });
+        }
+        return base.getItem(key);
+      },
+      setItem: (k, v) => base.setItem(k, v),
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: hookedBackend });
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({ isOnline: () => true }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "active-token",
+    });
+
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000010",
+      now: () => 1_700_000_001_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:a",
+      kind: "ja_kana_listen",
+      payload: { source: "chart" },
+    });
+
+    const hydratePromise = client.hydrate();
+    await metaReadEnteredPromise;
+
+    // Enqueue completes while hydrate() is still awaiting readMeta().
+    const enq = await client.enqueueEvent(ev);
+    expect(enq.ok).toBe(true);
+    expect((await client.getPendingEvents())).toHaveLength(1);
+
+    releaseMetaRead();
+    const state = await hydratePromise;
+
+    // hydrate() MUST read fresh outbox under withOutboxLock AFTER readMeta(),
+    // preserving pendingCount === 1 and NEVER reporting "synced".
+    expect(state.pendingCount).toBe(1);
+    expect(state.status).toBe("idle");
+    expect(state.cursor).toBe(15);
+    expect(client.getState().pendingCount).toBe(1);
+    expect(client.getState().status).toBe("idle");
+  }
+
+  // Part B: Config-cancel reconcile when an enqueue lands while reconcile's readMeta() is blocked.
+  {
+    const base = createMemoryBackend();
+    let metaWriteCount = 0;
+    let releaseMetaWrite!: () => void;
+    let metaWriteEntered!: () => void;
+    const metaWriteEnteredPromise = new Promise<void>((resolve) => {
+      metaWriteEntered = resolve;
+    });
+
+    let blockNextMetaRead = false;
+    let reconcileMetaReadEntered!: () => void;
+    const reconcileMetaReadEnteredPromise = new Promise<void>((resolve) => {
+      reconcileMetaReadEntered = resolve;
+    });
+    let releaseReconcileMetaRead!: () => void;
+
+    const hookedBackend: StorageBackend = {
+      async getItem(key) {
+        if (key === "meta" && blockNextMetaRead) {
+          blockNextMetaRead = false;
+          reconcileMetaReadEntered();
+          await new Promise<void>((resolve) => {
+            releaseReconcileMetaRead = resolve;
+          });
+        }
+        return base.getItem(key);
+      },
+      async setItem(key, value) {
+        if (key === "meta") {
+          metaWriteCount += 1;
+          if (metaWriteCount === 2) {
+            metaWriteEntered();
+            await new Promise<void>((resolve) => {
+              releaseMetaWrite = resolve;
+            });
+          }
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: hookedBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000011",
+      now: () => 1_700_000_000_000,
+    });
+    const ev1 = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:a",
+      kind: "ja_kana_listen",
+      payload: { source: "chart" },
+    });
+    const evDuringReconcile = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:i",
+      kind: "ja_kana_listen",
+      payload: { source: "drill" },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+          return Response.json({
+            accepted_event_ids: req.events.map((e) => e.event_id),
+            snapshots: [],
+            cursor: 20,
+            server_seq: 20,
+          } satisfies SyncResponse);
+        },
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "active-token",
+    });
+
+    await client.enqueueEvent(ev1);
+    const syncPromise = client.syncNow();
+    await metaWriteEnteredPromise;
+
+    // Cancel old sync via configure() and arm block on reconcile's readMeta().
+    client.configure({ token: "" });
+    blockNextMetaRead = true;
+    releaseMetaWrite();
+
+    // Enqueue a fresh event while reconcile is blocked inside readMeta().
+    await reconcileMetaReadEnteredPromise;
+    const enq = await client.enqueueEvent(evDuringReconcile);
+    expect(enq.ok).toBe(true);
+
+    releaseReconcileMetaRead();
+    const run = await syncPromise;
+
+    expect(run.ok).toBe(false);
+    expect(run.errorCode).toBe("CONFIG_CHANGED");
+    expect(run.pendingCount).toBe(1);
+    expect(await client.getPendingEvents()).toHaveLength(1);
+    expect(client.getState().pendingCount).toBe(1);
+    expect(client.getState().configured).toBe(false);
+    expect(client.getState().status).toBe("idle");
+    expect(client.getState().cursor).toBe(20);
+  }
+});
