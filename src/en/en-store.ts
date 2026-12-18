@@ -592,7 +592,7 @@ export class EnStore {
           if (this.sawSyncing || key !== this.lastObservedSyncKey) {
             this.sawSyncing = false;
             this.lastObservedSyncKey = key;
-            void this.refreshVocabCount();
+            void this.refreshVocabCount().catch(() => undefined);
           }
         }),
       );
@@ -1206,53 +1206,55 @@ export class EnStore {
           };
         }
 
-        // R3: Deduplicate authoritatively against persisted `(cards:xx, outbox)`
-        // under `withOutboxLock` inside the serialized vocab queue rather than
-        // relying on potentially unhydrated in-memory `this.state.vocabStates`.
-        const latestProjection = await this.readPersistedVocabProjectionDirectly();
-        if (this.disposed) {
-          return {
-            ok: false,
-            entityId,
-            code: "DISPOSED",
-            message: "工作台已卸载",
-          };
-        }
-
-        if (latestProjection.seq === this.vocabProjectionSeq) {
-          this.setState({
-            vocabStates: latestProjection.vocabStates,
-            vocabCount: latestProjection.vocabCount,
-          });
-        }
-
-        const existingEntry = latestProjection.vocabStates[entityId];
-        if (existingEntry !== undefined && !existingEntry.archived) {
-          return {
-            ok: true,
-            entityId,
-            lemma,
-            alreadyCollected: true,
-          };
-        }
-
-        if (!this.syncClient) {
-          const message = "同步客户端未就绪，暂时无法收藏生词";
-          this.setState({ vocabNotice: message });
-          return {
-            ok: false,
-            entityId,
-            code: "SYNC_CLIENT_UNAVAILABLE",
-            message,
-          };
-        }
-
-        this.setState({
-          collectingEntityId: entityId,
-          vocabNotice: null,
-        });
-
         try {
+          // R3 / R6: Deduplicate authoritatively against persisted `(cards:xx, outbox)`
+          // under `withOutboxLock` inside the serialized vocab queue and inside the
+          // structured `try/catch` so transient storage read failures never reject
+          // unhandled, never enqueue duplicates, and always surface `vocabNotice`.
+          const latestProjection =
+            await this.readPersistedVocabProjectionDirectly();
+          if (this.disposed) {
+            return {
+              ok: false,
+              entityId,
+              code: "DISPOSED",
+              message: "工作台已卸载",
+            };
+          }
+
+          if (latestProjection.seq === this.vocabProjectionSeq) {
+            this.setState({
+              vocabStates: latestProjection.vocabStates,
+              vocabCount: latestProjection.vocabCount,
+            });
+          }
+
+          const existingEntry = latestProjection.vocabStates[entityId];
+          if (existingEntry !== undefined && !existingEntry.archived) {
+            return {
+              ok: true,
+              entityId,
+              lemma,
+              alreadyCollected: true,
+            };
+          }
+
+          if (!this.syncClient) {
+            const message = "同步客户端未就绪，暂时无法收藏生词";
+            this.setState({ vocabNotice: message });
+            return {
+              ok: false,
+              entityId,
+              code: "SYNC_CLIENT_UNAVAILABLE",
+              message,
+            };
+          }
+
+          this.setState({
+            collectingEntityId: entityId,
+            vocabNotice: null,
+          });
+
           const buildEvent = await this.getEventFactory();
           const payload = {
             word: rawWord,
@@ -1364,8 +1366,15 @@ export class EnStore {
             alreadyCollected: false,
             event: validatedEvent,
           };
-        } catch {
-          const message = "收藏生词时发生异常，已保留原有词库";
+        } catch (err) {
+          const code =
+            typeof err === "object" &&
+            err !== null &&
+            "code" in err &&
+            typeof (err as { code?: unknown }).code === "string"
+              ? (err as { code: string }).code
+              : "COLLECT_ERROR";
+          const message = `收藏生词时发生异常，已保留原有词库（${code}）`;
           if (!this.disposed) {
             this.setState({
               collectingEntityId: null,
@@ -1375,7 +1384,7 @@ export class EnStore {
           return {
             ok: false,
             entityId,
-            code: "COLLECT_ERROR",
+            code,
             message,
           };
         }

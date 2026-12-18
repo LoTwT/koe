@@ -1545,6 +1545,86 @@ test("Regression Fix R3 (Round 2): cold-start Store 2 deduplicates against persi
   store2.dispose();
 });
 
+test("Regression Fix R6 (Round 3): transient StorageBackend.getItem('outbox') error during collectVocab returns structured failure, sets vocabNotice, preserves alpha, and recovers cleanly on retry", async () => {
+  const baseBackend = createMemoryBackend();
+  let failNextOutboxRead = false;
+  const flakyBackend: StorageBackend = {
+    async getItem(key: string): Promise<string | null> {
+      if (failNextOutboxRead && key === "outbox") {
+        failNextOutboxRead = false;
+        const err = new Error("Simulated transient outbox read failure");
+        (err as Error & { code: string }).code = "ERR_TRANSIENT_IO";
+        throw err;
+      }
+      return baseBackend.getItem(key);
+    },
+    setItem: (k, v) => baseBackend.setItem(k, v),
+    removeItem: (k) => baseBackend.removeItem(k),
+    keys: () => baseBackend.keys(),
+    clear: () => baseBackend.clear(),
+  };
+
+  const storage = createKoeStorage({ backend: flakyBackend });
+  const voicePlayer = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const syncClient = createSyncClient({ storage });
+  await syncClient.hydrate();
+
+  const store = createEnStore({ storage, voicePlayer, syncClient });
+  await store.hydrate();
+
+  // 1. Collect "alpha" cleanly
+  const alphaRes = await store.collectVocab({
+    word: "alpha",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[0],
+  });
+  expect(alphaRes.ok).toBe(true);
+  expect(store.getState().vocabCount).toBe(1);
+  expect(store.isVocabCollected("alpha")).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(1);
+  // Drain the syncClient subscription's background refreshVocabCount() before injecting the fault
+  // so the transient getItem("outbox") error deterministically fires inside collectVocab("beta").
+  await store.flushPendingVocabWrites();
+
+  // 2. Inject one transient getItem("outbox") failure -> collectVocab("beta") MUST NOT reject,
+  // MUST return structured failure, set vocabNotice, preserve alpha, and leave outbox unchanged
+  failNextOutboxRead = true;
+  const betaFailRes = await store.collectVocab({
+    word: "beta",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[1],
+  });
+  expect(failNextOutboxRead).toBe(false);
+  expect(betaFailRes.ok).toBe(false);
+  if (!betaFailRes.ok) {
+    expect(betaFailRes.code).toBe("ERR_TRANSIENT_IO");
+    expect(betaFailRes.entityId).toBe("en:vocab:beta");
+  }
+  expect(store.getState().vocabNotice).toContain("ERR_TRANSIENT_IO");
+  expect(store.getState().collectingEntityId).toBeNull();
+  expect(store.getState().vocabCount).toBe(1);
+  expect(store.isVocabCollected("alpha")).toBe(true);
+  expect(store.isVocabCollected("beta")).toBe(false);
+  expect(await storage.readOutbox()).toHaveLength(1);
+
+  // 3. Storage recovered -> retrying collectVocab("beta") MUST succeed without deadlocking vocabWriteQueueTail
+  const betaRetryRes = await store.collectVocab({
+    word: "beta",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[1],
+  });
+  expect(betaRetryRes.ok).toBe(true);
+  expect(store.getState().vocabNotice).toBeNull();
+  expect(store.getState().vocabCount).toBe(2);
+  expect(store.isVocabCollected("alpha")).toBe(true);
+  expect(store.isVocabCollected("beta")).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(2);
+
+  store.dispose();
+});
+
 test("Pure unit check: normalizeVocabLemma, buildEnVocabEntityId, matchVocabNotesToWords, and projectEnVocabStates handle edge cases", () => {
   expect(normalizeVocabLemma("  From Scratch!! ")).toBe("from-scratch");
   expect(buildEnVocabEntityId("Prompt's Cache")).toBe("en:vocab:prompts-cache");
