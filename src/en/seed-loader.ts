@@ -27,6 +27,7 @@ import { EN_SEED_SCRIPTS } from "./seed-scripts.ts";
 export const EN_DEFAULT_CDN_BASE_URL = "https://koe-cdn.eruoo.dev" as const;
 export const EN_HOT_DATA_BUDGET_BYTES = 1_500_000 as const;
 export const EN_DEFAULT_WAVEFORM_BAR_COUNT = 32 as const;
+export const EN_ASSET_CACHE_SCHEMA_VERSION = 1 as const;
 
 export const EN_SEED_STORAGE_KEYS = {
   MANIFEST: "en:seed_manifest",
@@ -34,6 +35,44 @@ export const EN_SEED_STORAGE_KEYS = {
   BREAKDOWN_PREFIX: "en:breakdown:",
   TIMINGS_PREFIX: "en:timings:",
 } as const;
+
+/**
+ * Shared per-`KoeStorage` async mutex so concurrent EN cache/progress writes
+ * cannot interleave budget estimates or overwrite newer persisted records.
+ */
+const storageWriteLocks = new WeakMap<KoeStorage, Promise<void>>();
+
+export function withEnStorageLock<T>(
+  storage: KoeStorage,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = storageWriteLocks.get(storage) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  storageWriteLocks.set(storage, tail);
+
+  return previous.then(fn).finally(() => {
+    release();
+    if (storageWriteLocks.get(storage) === tail) {
+      storageWriteLocks.delete(storage);
+    }
+  });
+}
+
+export interface EnCachedAssetEnvelope<T> {
+  readonly cacheSchemaVersion: 1;
+  readonly assetPath: string;
+  readonly manifestVersion?: string;
+  readonly payload: T;
+}
+
+export interface EnAssetCacheIdentity {
+  readonly expectedAssetPath: string;
+  readonly expectedManifestVersion?: string;
+}
 
 export interface EnResolvedSegment {
   readonly id: string;
@@ -51,6 +90,7 @@ export interface EnResolvedSegment {
   readonly waveformPath: string | null;
   readonly waveformBars: EnWaveformBars;
   readonly keywordCheck: EnKeywordCheck | null;
+  readonly manifestVersion: string | null;
   readonly source: "manifest" | "builtin";
   readonly hasRemoteAudio: boolean;
   readonly script: EnSeedSegment | null;
@@ -123,6 +163,14 @@ export interface EnSeedLoaderOptions {
   readonly manifestPath?: string;
   readonly budgetBytes?: number;
   readonly builtinScripts?: readonly EnSeedSegment[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 function estimateUtf8Bytes(text: string): number {
@@ -256,6 +304,7 @@ export function resolveBuiltinSegments(
       waveformPath: null,
       waveformBars: generateFallbackWaveformBars(script.id),
       keywordCheck: script.keywordCheck,
+      manifestVersion: null,
       source: "builtin" as const,
       hasRemoteAudio: false,
       script,
@@ -315,6 +364,7 @@ export function resolveManifestSegments(
         waveformPath: meta.waveformPath ?? null,
         waveformBars: validCustomBars ?? generateFallbackWaveformBars(meta.id),
         keywordCheck: breakdown?.keywordCheck ?? builtin?.keywordCheck ?? null,
+        manifestVersion: manifest.version,
         source: "manifest" as const,
         hasRemoteAudio: audioUrl !== null,
         script: builtin,
@@ -354,6 +404,53 @@ export function timingsCacheKey(segmentId: string): string {
   return `${EN_SEED_STORAGE_KEYS.TIMINGS_PREFIX}${segmentId}`;
 }
 
+export function createCachedAssetEnvelope<T>(
+  payload: T,
+  identity: {
+    readonly assetPath: string;
+    readonly manifestVersion?: string | null;
+  },
+): EnCachedAssetEnvelope<T> {
+  return {
+    cacheSchemaVersion: EN_ASSET_CACHE_SCHEMA_VERSION,
+    assetPath: identity.assetPath,
+    ...(isNonEmptyString(identity.manifestVersion)
+      ? { manifestVersion: identity.manifestVersion }
+      : {}),
+    payload,
+  };
+}
+
+function unwrapValidatedEnvelope(
+  parsed: unknown,
+  identity?: EnAssetCacheIdentity,
+): { readonly ok: true; readonly payload: unknown } | { readonly ok: false; readonly discard: boolean } {
+  if (!identity || !isNonEmptyString(identity.expectedAssetPath)) {
+    return { ok: false, discard: false };
+  }
+  if (!isPlainRecord(parsed)) {
+    return { ok: false, discard: true };
+  }
+  if (
+    parsed.cacheSchemaVersion !== EN_ASSET_CACHE_SCHEMA_VERSION ||
+    !isNonEmptyString(parsed.assetPath) ||
+    !Object.hasOwn(parsed, "payload")
+  ) {
+    // Missing assetPath/version association (e.g. unassociated legacy entry) -> miss and discard.
+    return { ok: false, discard: true };
+  }
+  if (parsed.assetPath !== identity.expectedAssetPath) {
+    return { ok: false, discard: false };
+  }
+  if (
+    isNonEmptyString(identity.expectedManifestVersion) &&
+    parsed.manifestVersion !== identity.expectedManifestVersion
+  ) {
+    return { ok: false, discard: false };
+  }
+  return { ok: true, payload: parsed.payload };
+}
+
 export class EnSeedLoader {
   private readonly storage: KoeStorage;
   private readonly networkClient?: KoeNetworkClient;
@@ -373,49 +470,60 @@ export class EnSeedLoader {
     this.builtinIndex = buildBuiltinScriptIndex(this.builtinScripts);
   }
 
-  private async writeJsonWithBudget<T>(
+  /**
+   * Serializes budget measurement and `writeJsonSafe` per `KoeStorage` instance
+   * (R6) so concurrent cache writes cannot race past the strict `< 1.5 MB` cap.
+   */
+  private writeJsonWithBudget<T>(
     key: string,
     value: T,
   ): Promise<EnCacheWriteResult> {
-    const serialized = JSON.stringify(value);
-    const incomingBytes = estimateUtf8Bytes(key) + estimateUtf8Bytes(serialized);
+    return withEnStorageLock(this.storage, async () => {
+      const serialized = JSON.stringify(value);
+      const incomingBytes =
+        estimateUtf8Bytes(key) + estimateUtf8Bytes(serialized);
 
-    const [usage, existingRaw] = await Promise.all([
-      this.storage.estimateUsage(),
-      this.storage.getRaw(key),
-    ]);
-    const existingBytes =
-      existingRaw !== null
-        ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
-        : 0;
-    const projectedBytes = Math.max(0, usage.totalBytes - existingBytes) + incomingBytes;
+      const [usage, existingRaw] = await Promise.all([
+        this.storage.estimateUsage(),
+        this.storage.getRaw(key),
+      ]);
+      const existingBytes =
+        existingRaw !== null
+          ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
+          : 0;
+      const projectedBytes =
+        Math.max(0, usage.totalBytes - existingBytes) + incomingBytes;
 
-    if (projectedBytes > this.budgetBytes) {
-      return {
-        ok: false,
-        reason: "budget_exceeded",
-        projectedBytes,
-        budgetBytes: this.budgetBytes,
-      };
-    }
+      // Strict `< budgetBytes` hot-data cap (rejects `>= 1_500_000`).
+      if (projectedBytes >= this.budgetBytes) {
+        return {
+          ok: false,
+          reason: "budget_exceeded",
+          projectedBytes,
+          budgetBytes: this.budgetBytes,
+        };
+      }
 
-    const result = await this.storage.writeJsonSafe(key, value);
-    if (!result.ok) {
-      return {
-        ok: false,
-        reason: "quota_exceeded",
-        code: result.code,
-        error: result.error,
-        previousPreserved: true,
-      };
-    }
+      const result = await this.storage.writeJsonSafe(key, value);
+      if (!result.ok) {
+        return {
+          ok: false,
+          reason: "quota_exceeded",
+          code: result.code,
+          error: result.error,
+          previousPreserved: true,
+        };
+      }
 
-    return { ok: true, bytesWritten: result.bytesWritten };
+      return { ok: true, bytesWritten: result.bytesWritten };
+    });
   }
 
   private async discardCorruptKey(key: string): Promise<void> {
     try {
-      await this.storage.removeKey(key);
+      await withEnStorageLock(this.storage, async () => {
+        await this.storage.removeKey(key);
+      });
     } catch {
       // Best-effort cleanup; never throw during fallback.
     }
@@ -449,7 +557,9 @@ export class EnSeedLoader {
 
   async saveManifest(
     manifest: EnSeedPackManifest,
-  ): Promise<EnCacheWriteResult | { readonly ok: false; readonly reason: "invalid_schema" }> {
+  ): Promise<
+    EnCacheWriteResult | { readonly ok: false; readonly reason: "invalid_schema" }
+  > {
     const validation = validateSeedPackManifest(manifest);
     if (!validation.ok) {
       return { ok: false, reason: "invalid_schema" };
@@ -460,7 +570,80 @@ export class EnSeedLoader {
     );
   }
 
-  async readCachedWaveform(segmentId: string): Promise<EnWaveformFile | null> {
+  async saveCachedWaveform(
+    waveform: EnWaveformFile,
+    identity: {
+      readonly assetPath: string;
+      readonly manifestVersion?: string | null;
+    },
+  ): Promise<
+    EnCacheWriteResult | { readonly ok: false; readonly reason: "invalid_schema" }
+  > {
+    if (!isNonEmptyString(identity.assetPath)) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    const validation = validateWaveformFile(waveform);
+    if (!validation.ok) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    return this.writeJsonWithBudget(
+      waveformCacheKey(validation.value.segmentId),
+      createCachedAssetEnvelope(validation.value, identity),
+    );
+  }
+
+  async saveCachedBreakdown(
+    breakdown: EnBreakdownFile,
+    identity: {
+      readonly assetPath: string;
+      readonly manifestVersion?: string | null;
+    },
+  ): Promise<
+    EnCacheWriteResult | { readonly ok: false; readonly reason: "invalid_schema" }
+  > {
+    if (!isNonEmptyString(identity.assetPath)) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    const validation = validateBreakdownFile(breakdown);
+    if (!validation.ok) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    return this.writeJsonWithBudget(
+      breakdownCacheKey(validation.value.segmentId),
+      createCachedAssetEnvelope(validation.value, identity),
+    );
+  }
+
+  async saveCachedWordTimings(
+    timings: EnWordTimingsFile,
+    identity: {
+      readonly assetPath: string;
+      readonly manifestVersion?: string | null;
+    },
+    validationOptions: ValidateWordTimingsOptions = {},
+  ): Promise<
+    EnCacheWriteResult | { readonly ok: false; readonly reason: "invalid_schema" }
+  > {
+    if (!isNonEmptyString(identity.assetPath)) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    const validation = validateWordTimings(timings, validationOptions);
+    if (!validation.ok) {
+      return { ok: false, reason: "invalid_schema" };
+    }
+    return this.writeJsonWithBudget(
+      timingsCacheKey(validation.value.segmentId),
+      createCachedAssetEnvelope(validation.value, identity),
+    );
+  }
+
+  async readCachedWaveform(
+    segmentId: string,
+    identity?: EnAssetCacheIdentity,
+  ): Promise<EnWaveformFile | null> {
+    if (!identity || !isNonEmptyString(identity.expectedAssetPath)) {
+      return null;
+    }
     const key = waveformCacheKey(segmentId);
     const raw = await this.storage.getRaw(key);
     if (raw === null) {
@@ -475,7 +658,15 @@ export class EnSeedLoader {
       return null;
     }
 
-    const validation = validateWaveformFile(parsed, segmentId);
+    const unwrapped = unwrapValidatedEnvelope(parsed, identity);
+    if (!unwrapped.ok) {
+      if (unwrapped.discard) {
+        await this.discardCorruptKey(key);
+      }
+      return null;
+    }
+
+    const validation = validateWaveformFile(unwrapped.payload, segmentId);
     if (!validation.ok) {
       await this.discardCorruptKey(key);
       return null;
@@ -485,7 +676,11 @@ export class EnSeedLoader {
 
   async readCachedBreakdown(
     segmentId: string,
+    identity?: EnAssetCacheIdentity,
   ): Promise<EnBreakdownFile | null> {
+    if (!identity || !isNonEmptyString(identity.expectedAssetPath)) {
+      return null;
+    }
     const key = breakdownCacheKey(segmentId);
     const raw = await this.storage.getRaw(key);
     if (raw === null) {
@@ -500,7 +695,15 @@ export class EnSeedLoader {
       return null;
     }
 
-    const validation = validateBreakdownFile(parsed, segmentId);
+    const unwrapped = unwrapValidatedEnvelope(parsed, identity);
+    if (!unwrapped.ok) {
+      if (unwrapped.discard) {
+        await this.discardCorruptKey(key);
+      }
+      return null;
+    }
+
+    const validation = validateBreakdownFile(unwrapped.payload, segmentId);
     if (!validation.ok) {
       await this.discardCorruptKey(key);
       return null;
@@ -510,8 +713,11 @@ export class EnSeedLoader {
 
   async readCachedWordTimings(
     segmentId: string,
-    options: ValidateWordTimingsOptions = {},
+    options: ValidateWordTimingsOptions & Partial<EnAssetCacheIdentity> = {},
   ): Promise<EnWordTimingsFile | null> {
+    if (!isNonEmptyString(options.expectedAssetPath)) {
+      return null;
+    }
     const key = timingsCacheKey(segmentId);
     const raw = await this.storage.getRaw(key);
     if (raw === null) {
@@ -526,9 +732,22 @@ export class EnSeedLoader {
       return null;
     }
 
-    const validation = validateWordTimings(parsed, {
-      ...options,
+    const unwrapped = unwrapValidatedEnvelope(parsed, {
+      expectedAssetPath: options.expectedAssetPath,
+      expectedManifestVersion: options.expectedManifestVersion,
+    });
+    if (!unwrapped.ok) {
+      if (unwrapped.discard) {
+        await this.discardCorruptKey(key);
+      }
+      return null;
+    }
+
+    const validation = validateWordTimings(unwrapped.payload, {
       expectedSegmentId: segmentId,
+      expectedWordCount: options.expectedWordCount,
+      expectedSentenceCount: options.expectedSentenceCount,
+      sentences: options.sentences,
     });
     if (!validation.ok) {
       await this.discardCorruptKey(key);
@@ -538,9 +757,9 @@ export class EnSeedLoader {
   }
 
   /**
-   * Loads the active catalog from cached manifest if valid, merging cached
-   * waveforms/breakdowns, and falling back seamlessly to the 36 built-in seed
-   * scripts when offline, unconfigured, or cache is corrupt.
+   * Loads the active catalog from cached manifest if valid, merging version- and
+   * path-verified cached waveforms/breakdowns, and falling back seamlessly to
+   * the 36 built-in seed scripts when offline, unconfigured, or cache is corrupt.
    */
   async loadCatalog(): Promise<EnLoadedCatalog> {
     const cached = await this.readCachedManifest();
@@ -555,11 +774,22 @@ export class EnSeedLoader {
 
     const waveformOverrides = new Map<string, EnWaveformBars>();
     const breakdownOverrides = new Map<string, EnBreakdownFile>();
+    const manifestVersion = cached.manifest.version;
 
     for (const meta of cached.manifest.segments) {
       const [wf, bd] = await Promise.all([
-        this.readCachedWaveform(meta.id),
-        this.readCachedBreakdown(meta.id),
+        meta.waveformPath
+          ? this.readCachedWaveform(meta.id, {
+              expectedAssetPath: meta.waveformPath,
+              expectedManifestVersion: manifestVersion,
+            })
+          : Promise.resolve(null),
+        meta.breakdownPath
+          ? this.readCachedBreakdown(meta.id, {
+              expectedAssetPath: meta.breakdownPath,
+              expectedManifestVersion: manifestVersion,
+            })
+          : Promise.resolve(null),
       ]);
       if (wf !== null) {
         waveformOverrides.set(meta.id, wf.bars);
@@ -647,44 +877,49 @@ export class EnSeedLoader {
   }
 
   /**
-   * Resolves a segment's waveform bars: checks validated local cache first,
-   * optionally fetches from CDN if `fetchIfMissing` is true, and always falls
-   * back to deterministic static bars.
+   * Resolves a segment's waveform bars: checks path- and version-bound local
+   * cache first, optionally fetches from CDN if `fetchIfMissing` is true, and
+   * always falls back to deterministic static bars.
    */
   async resolveSegmentWaveform(
     segment: EnResolvedSegment,
     options: { readonly fetchIfMissing?: boolean } = {},
   ): Promise<EnWaveformBars> {
-    const cached = await this.readCachedWaveform(segment.id);
-    if (cached !== null) {
-      return cached.bars;
-    }
+    if (segment.waveformPath) {
+      const identity: EnAssetCacheIdentity = {
+        expectedAssetPath: segment.waveformPath,
+        expectedManifestVersion: segment.manifestVersion ?? undefined,
+      };
+      const cached = await this.readCachedWaveform(segment.id, identity);
+      if (cached !== null) {
+        return cached.bars;
+      }
 
-    if (
-      options.fetchIfMissing === true &&
-      this.networkClient &&
-      segment.waveformPath
-    ) {
-      try {
-        const url = this.networkClient.resolveCdnUrl(
-          segment.waveformPath,
-          this.cdnBaseUrl,
-        );
-        const payload = await this.networkClient.requestJson<unknown>({
-          url,
-          method: "GET",
-          target: "cdn",
-        });
-        const validated = validateWaveformFile(payload, segment.id);
-        if (validated.ok) {
-          await this.writeJsonWithBudget(
-            waveformCacheKey(segment.id),
-            validated.value,
+      if (options.fetchIfMissing === true && this.networkClient) {
+        try {
+          const url = this.networkClient.resolveCdnUrl(
+            segment.waveformPath,
+            this.cdnBaseUrl,
           );
-          return validated.value.bars;
+          const payload = await this.networkClient.requestJson<unknown>({
+            url,
+            method: "GET",
+            target: "cdn",
+          });
+          const validated = validateWaveformFile(payload, segment.id);
+          if (validated.ok) {
+            await this.writeJsonWithBudget(
+              waveformCacheKey(segment.id),
+              createCachedAssetEnvelope(validated.value, {
+                assetPath: segment.waveformPath,
+                manifestVersion: segment.manifestVersion,
+              }),
+            );
+            return validated.value.bars;
+          }
+        } catch {
+          // Offline or invalid remote payload -> fall back gracefully.
         }
-      } catch {
-        // Offline or invalid remote payload -> fall back gracefully.
       }
     }
 
@@ -692,43 +927,48 @@ export class EnSeedLoader {
   }
 
   /**
-   * Resolves a segment's breakdown file (cache -> optional CDN -> built-in script).
-   * Intended for Step 2 (PR-8) and keywordCheck enrichment; never called to spoil Step 1.
+   * Resolves a segment's breakdown file (version-verified cache -> optional CDN
+   * -> built-in script).
    */
   async resolveSegmentBreakdown(
     segment: EnResolvedSegment,
     options: { readonly fetchIfMissing?: boolean } = {},
   ): Promise<EnBreakdownFile | null> {
-    const cached = await this.readCachedBreakdown(segment.id);
-    if (cached !== null) {
-      return cached;
-    }
+    if (segment.breakdownPath) {
+      const identity: EnAssetCacheIdentity = {
+        expectedAssetPath: segment.breakdownPath,
+        expectedManifestVersion: segment.manifestVersion ?? undefined,
+      };
+      const cached = await this.readCachedBreakdown(segment.id, identity);
+      if (cached !== null) {
+        return cached;
+      }
 
-    if (
-      options.fetchIfMissing === true &&
-      this.networkClient &&
-      segment.breakdownPath
-    ) {
-      try {
-        const url = this.networkClient.resolveCdnUrl(
-          segment.breakdownPath,
-          this.cdnBaseUrl,
-        );
-        const payload = await this.networkClient.requestJson<unknown>({
-          url,
-          method: "GET",
-          target: "cdn",
-        });
-        const validated = validateBreakdownFile(payload, segment.id);
-        if (validated.ok) {
-          await this.writeJsonWithBudget(
-            breakdownCacheKey(segment.id),
-            validated.value,
+      if (options.fetchIfMissing === true && this.networkClient) {
+        try {
+          const url = this.networkClient.resolveCdnUrl(
+            segment.breakdownPath,
+            this.cdnBaseUrl,
           );
-          return validated.value;
+          const payload = await this.networkClient.requestJson<unknown>({
+            url,
+            method: "GET",
+            target: "cdn",
+          });
+          const validated = validateBreakdownFile(payload, segment.id);
+          if (validated.ok) {
+            await this.writeJsonWithBudget(
+              breakdownCacheKey(segment.id),
+              createCachedAssetEnvelope(validated.value, {
+                assetPath: segment.breakdownPath,
+                manifestVersion: segment.manifestVersion,
+              }),
+            );
+            return validated.value;
+          }
+        } catch {
+          // Offline or invalid remote payload -> fall back gracefully.
         }
-      } catch {
-        // Offline or invalid remote payload -> fall back gracefully.
       }
     }
 
@@ -737,8 +977,8 @@ export class EnSeedLoader {
   }
 
   /**
-   * Resolves a segment's word timings file (cache -> optional CDN), validating
-   * `.m4a` alignment and monotonicity via `validateWordTimings`.
+   * Resolves a segment's word timings file (version-verified cache -> optional
+   * CDN), validating `.m4a` alignment and monotonicity via `validateWordTimings`.
    */
   async resolveSegmentWordTimings(
     segment: EnResolvedSegment,
@@ -747,22 +987,26 @@ export class EnSeedLoader {
       readonly sentences?: readonly string[];
     } = {},
   ): Promise<EnWordTimingsFile | null> {
+    if (!segment.timingsPath) {
+      return null;
+    }
+
     const validationOpts: ValidateWordTimingsOptions = {
       expectedSegmentId: segment.id,
       expectedSentenceCount: segment.sentenceCount,
       ...(options.sentences ? { sentences: options.sentences } : {}),
     };
 
-    const cached = await this.readCachedWordTimings(segment.id, validationOpts);
+    const cached = await this.readCachedWordTimings(segment.id, {
+      ...validationOpts,
+      expectedAssetPath: segment.timingsPath,
+      expectedManifestVersion: segment.manifestVersion ?? undefined,
+    });
     if (cached !== null) {
       return cached;
     }
 
-    if (
-      options.fetchIfMissing === true &&
-      this.networkClient &&
-      segment.timingsPath
-    ) {
+    if (options.fetchIfMissing === true && this.networkClient) {
       try {
         const url = this.networkClient.resolveCdnUrl(
           segment.timingsPath,
@@ -777,7 +1021,10 @@ export class EnSeedLoader {
         if (validated.ok) {
           await this.writeJsonWithBudget(
             timingsCacheKey(segment.id),
-            validated.value,
+            createCachedAssetEnvelope(validated.value, {
+              assetPath: segment.timingsPath,
+              manifestVersion: segment.manifestVersion,
+            }),
           );
           return validated.value;
         }

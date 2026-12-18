@@ -73,7 +73,35 @@ export function EnBlindView(props: EnBlindViewProps) {
   const nextSpeedPillLabel = (): string =>
     state().playbackRate === 0.85 ? "切 1.0x" : "切 0.85x";
 
-  const canReveal = (): boolean => state().currentKeywordChoice !== null;
+  const canReveal = (): boolean => {
+    const s = state();
+    const seg = segment();
+    if (!seg || s.stage !== "blind" || s.loadingKeywordCheck) {
+      return false;
+    }
+    if (s.currentSelfRating === null) {
+      return false;
+    }
+    if (seg.keywordCheck === null) {
+      return true;
+    }
+    return s.currentKeywordChoice !== null;
+  };
+
+  const lockHintText = (): string => {
+    const s = state();
+    const seg = segment();
+    if (s.currentSelfRating === null) {
+      return "先完成上方听后自评（静音模式也可直接点选），再进入 1 秒关键词小选";
+    }
+    if (s.loadingKeywordCheck) {
+      return "正在准备本段关键词小选...";
+    }
+    if (seg && seg.keywordCheck !== null && s.currentKeywordChoice === null) {
+      return "完成上方 1 秒关键词小选后即可解锁 Step 2 揭晓与拆解";
+    }
+    return "完成上方步骤即可解锁 Step 2 揭晓与拆解";
+  };
 
   return (
     <Scroll
@@ -418,7 +446,7 @@ export function EnBlindView(props: EnBlindViewProps) {
                   }}
                 >
                   {s.audioNotice ??
-                    "静音环境或音频资产尚未生成时，可直接完成听后自评与关键词小选。"}
+                    "静音环境或音频资产尚未生成时，可直接点选下方听后自评继续练习。"}
                 </Text>
               </View>
             </If>
@@ -426,7 +454,7 @@ export function EnBlindView(props: EnBlindViewProps) {
         );
       }}
 
-      {/* 3-Tier Post-Listening Self-Assessment (Zero Penalty) */}
+      {/* 3-Tier Post-Listening Self-Assessment (Zero Penalty; Gates Keyword Check per Q3/R1) */}
       <View
         testID="en-self-rating"
         style={{
@@ -507,167 +535,229 @@ export function EnBlindView(props: EnBlindViewProps) {
         </View>
       </View>
 
-      {/* 1-Second 3-Choice Keyword Micro-Check */}
-      {() => {
-        const seg = segment();
-        const s = state();
-        const t = theme();
-        const kc = seg?.keywordCheck;
-        if (!kc) {
-          return null;
-        }
-        const selectedIdx = s.currentKeywordChoice;
-        const matched = selectedIdx !== null && selectedIdx === kc.correctIndex;
+      {/* R1 Q3 Anti-Spoiler Gate: 1-Second 3-Choice Keyword Micro-Check renders ONLY after post-listening self-rating */}
+      <If when={state().currentSelfRating !== null}>
+        <View>
+          {() => {
+            const seg = segment();
+            const s = state();
+            const t = theme();
 
-        return (
-          <View
-            testID="en-keyword-check"
-            style={{
-              padding: t.spacing[4],
-              borderRadius: t.radius.lg,
-              backgroundColor: t.surface.surface,
-              borderWidth: 1,
-              borderColor: t.surface.separator,
-              gap: t.spacing[2],
-            }}
-          >
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: 600,
-                  color: t.surface.textMuted,
-                }}
-              >
-                1 秒关键词轻检验
-              </Text>
-              <Text
-                style={{
-                  fontSize: 12,
-                  color: t.surface.textMuted,
-                }}
-              >
-                3 选 1
-              </Text>
-            </View>
-
-            <Text
-              testID="en-keyword-question"
-              style={{
-                fontSize: 14,
-                fontWeight: 500,
-                lineHeight: 20,
-                color: t.surface.text,
-              }}
-            >
-              {kc.questionZh}
-            </Text>
-
-            <View style={{ gap: t.spacing[2] }}>
-              {kc.options.map((optionText, idx) => {
-                const choice = idx as 0 | 1 | 2;
-                const isSelected = selectedIdx === choice;
-                const isGentleAmber = isSelected && !matched;
-                const bg = isSelected
-                  ? isGentleAmber
-                    ? t.semantic.learningSoft
-                    : t.channel.accentSoft
-                  : t.surface.bg;
-                const border = isSelected
-                  ? isGentleAmber
-                    ? t.semantic.learningBorder
-                    : t.channel.accent
-                  : t.surface.separator;
-                const fg = isSelected
-                  ? isGentleAmber
-                    ? t.semantic.learning
-                    : t.channel.accent
-                  : t.surface.textSecondary;
-
-                return (
-                  <View
-                    testID={`en-keyword-opt-${idx}`}
-                    role="button"
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => void store.selectKeywordChoice(choice)}
+            if (s.loadingKeywordCheck) {
+              return (
+                <View
+                  testID="en-keyword-loading"
+                  style={{
+                    padding: t.spacing[4],
+                    borderRadius: t.radius.lg,
+                    backgroundColor: t.surface.surface,
+                    borderWidth: 1,
+                    borderColor: t.surface.separator,
+                  }}
+                >
+                  <Text
                     style={{
-                      minHeight: 40,
+                      fontSize: 13,
+                      color: t.surface.textSecondary,
+                    }}
+                  >
+                    正在加载本段 1 秒关键词轻检验...
+                  </Text>
+                </View>
+              );
+            }
+
+            const kc = seg?.keywordCheck;
+            if (!kc) {
+              // R5 no-deadlock fallback for remote segments whose breakdown is unavailable offline
+              return (
+                <View
+                  testID="en-keyword-unavailable-notice"
+                  style={{
+                    padding: t.spacing[4],
+                    borderRadius: t.radius.lg,
+                    backgroundColor: t.channel.accentSoft,
+                    borderWidth: 1,
+                    borderColor: t.channel.accentBorder,
+                    gap: t.spacing[1],
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: t.channel.accent,
+                    }}
+                  >
+                    已完成听后自评
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 18,
+                      color: t.surface.textSecondary,
+                    }}
+                  >
+                    本段关键词题暂未缓存到本地，可直接点击下方解锁 Step 2 揭晓与拆解。
+                  </Text>
+                </View>
+              );
+            }
+
+            const selectedIdx = s.currentKeywordChoice;
+            const matched = selectedIdx !== null && selectedIdx === kc.correctIndex;
+
+            return (
+              <View
+                testID="en-keyword-check"
+                style={{
+                  padding: t.spacing[4],
+                  borderRadius: t.radius.lg,
+                  backgroundColor: t.surface.surface,
+                  borderWidth: 1,
+                  borderColor: t.surface.separator,
+                  gap: t.spacing[2],
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: t.surface.textMuted,
+                    }}
+                  >
+                    1 秒关键词轻检验
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: t.surface.textMuted,
+                    }}
+                  >
+                    3 选 1
+                  </Text>
+                </View>
+
+                <Text
+                  testID="en-keyword-question"
+                  style={{
+                    fontSize: 14,
+                    fontWeight: 500,
+                    lineHeight: 20,
+                    color: t.surface.text,
+                  }}
+                >
+                  {kc.questionZh}
+                </Text>
+
+                <View style={{ gap: t.spacing[2] }}>
+                  {kc.options.map((optionText, idx) => {
+                    const choice = idx as 0 | 1 | 2;
+                    const isSelected = selectedIdx === choice;
+                    const isGentleAmber = isSelected && !matched;
+                    const bg = isSelected
+                      ? isGentleAmber
+                        ? t.semantic.learningSoft
+                        : t.channel.accentSoft
+                      : t.surface.bg;
+                    const border = isSelected
+                      ? isGentleAmber
+                        ? t.semantic.learningBorder
+                        : t.channel.accent
+                      : t.surface.separator;
+                    const fg = isSelected
+                      ? isGentleAmber
+                        ? t.semantic.learning
+                        : t.channel.accent
+                      : t.surface.textSecondary;
+
+                    return (
+                      <View
+                        testID={`en-keyword-opt-${idx}`}
+                        role="button"
+                        accessibilityState={{ selected: isSelected }}
+                        onPress={() => void store.selectKeywordChoice(choice)}
+                        style={{
+                          minHeight: 40,
+                          paddingHorizontal: t.spacing[3],
+                          paddingVertical: t.spacing[2],
+                          borderRadius: t.radius.md,
+                          borderWidth: 1,
+                          borderColor: border,
+                          backgroundColor: bg,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: t.spacing[2],
+                        }}
+                      >
+                        <Text
+                          style={{
+                            flex: 1,
+                            fontSize: 13,
+                            fontWeight: isSelected ? 600 : 400,
+                            color: fg,
+                          }}
+                        >
+                          {optionText}
+                        </Text>
+                        <If when={isSelected}>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: fg,
+                            }}
+                          >
+                            {matched ? "已选 ✓" : "已记"}
+                          </Text>
+                        </If>
+                      </View>
+                    );
+                  })}
+                </View>
+
+                <If when={selectedIdx !== null}>
+                  <View
+                    testID="en-keyword-feedback"
+                    style={{
                       paddingHorizontal: t.spacing[3],
                       paddingVertical: t.spacing[2],
                       borderRadius: t.radius.md,
+                      backgroundColor: matched
+                        ? t.channel.accentSoft
+                        : t.semantic.learningSoft,
                       borderWidth: 1,
-                      borderColor: border,
-                      backgroundColor: bg,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: t.spacing[2],
+                      borderColor: matched
+                        ? t.channel.accentBorder
+                        : t.semantic.learningBorder,
                     }}
                   >
                     <Text
                       style={{
-                        flex: 1,
-                        fontSize: 13,
-                        fontWeight: isSelected ? 600 : 400,
-                        color: fg,
+                        fontSize: 12,
+                        lineHeight: 18,
+                        color: matched ? t.channel.accent : t.semantic.learning,
                       }}
                     >
-                      {optionText}
+                      {matched
+                        ? "抓到核心大意了，已解锁下方「进入揭晓与拆解（Step 2）」。"
+                        : "已记录你的第一直觉，点击下方进入 Step 2 核对细节即可。"}
                     </Text>
-                    <If when={isSelected}>
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: 600,
-                          color: fg,
-                        }}
-                      >
-                        {matched ? "已选 ✓" : "已记"}
-                      </Text>
-                    </If>
                   </View>
-                );
-              })}
-            </View>
-
-            <If when={selectedIdx !== null}>
-              <View
-                testID="en-keyword-feedback"
-                style={{
-                  paddingHorizontal: t.spacing[3],
-                  paddingVertical: t.spacing[2],
-                  borderRadius: t.radius.md,
-                  backgroundColor: matched
-                    ? t.channel.accentSoft
-                    : t.semantic.learningSoft,
-                  borderWidth: 1,
-                  borderColor: matched
-                    ? t.channel.accentBorder
-                    : t.semantic.learningBorder,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 12,
-                    lineHeight: 18,
-                    color: matched ? t.channel.accent : t.semantic.learning,
-                  }}
-                >
-                  {matched
-                    ? "抓到核心大意了，已解锁下方「进入揭晓与拆解（Step 2）」。"
-                    : "已记录你的第一直觉，点击下方进入 Step 2 核对细节即可。"}
-                </Text>
+                </If>
               </View>
-            </If>
-          </View>
-        );
-      }}
+            );
+          }}
+        </View>
+      </If>
 
       {/* Quota Notice (Soft, Non-blocking) */}
       <If when={state().quotaNotice !== null}>
@@ -692,7 +782,7 @@ export function EnBlindView(props: EnBlindViewProps) {
         </View>
       </If>
 
-      {/* Primary Reveal CTA: Unlocks after 1-second Keyword Micro-Check */}
+      {/* Primary Reveal CTA: Unlocks after self-rating + keyword check (or R5 fallback) */}
       <View style={{ gap: theme().spacing[1] }}>
         <View
           testID="en-enter-reveal-btn"
@@ -738,7 +828,7 @@ export function EnBlindView(props: EnBlindViewProps) {
               textAlign: "center",
             }}
           >
-            完成上方 1 秒关键词小选后即可解锁 Step 2 揭晓与拆解
+            {() => lockHintText()}
           </Text>
         </If>
       </View>

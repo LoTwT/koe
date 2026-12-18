@@ -6,6 +6,7 @@ import type { EnResolvedSegment } from "./seed-loader.ts";
 export interface EnSidebarExtraProps {
   readonly store: EnStore;
   readonly theme: Accessor<ResolvedTheme>;
+  readonly onMount?: () => () => void;
 }
 
 function formatOrder(order: number): string {
@@ -30,16 +31,19 @@ function pickSidebarPreviewSegments(
  * Displays positive cumulative progress and quick queue access without any JA content.
  */
 export function EnSidebarExtra(props: EnSidebarExtraProps) {
-  const { store, theme } = props;
+  const { store, theme, onMount } = props;
   const state = signal<EnStoreState>(store.getState());
+  const releaseMount = onMount?.();
 
   const unsub = store.subscribe((next) => {
     state.set(next);
   });
-  void store.hydrate();
+  // R2: Avoid redundant storage reads when shared EnStore is already hydrated.
+  void store.ensureHydrated();
 
   cleanup(() => {
     unsub();
+    releaseMount?.();
   });
 
   const completedCount = (): number => {

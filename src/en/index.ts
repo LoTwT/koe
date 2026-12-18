@@ -44,7 +44,9 @@ export { EN_SEED_SCRIPTS } from "./seed-scripts.ts";
 
 export {
   breakdownCacheKey,
+  createCachedAssetEnvelope,
   createEnSeedLoader,
+  EN_ASSET_CACHE_SCHEMA_VERSION,
   EN_DEFAULT_CDN_BASE_URL,
   EN_DEFAULT_WAVEFORM_BAR_COUNT,
   EN_HOT_DATA_BUDGET_BYTES,
@@ -56,7 +58,10 @@ export {
   timingsCacheKey,
   toBlindSegmentView,
   waveformCacheKey,
+  withEnStorageLock,
+  type EnAssetCacheIdentity,
   type EnBlindSegmentView,
+  type EnCachedAssetEnvelope,
   type EnCacheWriteResult,
   type EnLoadedCatalog,
   type EnRemoteFetchResult,
@@ -69,6 +74,7 @@ export {
   EN_BLIND_PROGRESS_STORAGE_KEY,
   EN_REWIND_SECONDS,
   EnStore,
+  type EnBlindOutcome,
   type EnBlindProgressDocument,
   type EnBlindSegmentRecord,
   type EnPlaybackRate,

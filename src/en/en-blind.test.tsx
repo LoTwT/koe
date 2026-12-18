@@ -13,24 +13,31 @@ import {
   createKoeStorage,
   createNetworkClient,
   createVoicePlayer,
+  utf8ByteLength,
   type AudioPlayerLike,
   type StorageBackend,
 } from "../platform/index.ts";
 import { createSyncClient } from "../sync/index.ts";
 import {
+  breakdownCacheKey,
+  createCachedAssetEnvelope,
   createEnSeedLoader,
   createEnStore,
   EN_BLIND_PROGRESS_STORAGE_KEY,
+  EN_HOT_DATA_BUDGET_BYTES,
   EN_SEED_PACK_SCHEMA_VERSION,
   EN_SEED_SCRIPTS,
   EN_SEED_STORAGE_KEYS,
   generateFallbackWaveformBars,
+  timingsCacheKey,
   toBreakdownFile,
   tokenizeWords,
   validateWaveformBars,
   waveformCacheKey,
+  type EnBreakdownFile,
   type EnSeedPackManifest,
   type EnSegmentMeta,
+  type EnWordTimingsFile,
 } from "./index.ts";
 
 const FORBIDDEN_ANXIETY_TERMS = [
@@ -45,9 +52,28 @@ const FORBIDDEN_ANXIETY_TERMS = [
 
 const FORBIDDEN_JA_TERMS = ["平假名", "假名", "日语频道", "JA Lavender", "あ"];
 
+interface Deferred<T = void> {
+  readonly promise: Promise<T>;
+  resolve(value: T): void;
+  reject(err: unknown): void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 interface MemoryStorageBackend extends StorageBackend {
   readonly data: Map<string, string>;
   failQuotaOnKeys: Set<string>;
+  getCountByKey: Map<string, number>;
+  beforeGet?: (key: string) => Promise<void> | void;
+  beforeSet?: (key: string, value: string) => Promise<void> | void;
 }
 
 function createMemoryBackend(
@@ -55,13 +81,22 @@ function createMemoryBackend(
 ): MemoryStorageBackend {
   const data = new Map<string, string>(Object.entries(initial));
   const failQuotaOnKeys = new Set<string>();
-  return {
+  const getCountByKey = new Map<string, number>();
+  const backend: MemoryStorageBackend = {
     data,
     failQuotaOnKeys,
+    getCountByKey,
     async getItem(key: string): Promise<string | null> {
+      getCountByKey.set(key, (getCountByKey.get(key) ?? 0) + 1);
+      if (backend.beforeGet) {
+        await backend.beforeGet(key);
+      }
       return data.get(key) ?? null;
     },
     async setItem(key: string, value: string): Promise<void> {
+      if (backend.beforeSet) {
+        await backend.beforeSet(key, value);
+      }
       if (failQuotaOnKeys.has(key) || failQuotaOnKeys.has("*")) {
         const err = new Error("ERR_NSH_QUOTA_EXCEEDED: simulated quota limit");
         (err as Error & { code: string }).code = "ERR_NSH_QUOTA_EXCEEDED";
@@ -79,9 +114,18 @@ function createMemoryBackend(
       data.clear();
     },
   };
+  return backend;
 }
 
-function buildValidManifest(count = 2): EnSeedPackManifest {
+function buildValidManifest(
+  count = 2,
+  options: {
+    readonly version?: string;
+    readonly hashPrefix?: string;
+  } = {},
+): EnSeedPackManifest {
+  const version = options.version ?? EN_SEED_PACK_SCHEMA_VERSION;
+  const hashPrefix = options.hashPrefix ?? "hash";
   const subset = EN_SEED_SCRIPTS.slice(0, count);
   const segments: EnSegmentMeta[] = subset.map((seg, idx) => ({
     id: seg.id,
@@ -95,17 +139,88 @@ function buildValidManifest(count = 2): EnSeedPackManifest {
       (sum, s) => sum + tokenizeWords(s).length,
       0,
     ),
-    audioPath: `en/hash0${idx + 1}/audio.m4a`,
-    timingsPath: `en/hash0${idx + 1}/word_timings.json`,
-    breakdownPath: `en/hash0${idx + 1}/breakdown.json`,
-    waveformPath: `en/hash0${idx + 1}/waveform.json`,
+    audioPath: `en/${hashPrefix}0${idx + 1}/audio.m4a`,
+    timingsPath: `en/${hashPrefix}0${idx + 1}/word_timings.json`,
+    breakdownPath: `en/${hashPrefix}0${idx + 1}/breakdown.json`,
+    waveformPath: `en/${hashPrefix}0${idx + 1}/waveform.json`,
   }));
   return {
-    version: EN_SEED_PACK_SCHEMA_VERSION,
+    version,
     generatedAt: "2026-12-18T00:00:00.000Z",
     totalSegments: segments.length,
     segments,
     hashAlgorithm: "hmac-sha256",
+  };
+}
+
+function buildRemoteNewSegmentManifest(id = "en-99-edge-streaming"): EnSeedPackManifest {
+  return {
+    version: "1.0.0",
+    generatedAt: "2026-12-18T00:00:00.000Z",
+    totalSegments: 1,
+    segments: [
+      {
+        id,
+        order: 1,
+        tier: 2,
+        title: "Streaming Tokens Across Edge Workers",
+        topic: "Edge Streaming",
+        durationSec: 26,
+        sentenceCount: 3,
+        wordCount: 58,
+        audioPath: "en/newseg01/audio.m4a",
+        breakdownPath: "en/newseg01/breakdown.json",
+        waveformPath: "en/newseg01/waveform.json",
+        timingsPath: "en/newseg01/word_timings.json",
+      },
+    ],
+    hashAlgorithm: "hmac-sha256",
+  };
+}
+
+function buildRemoteNewSegmentBreakdown(
+  id = "en-99-edge-streaming",
+): EnBreakdownFile {
+  return {
+    segmentId: id,
+    sentences: [
+      "Streaming responses from edge workers lowers perceived latency because clients render the first chunk while the backend still computes.",
+      "If a proxy buffers the entire payload before forwarding bytes, users stare at a blank screen and assume the request stalled.",
+      "Configuring explicit flush boundaries keeps interactive streams crisp even when upstream models slow down.",
+    ],
+    vocabNotes: [
+      {
+        word: "perceived",
+        ipa: "/pərˈsiːvd/",
+        pos: "adj.",
+        meaningZh: "主观感知到的",
+        contextChunk: "lowers perceived latency",
+      },
+      {
+        word: "buffers",
+        ipa: "/ˈbʌf.ərz/",
+        pos: "v.",
+        meaningZh: "缓存攒批",
+        contextChunk: "proxy buffers the entire payload",
+      },
+    ],
+    linkingCues: [
+      {
+        phrase: "the entire payload",
+        pronunciationHint: "/ðiː‿ɪnˈtaɪər ˈpeɪ.loʊd/",
+        noteZh: "元音前 the 读 /ðiː/ 并自然滑入。",
+        category: "consonant-vowel",
+      },
+    ],
+    keywordCheck: {
+      questionZh: "如果代理层攒满整个响应才转发，会造成什么体验问题？",
+      options: [
+        "用户看到长时间白屏并以为请求卡死",
+        "模型会自动停止生成后续片段",
+        "客户端会丢失所有 HTTPS 证书",
+      ],
+      correctIndex: 0,
+    },
   };
 }
 
@@ -323,8 +438,38 @@ function makeJaKanaSnapshot(): JaKanaSnapshot {
   };
 }
 
-test("seed-loader: validates cached manifest & segment assets, discards corrupt cache to 36 built-in scripts, and enforces quota & zero-auth CDN", async () => {
-  // 1. Valid cached manifest + cached waveform/breakdown/timings
+function makeValidWordTimings(segIndex = 0): EnWordTimingsFile {
+  const seg = EN_SEED_SCRIPTS[segIndex];
+  const words: Array<{
+    index: number;
+    word: string;
+    startMs: number;
+    endMs: number;
+    sentenceIndex: number;
+  }> = [];
+  let idx = 0;
+  for (let s = 0; s < seg.sentences.length; s += 1) {
+    for (const tok of tokenizeWords(seg.sentences[s])) {
+      words.push({
+        index: idx,
+        word: tok,
+        startMs: idx * 200,
+        endMs: idx * 200 + 180,
+        sentenceIndex: s,
+      });
+      idx += 1;
+    }
+  }
+  return {
+    segmentId: seg.id,
+    alignedOnFormat: "m4a",
+    audioDurationMs: idx * 200 + 500,
+    words,
+  };
+}
+
+test("seed-loader: validates cached manifest & version-bound assets, discards corrupt cache to 36 built-in scripts, and enforces quota & zero-auth CDN", async () => {
+  // 1. Valid cached manifest + version- & assetPath-bound waveform cache
   const validManifest = buildValidManifest(2);
   const seg0 = EN_SEED_SCRIPTS[0];
   const customBars = Array.from({ length: 28 }, (_, i) =>
@@ -334,12 +479,20 @@ test("seed-loader: validates cached manifest & segment assets, discards corrupt 
 
   const backend1 = createMemoryBackend({
     [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(validManifest),
-    [waveformCacheKey(seg0.id)]: JSON.stringify({
-      segmentId: seg0.id,
-      barCount: 28,
-      bars: customBars,
-      audioDurationMs: 27000,
-    }),
+    [waveformCacheKey(seg0.id)]: JSON.stringify(
+      createCachedAssetEnvelope(
+        {
+          segmentId: seg0.id,
+          barCount: 28,
+          bars: customBars,
+          audioDurationMs: 27000,
+        },
+        {
+          assetPath: validManifest.segments[0].waveformPath!,
+          manifestVersion: validManifest.version,
+        },
+      ),
+    ),
   });
   const storage1 = createKoeStorage({ backend: backend1 });
   const loader1 = createEnSeedLoader({ storage: storage1 });
@@ -419,25 +572,51 @@ test("seed-loader: validates cached manifest & segment assets, discards corrupt 
   expect(headerKeys.includes("authorization")).toBe(false);
   expect(backend3.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(true);
 
-  // Also verify breakdown & word timings validators reject corrupt cached entries
+  // Corrupt cached breakdown & word timings are rejected and discarded
   backend3.data.set(
-    `en:breakdown:${seg0.id}`,
-    JSON.stringify({ segmentId: seg0.id, sentences: ["too short"] }),
+    breakdownCacheKey(seg0.id),
+    JSON.stringify(
+      createCachedAssetEnvelope(
+        { segmentId: seg0.id, sentences: ["too short"] },
+        {
+          assetPath: validManifest.segments[0].breakdownPath!,
+          manifestVersion: validManifest.version,
+        },
+      ),
+    ),
   );
-  expect(await loader3.readCachedBreakdown(seg0.id)).toBeNull();
-  expect(backend3.data.has(`en:breakdown:${seg0.id}`)).toBe(false);
+  expect(
+    await loader3.readCachedBreakdown(seg0.id, {
+      expectedAssetPath: validManifest.segments[0].breakdownPath!,
+      expectedManifestVersion: validManifest.version,
+    }),
+  ).toBeNull();
+  expect(backend3.data.has(breakdownCacheKey(seg0.id))).toBe(false);
 
   backend3.data.set(
-    `en:timings:${seg0.id}`,
-    JSON.stringify({
-      segmentId: seg0.id,
-      alignedOnFormat: "wav",
-      audioDurationMs: 1000,
-      words: [],
-    }),
+    timingsCacheKey(seg0.id),
+    JSON.stringify(
+      createCachedAssetEnvelope(
+        {
+          segmentId: seg0.id,
+          alignedOnFormat: "wav",
+          audioDurationMs: 1000,
+          words: [],
+        },
+        {
+          assetPath: validManifest.segments[0].timingsPath!,
+          manifestVersion: validManifest.version,
+        },
+      ),
+    ),
   );
-  expect(await loader3.readCachedWordTimings(seg0.id)).toBeNull();
-  expect(backend3.data.has(`en:timings:${seg0.id}`)).toBe(false);
+  expect(
+    await loader3.readCachedWordTimings(seg0.id, {
+      expectedAssetPath: validManifest.segments[0].timingsPath!,
+      expectedManifestVersion: validManifest.version,
+    }),
+  ).toBeNull();
+  expect(backend3.data.has(timingsCacheKey(seg0.id))).toBe(false);
 
   // Valid breakdown resolves cleanly from built-in fallback
   const fallbackBreakdown = await loader3.resolveSegmentBreakdown(
@@ -445,20 +624,7 @@ test("seed-loader: validates cached manifest & segment assets, discards corrupt 
   );
   expect(fallbackBreakdown).toEqual(toBreakdownFile(seg0));
 
-  // 4. < 1.5 MB hot-data budget guard refuses writes that would exceed budget without overwriting
-  const backendBudget = createMemoryBackend({
-    "cards:00": "x".repeat(1_499_900),
-  });
-  const storageBudget = createKoeStorage({ backend: backendBudget });
-  const loaderBudget = createEnSeedLoader({ storage: storageBudget });
-  const budgetResult = await loaderBudget.saveManifest(validManifest);
-  expect(budgetResult.ok).toBe(false);
-  if (!budgetResult.ok) {
-    expect(budgetResult.reason).toBe("budget_exceeded");
-  }
-  expect(backendBudget.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(false);
-
-  // 5. ERR_NSH_QUOTA_EXCEEDED protection preserves existing cached data without throwing
+  // 4. ERR_NSH_QUOTA_EXCEEDED protection preserves existing cached data without throwing
   const existingManifestRaw = JSON.stringify(buildValidManifest(1));
   const backend4 = createMemoryBackend({
     [EN_SEED_STORAGE_KEYS.MANIFEST]: existingManifestRaw,
@@ -478,6 +644,198 @@ test("seed-loader: validates cached manifest & segment assets, discards corrupt 
   );
 });
 
+test("Regression R6: strict < 1.5 MB budget rejects exact boundary and serializes concurrent cache writes", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const seg1 = EN_SEED_SCRIPTS[1];
+  const bars = Array.from({ length: 24 }, () => 0.5);
+
+  const wf0 = {
+    segmentId: seg0.id,
+    barCount: 24,
+    bars,
+    audioDurationMs: 27000,
+  };
+  const wf1 = {
+    segmentId: seg1.id,
+    barCount: 24,
+    bars,
+    audioDurationMs: 28000,
+  };
+
+  const env0 = createCachedAssetEnvelope(wf0, {
+    assetPath: "en/h1/waveform.json",
+    manifestVersion: "1.0.0",
+  });
+  const key0 = waveformCacheKey(seg0.id);
+  const entry0Bytes =
+    utf8ByteLength(key0) + utf8ByteLength(JSON.stringify(env0));
+
+  // Part A: Exact 1_500_000 bytes MUST be rejected (strict `< 1_500_000`)
+  const fillerKey = "cards:00";
+  const exactFillerLen =
+    EN_HOT_DATA_BUDGET_BYTES - entry0Bytes - utf8ByteLength(fillerKey);
+  const backendExact = createMemoryBackend({
+    [fillerKey]: "x".repeat(exactFillerLen),
+  });
+  const storageExact = createKoeStorage({ backend: backendExact });
+  const loaderExact = createEnSeedLoader({ storage: storageExact });
+
+  const exactResult = await loaderExact.saveCachedWaveform(wf0, {
+    assetPath: "en/h1/waveform.json",
+    manifestVersion: "1.0.0",
+  });
+  expect(exactResult.ok).toBe(false);
+  if (!exactResult.ok) {
+    expect(exactResult.reason).toBe("budget_exceeded");
+  }
+  expect(backendExact.data.has(key0)).toBe(false);
+
+  // Part B: Two concurrent waveform writes where 1 fits (< 1.5MB) but 2 together exceed 1.5MB
+  const roomForOneOnly =
+    EN_HOT_DATA_BUDGET_BYTES -
+    Math.floor(entry0Bytes * 1.5) -
+    utf8ByteLength(fillerKey);
+  const backendConcurrent = createMemoryBackend({
+    [fillerKey]: "x".repeat(roomForOneOnly),
+  });
+  // Yield during setItem to surface any unlocked read-check-write interleaving
+  backendConcurrent.beforeSet = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const storageConcurrent = createKoeStorage({ backend: backendConcurrent });
+  const loaderA = createEnSeedLoader({ storage: storageConcurrent });
+  const loaderB = createEnSeedLoader({ storage: storageConcurrent });
+
+  const [resA, resB] = await Promise.all([
+    loaderA.saveCachedWaveform(wf0, {
+      assetPath: "en/h1/waveform.json",
+      manifestVersion: "1.0.0",
+    }),
+    loaderB.saveCachedWaveform(wf1, {
+      assetPath: "en/h2/waveform.json",
+      manifestVersion: "1.0.0",
+    }),
+  ]);
+
+  expect([resA.ok, resB.ok].filter(Boolean).length).toBe(1);
+  const rejected = resA.ok ? resB : resA;
+  expect(rejected.ok).toBe(false);
+  if (!rejected.ok) {
+    expect(rejected.reason).toBe("budget_exceeded");
+  }
+  const finalUsage = await storageConcurrent.estimateUsage();
+  expect(finalUsage.totalBytes).toBeLessThan(EN_HOT_DATA_BUDGET_BYTES);
+});
+
+test("Regression R7: cross-version manifest upgrade & rotated asset paths invalidate old cached waveform/breakdown/timings", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(1, {
+    version: "1.0.0",
+    hashPrefix: "v1hash",
+  });
+  const manifestV2 = buildValidManifest(1, {
+    version: "1.0.1",
+    hashPrefix: "v2hash",
+  });
+
+  const v1Bars = Array.from({ length: 24 }, () => 0.91);
+  const v1Breakdown = toBreakdownFile(seg0);
+  const v1Timings = makeValidWordTimings(0);
+
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const loader = createEnSeedLoader({ storage });
+
+  // Cache v1 manifest + v1 assets
+  expect((await loader.saveManifest(manifestV1)).ok).toBe(true);
+  expect(
+    (
+      await loader.saveCachedWaveform(
+        {
+          segmentId: seg0.id,
+          barCount: 24,
+          bars: v1Bars,
+          audioDurationMs: 27000,
+        },
+        {
+          assetPath: manifestV1.segments[0].waveformPath!,
+          manifestVersion: manifestV1.version,
+        },
+      )
+    ).ok,
+  ).toBe(true);
+  expect(
+    (
+      await loader.saveCachedBreakdown(v1Breakdown, {
+        assetPath: manifestV1.segments[0].breakdownPath!,
+        manifestVersion: manifestV1.version,
+      })
+    ).ok,
+  ).toBe(true);
+  expect(
+    (
+      await loader.saveCachedWordTimings(v1Timings, {
+        assetPath: manifestV1.segments[0].timingsPath!,
+        manifestVersion: manifestV1.version,
+      })
+    ).ok,
+  ).toBe(true);
+
+  // Under v1 manifest, all three assets hit cache
+  const catV1 = await loader.loadCatalog();
+  expect(catV1.segments[0].waveformBars).toEqual(v1Bars);
+  expect(
+    await loader.readCachedBreakdown(seg0.id, {
+      expectedAssetPath: manifestV1.segments[0].breakdownPath!,
+      expectedManifestVersion: manifestV1.version,
+    }),
+  ).not.toBeNull();
+  expect(
+    await loader.readCachedWordTimings(seg0.id, {
+      expectedAssetPath: manifestV1.segments[0].timingsPath!,
+      expectedManifestVersion: manifestV1.version,
+    }),
+  ).not.toBeNull();
+
+  // Upgrade to v2 manifest with rotated asset paths -> v1 cached assets MUST miss!
+  expect((await loader.saveManifest(manifestV2)).ok).toBe(true);
+  const catV2 = await loader.loadCatalog();
+  expect(catV2.segments[0].waveformBars).not.toEqual(v1Bars);
+  expect(catV2.segments[0].waveformBars).toEqual(
+    generateFallbackWaveformBars(seg0.id),
+  );
+  expect(
+    await loader.readCachedBreakdown(seg0.id, {
+      expectedAssetPath: manifestV2.segments[0].breakdownPath!,
+      expectedManifestVersion: manifestV2.version,
+    }),
+  ).toBeNull();
+  expect(
+    await loader.readCachedWordTimings(seg0.id, {
+      expectedAssetPath: manifestV2.segments[0].timingsPath!,
+      expectedManifestVersion: manifestV2.version,
+    }),
+  ).toBeNull();
+
+  // Legacy unassociated raw JSON (no assetPath / cacheSchemaVersion) must also miss & be discarded
+  backend.data.set(
+    waveformCacheKey(seg0.id),
+    JSON.stringify({
+      segmentId: seg0.id,
+      barCount: 24,
+      bars: v1Bars,
+    }),
+  );
+  expect(
+    await loader.readCachedWaveform(seg0.id, {
+      expectedAssetPath: manifestV2.segments[0].waveformPath!,
+      expectedManifestVersion: manifestV2.version,
+    }),
+  ).toBeNull();
+  expect(backend.data.has(waveformCacheKey(seg0.id))).toBe(false);
+});
+
 test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persistence without touching SyncClient outbox", async () => {
   const manifest = buildValidManifest(2);
   const backend = createMemoryBackend({
@@ -485,7 +843,6 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   });
   const storage = createKoeStorage({ backend });
 
-  // Seed 2 active EN vocab snapshots + 1 archived EN snapshot + 1 JA snapshot
   const enSnap1 = makeEnVocabSnapshot("ephemeral", false, 1);
   const enSnap2 = makeEnVocabSnapshot("prune", false, 2);
   const enSnapArchived = makeEnVocabSnapshot("archived", true, 3);
@@ -507,7 +864,6 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   expect(store.getState().vocabCount).toBe(2);
   expect(store.getState().seedSource).toBe("manifest");
 
-  // Enter blind mode and start audio
   store.startNextBlindSession();
   expect(store.getState().stage).toBe("blind");
 
@@ -518,7 +874,6 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   );
   expect(store.getState().playbackState).toBe("playing");
 
-  // Switch rate 1.0x -> 0.85x -> 1.0x directly propagates to VoicePlayer
   store.togglePlaybackRate();
   expect(store.getState().playbackRate).toBe(0.85);
   expect(voicePlayer.rate).toBe(0.85);
@@ -528,7 +883,6 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   expect(store.getState().playbackRate).toBe(1.0);
   expect(voicePlayer.rate).toBe(1.0);
 
-  // Rewind -3s from 10.5s -> 7.5s, then from 1.2s -> clamped to 0s
   mockAudio.records[0].emitProgress(10.5, 27);
   expect(store.rewind3Seconds()).toBe(7.5);
   expect(mockAudio.records[0].seekHistory.at(-1)).toBe(7.5);
@@ -538,12 +892,13 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   expect(mockAudio.records[0].seekHistory.at(-1)).toBe(0);
   expect(store.getState().currentTimeSec).toBe(0);
 
-  // Cannot enter reveal before keyword check
+  // Cannot enter reveal before self-rating + keyword check
   expect(await store.enterRevealStep()).toBe(false);
   expect(store.getState().stage).toBe("blind");
 
-  // Complete 3-tier self-rating + 1s keyword choice -> persists strictly to en:blind_progress, ZERO outbox events
   await store.setSelfRating("understood");
+  // Still cannot enter reveal before keyword check on segments with keywordCheck
+  expect(await store.enterRevealStep()).toBe(false);
   await store.selectKeywordChoice(0);
 
   const savedRaw = backend.data.get(EN_BLIND_PROGRESS_STORAGE_KEY);
@@ -563,7 +918,6 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   expect(await storage.readOutbox()).toEqual([]);
   expect(syncClient.getState().pendingCount).toBe(0);
 
-  // Now reveal unlocks cleanly
   expect(await store.enterRevealStep()).toBe(true);
   expect(store.getState().stage).toBe("reveal_ready");
 
@@ -571,8 +925,303 @@ test("en-store: 0.85x/1.0x rate, -3s rewind clamp, silent fallback, local persis
   voicePlayer.dispose();
 });
 
+test("Regression R2 & R3: serialized progress writes, generation-guarded hydrate, ensureHydrated dedup, quota-failure honesty, and session-guarded enterRevealStep", async () => {
+  const segA = EN_SEED_SCRIPTS[0];
+  const segB = EN_SEED_SCRIPTS[1];
+
+  // --- R2a: Delayed write for A + immediate save for B must preserve BOTH A and B ---
+  const backendA = createMemoryBackend();
+  const gateWriteA = createDeferred<void>();
+  let progressWriteCount = 0;
+  backendA.beforeSet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY) {
+      progressWriteCount += 1;
+      if (progressWriteCount === 1) {
+        await gateWriteA.promise;
+      }
+    }
+  };
+  const storageA = createKoeStorage({ backend: backendA });
+  const playerA = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const storeA = createEnStore({ storage: storageA, voicePlayer: playerA });
+  await storeA.hydrate();
+
+  storeA.selectSegment(segA.id, { enterBlind: true });
+  await storeA.setSelfRating("understood");
+  const saveAPromise = storeA.selectKeywordChoice(0);
+
+  // Switch to B while A's write is still blocked, and complete B
+  storeA.selectSegment(segB.id, { enterBlind: true });
+  await storeA.setSelfRating("partial");
+  const saveBPromise = storeA.selectKeywordChoice(0);
+
+  gateWriteA.resolve();
+  await Promise.all([saveAPromise, saveBPromise]);
+
+  const savedDocA = JSON.parse(backendA.data.get(EN_BLIND_PROGRESS_STORAGE_KEY)!);
+  expect(Object.keys(savedDocA.records).sort()).toEqual([segA.id, segB.id].sort());
+  expect(Object.keys(storeA.getState().progressRecords).sort()).toEqual(
+    [segA.id, segB.id].sort(),
+  );
+
+  // --- R2c: ensureHydrated() skips redundant storage reads once hydrated ---
+  const readsBefore = backendA.getCountByKey.get(EN_BLIND_PROGRESS_STORAGE_KEY) ?? 0;
+  await storeA.ensureHydrated();
+  await storeA.ensureHydrated();
+  expect(backendA.getCountByKey.get(EN_BLIND_PROGRESS_STORAGE_KEY)).toBe(readsBefore);
+  storeA.dispose();
+  playerA.dispose();
+
+  // --- R2b: Stale hydrate() read must NOT overwrite newer completion made while hydrate() was pending ---
+  const backendB = createMemoryBackend();
+  const gateHydrateRead = createDeferred<void>();
+  let blockedFirstRead = false;
+  backendB.beforeGet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && !blockedFirstRead) {
+      blockedFirstRead = true;
+      await gateHydrateRead.promise;
+    }
+  };
+  const storageB = createKoeStorage({ backend: backendB });
+  const playerB = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const storeB = createEnStore({ storage: storageB, voicePlayer: playerB });
+
+  const hydratePromise = storeB.hydrate();
+  // Immediately complete segment B while hydrate() is blocked on the old empty storage read
+  storeB.selectSegment(segB.id, { enterBlind: true });
+  await storeB.setSelfRating("understood");
+  await storeB.selectKeywordChoice(0);
+
+  gateHydrateRead.resolve();
+  await hydratePromise;
+
+  expect(storeB.getState().progressRecords[segB.id]).toBeDefined();
+  expect(storeB.getCompletedCount()).toBe(1);
+  storeB.dispose();
+  playerB.dispose();
+
+  // --- R2d: Quota failure must NOT fabricate saved progress or claim "已记录" ---
+  const backendQ = createMemoryBackend();
+  const storageQ = createKoeStorage({ backend: backendQ });
+  const playerQ = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const storeQ = createEnStore({ storage: storageQ, voicePlayer: playerQ });
+  await storeQ.hydrate();
+
+  // Save segment A successfully first
+  storeQ.selectSegment(segA.id, { enterBlind: true });
+  await storeQ.setSelfRating("understood");
+  await storeQ.selectKeywordChoice(0);
+  expect(storeQ.getCompletedCount()).toBe(1);
+
+  // Simulate quota exceeded on segment B
+  backendQ.failQuotaOnKeys.add(EN_BLIND_PROGRESS_STORAGE_KEY);
+  storeQ.selectSegment(segB.id, { enterBlind: true });
+  await storeQ.setSelfRating("fuzzy");
+  await storeQ.selectKeywordChoice(1);
+
+  expect(storeQ.getState().quotaNotice).toContain("ERR_NSH_QUOTA_EXCEEDED");
+  expect(storeQ.getState().progressRecords[segB.id]).toBeUndefined();
+  expect(storeQ.getCompletedCount()).toBe(1);
+  expect(storeQ.getState().lastBlindOutcome?.persisted).toBe(false);
+
+  // Entering reveal still succeeds gracefully, but outcome.persisted is strictly false
+  expect(await storeQ.enterRevealStep()).toBe(true);
+  expect(storeQ.getState().lastBlindOutcome?.persisted).toBe(false);
+  expect(storeQ.getState().progressRecords[segB.id]).toBeUndefined();
+  storeQ.dispose();
+  playerQ.dispose();
+
+  // --- R3: Async enterRevealStep() on A must NOT push newly selected unanswered B to reveal_ready ---
+  const backendR3 = createMemoryBackend();
+  const gateRevealSave = createDeferred<void>();
+  let holdNextProgressWrite = false;
+  backendR3.beforeSet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && holdNextProgressWrite) {
+      holdNextProgressWrite = false;
+      await gateRevealSave.promise;
+    }
+  };
+  const storageR3 = createKoeStorage({ backend: backendR3 });
+  const playerR3 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const storeR3 = createEnStore({ storage: storageR3, voicePlayer: playerR3 });
+  await storeR3.hydrate();
+
+  storeR3.selectSegment(segA.id, { enterBlind: true });
+  await storeR3.setSelfRating("understood");
+  await storeR3.selectKeywordChoice(0);
+
+  holdNextProgressWrite = true;
+  const revealPromise = storeR3.enterRevealStep();
+
+  // Before A's async reveal save finishes, switch to unanswered B
+  storeR3.selectSegment(segB.id, { enterBlind: true });
+  expect(storeR3.canEnterReveal()).toBe(false);
+
+  gateRevealSave.resolve();
+  const revealResult = await revealPromise;
+
+  expect(revealResult).toBe(false);
+  expect(storeR3.getState().selectedSegmentId).toBe(segB.id);
+  expect(storeR3.getState().stage).toBe("blind");
+  storeR3.dispose();
+  playerR3.dispose();
+});
+
+test("Regression R4: playback ownership, re-blind startAt 0, same-segment reselect stop, dispose stop, and JA audio isolation", async () => {
+  const manifest = buildValidManifest(2);
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+  });
+  const storage = createKoeStorage({ backend });
+  const mockAudio = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: mockAudio.factory });
+  const store = createEnStore({ storage, voicePlayer });
+  await store.hydrate();
+
+  // 1. Play to 12s -> complete -> enter reveal -> re-blind -> replay MUST start from 0s (not 12s)
+  store.selectSegment(seg0.id, { enterBlind: true });
+  await store.togglePlayPause();
+  expect(mockAudio.records).toHaveLength(1);
+  mockAudio.records[0].emitProgress(12, 27);
+  expect(store.getState().currentTimeSec).toBe(12);
+
+  await store.setSelfRating("partial");
+  await store.selectKeywordChoice(0);
+  expect(await store.enterRevealStep()).toBe(true);
+  expect(voicePlayer.state).toBe("idle");
+  expect(mockAudio.records[0].disposed).toBe(true);
+
+  store.reenterBlindStep();
+  expect(store.getState().currentTimeSec).toBe(0);
+  expect(store.getState().playbackState).toBe("idle");
+
+  await store.togglePlayPause();
+  expect(mockAudio.records).toHaveLength(2);
+  expect(mockAudio.records[1].player.currentTime).toBe(0);
+  expect(store.getState().currentTimeSec).toBe(0);
+  expect(voicePlayer.state).toBe("playing");
+
+  // 2. Same-segment reselect while playing MUST stop underlying player (no ghost playing!)
+  store.selectSegment(seg0.id, { enterBlind: true });
+  expect(store.getState().playbackState).toBe("idle");
+  expect(voicePlayer.state).toBe("idle");
+  expect(mockAudio.records[1].disposed).toBe(true);
+
+  // 3. Stale events from previous session / another URL do NOT mutate EN state
+  await store.togglePlayPause();
+  expect(mockAudio.records).toHaveLength(3);
+  expect(voicePlayer.state).toBe("playing");
+
+  // 4. Direct store.dispose() while playing stops owned EN audio and detaches listeners
+  store.dispose();
+  expect(voicePlayer.state).toBe("idle");
+  expect(mockAudio.records[2].disposed).toBe(true);
+
+  // 5. JA channel audio isolation: EN store stop/dispose MUST NEVER stop JA audio!
+  const store2 = createEnStore({ storage, voicePlayer });
+  await store2.hydrate();
+  await voicePlayer.play("asset:/ja/a.m4a");
+  expect(voicePlayer.state).toBe("playing");
+  expect(voicePlayer.src).toBe("asset:/ja/a.m4a");
+
+  store2.selectSegment(seg0.id, { enterBlind: true });
+  store2.returnToHome();
+  store2.dispose();
+  expect(voicePlayer.state).toBe("playing");
+  expect(voicePlayer.src).toBe("asset:/ja/a.m4a");
+
+  voicePlayer.dispose();
+});
+
+test("Regression R5: remote new segment loads breakdown on demand and never deadlocks when offline", async () => {
+  const newId = "en-99-edge-streaming";
+  const remoteManifest = buildRemoteNewSegmentManifest(newId);
+  const remoteBreakdown = buildRemoteNewSegmentBreakdown(newId);
+
+  // Case A: Online -> fetches and validates breakdown.json from CDN (zero auth), populates keywordCheck
+  const fetchedUrls: string[] = [];
+  const onlineNet = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input, init) => {
+      fetchedUrls.push(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(
+        Object.keys(headers).some((k) => k.toLowerCase() === "authorization"),
+      ).toBe(false);
+      return new Response(JSON.stringify(remoteBreakdown), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const backendOnline = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifest),
+  });
+  const storageOnline = createKoeStorage({ backend: backendOnline });
+  const playerOnline = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeOnline = createEnStore({
+    storage: storageOnline,
+    voicePlayer: playerOnline,
+    networkClient: onlineNet,
+  });
+
+  await storeOnline.hydrate();
+  expect(storeOnline.getState().segments[0].keywordCheck).toBeNull();
+  storeOnline.startNextBlindSession();
+
+  // Wait for on-demand breakdown load to populate keywordCheck
+  await new Promise((r) => setTimeout(r, 10));
+  expect(fetchedUrls).toEqual([
+    "https://koe-cdn.eruoo.dev/en/newseg01/breakdown.json",
+  ]);
+  expect(storeOnline.getState().segments[0].keywordCheck?.questionZh).toBe(
+    remoteBreakdown.keywordCheck.questionZh,
+  );
+
+  await storeOnline.setSelfRating("understood");
+  await storeOnline.selectKeywordChoice(0);
+  expect(await storeOnline.enterRevealStep()).toBe(true);
+  expect(storeOnline.getState().stage).toBe("reveal_ready");
+  storeOnline.dispose();
+  playerOnline.dispose();
+
+  // Case B: Offline / failed breakdown -> never deadlocks; self-rating unlocks Step 2 cleanly
+  const offlineNet = createNetworkClient({ isOnline: () => false });
+  const backendOffline = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifest),
+  });
+  const storageOffline = createKoeStorage({ backend: backendOffline });
+  const playerOffline = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeOffline = createEnStore({
+    storage: storageOffline,
+    voicePlayer: playerOffline,
+    networkClient: offlineNet,
+  });
+
+  await storeOffline.hydrate();
+  storeOffline.startNextBlindSession();
+  await new Promise((r) => setTimeout(r, 10));
+
+  expect(storeOffline.getState().loadingKeywordCheck).toBe(false);
+  expect(storeOffline.getState().segments[0].keywordCheck).toBeNull();
+  expect(storeOffline.canEnterReveal()).toBe(false);
+
+  await storeOffline.setSelfRating("partial");
+  expect(storeOffline.canEnterReveal()).toBe(true);
+  expect(await storeOffline.enterRevealStep()).toBe(true);
+  expect(storeOffline.getState().stage).toBe("reveal_ready");
+  expect(storeOffline.getState().progressRecords[newId]?.keywordChoiceIndex).toBeNull();
+  storeOffline.dispose();
+  playerOffline.dispose();
+});
+
 test("en-store: silent mode & audio error recovery complete cleanly with zero uncaught errors", async () => {
-  // Case A: built-in offline segment (no remote audio URL)
   const backendA = createMemoryBackend();
   const storageA = createKoeStorage({ backend: backendA });
   const mockAudioA = createMockAudioFactory();
@@ -591,7 +1240,6 @@ test("en-store: silent mode & audio error recovery complete cleanly with zero un
   storeA.dispose();
   playerA.dispose();
 
-  // Case B: remote audio fails to play -> handled gracefully without throwing
   const backendB = createMemoryBackend({
     [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(buildValidManifest(1)),
   });
@@ -609,7 +1257,7 @@ test("en-store: silent mode & audio error recovery complete cleanly with zero un
   playerB.dispose();
 });
 
-test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent completion, and PR-8 reveal slot", async () => {
+test("UI EN-1 & EN-2 (R1 Q3 gate): initial blind render hides keywordCheck + options + transcript until self-rating, then unlocks Step 2", async () => {
   const seg0 = EN_SEED_SCRIPTS[0];
   const enSnap = makeEnVocabSnapshot("boilerplate", false, 1);
   const initialStorage: Record<string, string> = {
@@ -640,7 +1288,6 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
   expect(homeText).toContain("1 词");
   expect(homeText).toContain(seg0.title);
 
-  // Anti-anxiety & strict channel isolation checks on EN-1
   for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
     expect(homeText).not.toContain(forbidden);
   }
@@ -648,7 +1295,7 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
     expect(homeText).not.toContain(jaTerm);
   }
 
-  // Tier filters update queue count accurately (36 -> 12 -> 12 -> 12 -> 36)
+  // Tier filters update queue count accurately (36 -> 12 -> 36)
   expect(homeText).toContain("当前显示 36 段");
   await app.press("id:en-tier-filter-2");
   await app.waitUntil(() => app.texts().some((t) => t.includes("当前显示 12 段")));
@@ -663,32 +1310,37 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
   await app.waitFor("id:en-blind-view");
   expect(app.shows("id:en-blind-waveform")).toBe(true);
 
-  const blindText = app.texts().join(" ");
-  expect(blindText).toContain(seg0.title);
-  expect(blindText).toContain(`${seg0.estimatedDurationSec}s · ${seg0.sentences.length} 句`);
-  expect(blindText).toContain(seg0.keywordCheck.questionZh);
+  const initialBlindText = app.texts().join(" ");
+  expect(initialBlindText).toContain(seg0.title);
+  expect(initialBlindText).toContain(
+    `${seg0.estimatedDurationSec}s · ${seg0.sentences.length} 句`,
+  );
 
-  // Q3 HARD ANTI-SPOILER ASSERTION: Step 1 render tree MUST NOT contain any transcript sentence,
-  // vocab gloss/IPA/contextChunk, or linking cue notes!
+  // R1 & Q3 HARD ANTI-SPOILER ASSERTION: Before post-listening self-rating,
+  // Step 1 render tree MUST NOT contain transcript sentences, vocab glosses,
+  // linking cues, OR keywordCheck prompt / any of its 3 options!
+  expect(app.shows("id:en-keyword-check")).toBe(false);
+  expect(initialBlindText).not.toContain(seg0.keywordCheck.questionZh);
+  for (const opt of seg0.keywordCheck.options) {
+    expect(initialBlindText).not.toContain(opt);
+  }
   for (const sentence of seg0.sentences) {
-    expect(blindText).not.toContain(sentence);
-    // Also assert distinctive 4-word phrases from each sentence never appear
-    const words = sentence.split(" ");
-    const samplePhrase = words.slice(0, 5).join(" ");
-    expect(blindText).not.toContain(samplePhrase);
+    expect(initialBlindText).not.toContain(sentence);
+    const samplePhrase = sentence.split(" ").slice(0, 5).join(" ");
+    expect(initialBlindText).not.toContain(samplePhrase);
   }
   for (const vocab of seg0.vocabNotes) {
-    expect(blindText).not.toContain(vocab.meaningZh);
-    expect(blindText).not.toContain(vocab.ipa);
-    expect(blindText).not.toContain(vocab.contextChunk);
+    expect(initialBlindText).not.toContain(vocab.meaningZh);
+    expect(initialBlindText).not.toContain(vocab.ipa);
+    expect(initialBlindText).not.toContain(vocab.contextChunk);
   }
   for (const cue of seg0.linkingCues) {
-    expect(blindText).not.toContain(cue.pronunciationHint);
-    expect(blindText).not.toContain(cue.noteZh);
+    expect(initialBlindText).not.toContain(cue.pronunciationHint);
+    expect(initialBlindText).not.toContain(cue.noteZh);
   }
 
   // Test speed toggle (1.0x -> 0.85x), rewind (-3s), and silent play without error
-  expect(blindText).toContain("1.0x");
+  expect(initialBlindText).toContain("1.0x");
   await app.press("id:en-speed-toggle");
   await app.waitUntil(() => app.texts().includes("0.85x"));
   await app.press("id:en-rewind-btn");
@@ -696,7 +1348,7 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
   await app.press("id:en-play-pause-btn");
   expect(app.shows("id:en-silent-notice")).toBe(true);
 
-  // Before keyword choice, reveal button is locked/disabled and stays on Step 1
+  // Before self-rating, reveal button is locked/disabled
   expect(app.shows("id:en-reveal-lock-hint")).toBe(true);
   let lockedRejected = false;
   try {
@@ -706,23 +1358,34 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
   }
   expect(lockedRejected).toBe(true);
   expect(app.shows("id:en-blind-view")).toBe(true);
-  expect(app.shows("id:en-reveal-placeholder")).toBe(false);
 
-  // Select self-rating + 1s keyword choice -> unlocks Step 2 and persists to en:blind_progress
+  // Silent-friendly path: select self-rating -> reveals 1s keyword check (still no transcript!)
   await app.press("id:en-rating-partial");
+  await app.waitFor("id:en-keyword-check");
+  const afterRatingText = app.texts().join(" ");
+  expect(afterRatingText).toContain(seg0.keywordCheck.questionZh);
+  for (const sentence of seg0.sentences) {
+    expect(afterRatingText).not.toContain(sentence);
+  }
+
+  // Select keyword choice -> persists to en:blind_progress with ZERO outbox writes
   await app.press("id:en-keyword-opt-0");
   await app.waitFor("id:en-keyword-feedback");
 
-  await app.waitUntil(() => app.storage()[EN_BLIND_PROGRESS_STORAGE_KEY] !== undefined);
+  await app.waitUntil(
+    () => app.storage()[EN_BLIND_PROGRESS_STORAGE_KEY] !== undefined,
+  );
   const persistedDoc = JSON.parse(app.storage()[EN_BLIND_PROGRESS_STORAGE_KEY]);
   expect(persistedDoc.records[seg0.id].selfRating).toBe("partial");
   expect(persistedDoc.records[seg0.id].keywordChoiceIndex).toBe(0);
   expect(app.storage().outbox).toBeUndefined();
 
-  // Enter default Step 2 placeholder and return to queue -> shows 1 / 36 completed
+  // Enter default Step 2 placeholder -> shows persisted "Step 1 盲听已记录"
   await app.press("id:en-enter-reveal-btn");
   await app.waitFor("id:en-reveal-placeholder");
-  expect(app.texts().join(" ")).toContain("PR-8");
+  const revealText = app.texts().join(" ");
+  expect(revealText).toContain("Step 1 盲听已记录");
+  expect(revealText).toContain("PR-8");
 
   await app.press("id:en-reveal-home-btn");
   await app.waitFor("id:en-home-view");
@@ -730,7 +1393,7 @@ test("UI EN-1 & EN-2: queue/tier filter, Q3 no-spoiler hard assertion, silent co
   expect(app.texts()).toContain("1");
 });
 
-test("PR-8 extension point: custom renderRevealStep slot receives segment, blind record, and navigation callbacks", async () => {
+test("PR-8 extension point & R2 quota-failure UI honesty: custom renderRevealStep slot and unsaved placeholder state", async () => {
   const seg0 = EN_SEED_SCRIPTS[0];
   const app = await open("./__fixtures__/EnRevealSlotHarness.tsx", {
     width: 390,
@@ -752,6 +1415,7 @@ test("PR-8 extension point: custom renderRevealStep slot receives segment, blind
   await app.waitFor("id:en-blind-view");
 
   await app.press("id:en-rating-understood");
+  await app.waitFor("id:en-keyword-check");
   await app.press("id:en-keyword-opt-0");
   await app.press("id:en-enter-reveal-btn");
 
@@ -760,9 +1424,46 @@ test("PR-8 extension point: custom renderRevealStep slot receives segment, blind
   expect(slotTexts).toContain(`reveal:${seg0.id}`);
   expect(slotTexts).toContain("rating:understood");
   expect(slotTexts).toContain("choice:0");
+  expect(slotTexts).toContain("persisted:true");
 
   // Callback onNextSegment advances cleanly to segment #02 in Step 1 blind mode
   await app.press("id:custom-reveal-next");
   await app.waitFor("id:en-blind-view");
   expect(app.texts().join(" ")).toContain(EN_SEED_SCRIPTS[1].title);
+});
+
+test("Regression R2 & R4 UI: quota-failure placeholder never claims saved, resize preserves blind session, and channel leave cleans up", async () => {
+  const app = await open("./__fixtures__/EnQuotaRevealHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  await app.waitFor("id:en-home-view");
+  await app.press("id:en-start-blind-btn");
+  await app.waitFor("id:en-blind-view");
+
+  // Responsive resize mobile -> desktop keeps the active Step 1 blind session alive
+  await app.setViewport(1024, 768);
+  expect(app.shows("id:en-blind-view")).toBe(true);
+  expect(app.shows("id:en-sidebar-extra")).toBe(true);
+
+  await app.press("id:en-rating-partial");
+  await app.waitFor("id:en-keyword-check");
+  await app.press("id:en-keyword-opt-0");
+  await app.waitFor("id:en-quota-notice");
+
+  // Enter Step 2 placeholder -> MUST show unsaved status and NEVER claim "已记录"
+  await app.press("id:en-enter-reveal-btn");
+  await app.waitFor("id:en-reveal-placeholder");
+  const revealText = app.texts().join(" ");
+  expect(revealText).toContain("Step 1 盲听已完成（本地未保存）");
+  expect(revealText).not.toContain("Step 1 盲听已记录");
+  expect(app.shows("id:en-reveal-unsaved-notice")).toBe(true);
+
+  // Switch EN -> JA unmounts EN workspace & sidebar cleanly without error
+  await app.press("id:channel-tab-ja");
+  await app.waitFor("id:ja-workspace");
+  expect(app.shows("id:en-workspace")).toBe(false);
+  expect(app.shows("id:en-sidebar-extra")).toBe(false);
 });

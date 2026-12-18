@@ -13,6 +13,9 @@ export function EnRevealSlotHarness() {
         <Text testID="custom-reveal-choice">
           {`choice:${ctx.record?.keywordChoiceIndex ?? -1}`}
         </Text>
+        <Text testID="custom-reveal-persisted">
+          {`persisted:${ctx.persisted}`}
+        </Text>
         <View testID="custom-reveal-back-blind" onPress={ctx.onBackToBlind}>
           <Text>返回盲听</Text>
         </View>

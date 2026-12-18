@@ -14,6 +14,7 @@ import type { ResolvedTheme } from "../theme/index.ts";
 import {
   createEnStore,
   EnStore,
+  type EnBlindOutcome,
   type EnBlindSegmentRecord,
   type EnStoreState,
   type EnWorkspaceStage,
@@ -31,6 +32,9 @@ import {
 export interface EnRevealStepContext {
   readonly segment: EnResolvedSegment;
   readonly record: EnBlindSegmentRecord | null;
+  readonly outcome: EnBlindOutcome | null;
+  readonly persisted: boolean;
+  readonly quotaNotice: string | null;
   readonly theme: Accessor<ResolvedTheme>;
   readonly storage: KoeStorage;
   readonly syncClient: SyncClient;
@@ -56,23 +60,41 @@ export interface EnWorkspaceProps {
   readonly context: ChannelSlotContext;
   readonly store: EnStore;
   readonly renderRevealStep?: (ctx: EnRevealStepContext) => JSX.Element;
+  readonly onMount?: () => () => void;
 }
 
-const defaultStoreByStorage = new WeakMap<KoeStorage, EnStore>();
-const activeWorkspaceMounts = new WeakMap<EnStore, number>();
+interface ManagedStoreEntry {
+  readonly store: EnStore;
+  readonly ownsStore: boolean;
+  activeMounts: number;
+}
 
-function getOrCreateStoreForRegistry(
-  registry: WeakMap<KoeStorage, EnStore>,
+const defaultStoreByStorage = new WeakMap<KoeStorage, ManagedStoreEntry>();
+
+function getOrCreateManagedEntry(
+  registry: WeakMap<KoeStorage, ManagedStoreEntry>,
   ctx: ChannelSlotContext,
   options: EnWorkspaceOptions = {},
-): EnStore {
+): ManagedStoreEntry {
   if (options.store) {
-    return options.store;
+    const existing = registry.get(ctx.storage);
+    if (existing && existing.store === options.store) {
+      return existing;
+    }
+    const entry: ManagedStoreEntry = {
+      store: options.store,
+      ownsStore: false,
+      activeMounts: 0,
+    };
+    registry.set(ctx.storage, entry);
+    return entry;
   }
+
   const existing = registry.get(ctx.storage);
   if (existing) {
     return existing;
   }
+
   const created = createEnStore({
     storage: ctx.storage,
     voicePlayer: ctx.voicePlayer,
@@ -80,19 +102,57 @@ function getOrCreateStoreForRegistry(
     networkClient: options.networkClient ?? createNetworkClient(),
     manifestPath: options.manifestPath,
   });
-  registry.set(ctx.storage, created);
-  return created;
+  const entry: ManagedStoreEntry = {
+    store: created,
+    ownsStore: true,
+    activeMounts: 0,
+  };
+  registry.set(ctx.storage, entry);
+  return entry;
+}
+
+/**
+ * Tracks live EN UI mounts (Workspace + Sidebar) for one managed store entry (R4):
+ * - Synchronous mobile <-> desktop resizes unmount and remount within the same
+ *   tick, so `activeMounts` stays > 0 by the microtask check and the shared store
+ *   is reused uninterrupted without re-hydrating.
+ * - Channel switch (EN -> JA) or full shell unmount drops `activeMounts` to 0:
+ *   stops ONLY EN-owned playback (never touches JA audio) and disposes store
+ *   subscriptions (`VoicePlayer` + `SyncClient`) on final unmount.
+ */
+function createMountTracker(
+  registry: WeakMap<KoeStorage, ManagedStoreEntry>,
+  storage: KoeStorage,
+  entry: ManagedStoreEntry,
+): () => () => void {
+  return () => {
+    entry.activeMounts += 1;
+    return () => {
+      entry.activeMounts = Math.max(0, entry.activeMounts - 1);
+      void Promise.resolve().then(() => {
+        if (entry.activeMounts > 0) {
+          return;
+        }
+        if (entry.ownsStore) {
+          if (registry.get(storage) === entry) {
+            registry.delete(storage);
+          }
+          entry.store.dispose();
+        } else {
+          entry.store.stopOwnedPlayback();
+        }
+      });
+    };
+  };
 }
 
 export function EnWorkspace(props: EnWorkspaceProps) {
-  const { context, store, renderRevealStep } = props;
+  const { context, store, renderRevealStep, onMount } = props;
   const initialState = store.getState();
   const state = signal<EnStoreState>(initialState);
   const stage = signal<EnWorkspaceStage>(initialState.stage);
   const selectedId = signal<string>(initialState.selectedSegmentId);
-
-  const currentMounts = activeWorkspaceMounts.get(store) ?? 0;
-  activeWorkspaceMounts.set(store, currentMounts + 1);
+  const releaseMount = onMount?.();
 
   const unsub = store.subscribe((next) => {
     state.set(next);
@@ -103,19 +163,12 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       selectedId.set(next.selectedSegmentId);
     }
   });
-  void store.hydrate();
+  // R2: Hydrate once on cold start; responsive remounts reuse hydrated store.
+  void store.ensureHydrated();
 
   cleanup(() => {
     unsub();
-    const remaining = Math.max(0, (activeWorkspaceMounts.get(store) ?? 1) - 1);
-    activeWorkspaceMounts.set(store, remaining);
-    // Pause playback if workspace left the tree (e.g. EN -> JA switch), while
-    // preserving uninterrupted playback across synchronous mobile <-> desktop resizes.
-    void Promise.resolve().then(() => {
-      if ((activeWorkspaceMounts.get(store) ?? 0) === 0) {
-        store.pausePlayback();
-      }
-    });
+    releaseMount?.();
   });
 
   const selectedSegment = (): EnResolvedSegment | null => {
@@ -176,9 +229,18 @@ export function EnWorkspace(props: EnWorkspaceProps) {
     }
 
     const record = snap.progressRecords[seg.id] ?? null;
+    const outcome =
+      snap.lastBlindOutcome?.segmentId === seg.id
+        ? snap.lastBlindOutcome
+        : null;
+    const persisted = outcome ? outcome.persisted : record !== null;
+
     const revealCtx: EnRevealStepContext = {
       segment: seg,
       record,
+      outcome,
+      persisted,
+      quotaNotice: snap.quotaNotice,
       theme: context.theme,
       storage: context.storage,
       syncClient: context.syncClient,
@@ -197,6 +259,9 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       <EnRevealPlaceholder
         segment={seg}
         record={record}
+        outcome={outcome}
+        persisted={persisted}
+        quotaNotice={snap.quotaNotice}
         theme={context.theme}
         isDesktop={context.isDesktop}
         onBackToBlind={revealCtx.onBackToBlind}
@@ -220,12 +285,13 @@ export function renderEnWorkspace(
   ctx: ChannelSlotContext,
   options: EnWorkspaceOptions = {},
 ): JSX.Element {
-  const store = getOrCreateStoreForRegistry(defaultStoreByStorage, ctx, options);
+  const entry = getOrCreateManagedEntry(defaultStoreByStorage, ctx, options);
   return (
     <EnWorkspace
       context={ctx}
-      store={store}
+      store={entry.store}
       renderRevealStep={options.renderRevealStep}
+      onMount={createMountTracker(defaultStoreByStorage, ctx.storage, entry)}
     />
   );
 }
@@ -237,8 +303,14 @@ export function renderEnSidebarExtra(
   ctx: ChannelSlotContext,
   options: EnWorkspaceOptions = {},
 ): JSX.Element {
-  const store = getOrCreateStoreForRegistry(defaultStoreByStorage, ctx, options);
-  return <EnSidebarExtra store={store} theme={ctx.theme} />;
+  const entry = getOrCreateManagedEntry(defaultStoreByStorage, ctx, options);
+  return (
+    <EnSidebarExtra
+      store={entry.store}
+      theme={ctx.theme}
+      onMount={createMountTracker(defaultStoreByStorage, ctx.storage, entry)}
+    />
+  );
 }
 
 /**
@@ -248,21 +320,28 @@ export function renderEnSidebarExtra(
 export function createEnShellSlots(
   options: EnWorkspaceOptions = {},
 ): Pick<AppShellSlots, "renderEnWorkspace" | "renderEnSidebarExtra"> {
-  const registry = new WeakMap<KoeStorage, EnStore>();
+  const registry = new WeakMap<KoeStorage, ManagedStoreEntry>();
   return {
     renderEnWorkspace: (ctx) => {
-      const store = getOrCreateStoreForRegistry(registry, ctx, options);
+      const entry = getOrCreateManagedEntry(registry, ctx, options);
       return (
         <EnWorkspace
           context={ctx}
-          store={store}
+          store={entry.store}
           renderRevealStep={options.renderRevealStep}
+          onMount={createMountTracker(registry, ctx.storage, entry)}
         />
       );
     },
     renderEnSidebarExtra: (ctx) => {
-      const store = getOrCreateStoreForRegistry(registry, ctx, options);
-      return <EnSidebarExtra store={store} theme={ctx.theme} />;
+      const entry = getOrCreateManagedEntry(registry, ctx, options);
+      return (
+        <EnSidebarExtra
+          store={entry.store}
+          theme={ctx.theme}
+          onMount={createMountTracker(registry, ctx.storage, entry)}
+        />
+      );
     },
   };
 }
