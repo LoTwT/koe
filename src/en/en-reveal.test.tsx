@@ -813,7 +813,8 @@ test("UI EN-3 & Desktop-EN: point-word seek, gloss + vocab collect (zero putSnap
   expect(Object.hasOwn(mostEvent?.payload ?? {}, "gloss")).toBe(false);
   expect(typeof mostEvent?.payload.context).toBe("string");
 
-  // R2 UI regression: mid-playback audio error during whisper shadowing immediately enters silent fallback
+  // R2 + R5 UI regression: mid-playback audio error while non-curated word "Most" is selected
+  // immediately enters silent fallback AND displays honest curated-only gloss copy (no "逐词查看释义")
   await app.keyboard.press("w");
   await app.waitFor("id:en-whisper-stop-btn");
   expect(app.texts().join(" ")).toContain("播放原声中");
@@ -821,6 +822,13 @@ test("UI EN-3 & Desktop-EN: point-word seek, gloss + vocab collect (zero putSnap
   await app.waitUntil(() =>
     app.texts().some((t) => t.includes("静音默读节奏中")),
   );
+  const errorScreenText = app.texts().join(" ");
+  expect(errorScreenText).toContain("暂无精选释义（收藏时将保留原句语境）");
+  expect(errorScreenText).toContain(
+    "音频暂时无法播放，仍可查看精选释义、收藏原句词或使用静音小声跟读。",
+  );
+  expect(errorScreenText).not.toContain("逐词查看释义");
+  expect(errorScreenText).not.toContain("点词查看语境释义");
   await app.press("id:en-whisper-stop-btn");
   await app.waitUntil(() => !app.shows("id:en-whisper-stop-btn"));
 
@@ -1295,6 +1303,246 @@ test("Regression R4: replacing ONLY timingsPath within same manifest version inv
   expect(store.getState().activeWordTimings?.words[0]?.startMs).toBe(120);
 
   store.dispose();
+});
+
+test("Regression Fix R1 (Round 2): starting whisper shadowing while normal replay is still loading never arms safety timer before real playback starts", async () => {
+  const seg = EN_SEED_SCRIPTS[0];
+  const manifest = buildSingleSegmentManifest(seg);
+  const timings = buildAlignedTimingsForSegment(seg);
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+    [timingsCacheKey(seg.id)]: JSON.stringify(
+      createCachedAssetEnvelope(timings, {
+        assetPath: "en/seg01/word_timings.json",
+        manifestVersion: EN_SEED_PACK_SCHEMA_VERSION,
+      }),
+    ),
+  });
+  const storage = createKoeStorage({ backend });
+
+  const pendingResolvers: Array<() => void> = [];
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (): AudioPlayerLike => {
+      let currentTime = 0;
+      let rate = 1.0;
+      let volume = 1.0;
+      let loop = false;
+      let state: AudioPlayerState = "idle";
+      return {
+        on: (() => () => {}) as AudioPlayerLike["on"],
+        play() {
+          state = "loading";
+          return new Promise<void>((resolve) => {
+            pendingResolvers.push(() => {
+              state = "playing";
+              resolve();
+            });
+          });
+        },
+        preload() {},
+        pause() {
+          state = "paused";
+        },
+        seek(sec: number) {
+          currentTime = sec;
+        },
+        get volume() {
+          return volume;
+        },
+        set volume(v: number) {
+          volume = v;
+        },
+        get rate() {
+          return rate;
+        },
+        set rate(r: number) {
+          rate = r;
+        },
+        get loop() {
+          return loop;
+        },
+        set loop(l: boolean) {
+          loop = l;
+        },
+        get currentTime() {
+          return currentTime;
+        },
+        get duration() {
+          return seg.estimatedDurationSec;
+        },
+        get state() {
+          return state;
+        },
+        dispose() {
+          state = "idle";
+        },
+      };
+    },
+  });
+
+  const store = createEnStore({ storage, voicePlayer });
+  await store.hydrate();
+  store.selectSegment(seg.id, { enterBlind: true });
+  await store.setSelfRating("partial");
+  await store.selectKeywordChoice(0);
+  expect(await store.enterRevealStep()).toBe(true);
+
+  const timeline = buildWordTimeline({
+    segmentId: seg.id,
+    sentences: seg.sentences,
+    durationSec: seg.estimatedDurationSec,
+    timings,
+  });
+
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, { cb: () => void; at: number }>();
+  const advanceClock = (ms: number) => {
+    const target = nowMs + ms;
+    while (true) {
+      let nextEntry: [number, { cb: () => void; at: number }] | null = null;
+      for (const entry of timers.entries()) {
+        if (entry[1].at <= target) {
+          if (!nextEntry || entry[1].at < nextEntry[1].at) {
+            nextEntry = entry;
+          }
+        }
+      }
+      if (!nextEntry) {
+        break;
+      }
+      timers.delete(nextEntry[0]);
+      nowMs = nextEntry[1].at;
+      nextEntry[1].cb();
+    }
+    nowMs = target;
+  };
+
+  // 1. Start normal reveal playback -> player stays in "loading" (pending play())
+  const normalReplayPromise = store.togglePlayPause();
+  expect(voicePlayer.state).toBe("loading");
+  expect(pendingResolvers).toHaveLength(1);
+
+  // 2. Press W to start whisper shadowing while player is still "loading"
+  const whisper = createWhisperShadowingController({
+    sentences: timeline.sentences,
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    getPlaybackRate: () => store.getState().playbackRate,
+    onPlaySentence: (_sentence, startSec) => store.playSegmentFrom(startSec),
+    onPauseAudio: () => store.pausePlayback(),
+    onStateChange: () => {},
+    now: () => nowMs,
+    setTimer: (cb, delayMs) => {
+      const id = nextTimerId++;
+      timers.set(id, { cb, at: nowMs + delayMs });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as unknown as number);
+    },
+  });
+
+  whisper.start(0);
+  await Promise.resolve();
+  expect(pendingResolvers).toHaveLength(2);
+  expect(voicePlayer.state).toBe("loading");
+  expect(whisper.getState().phase).toBe("playing_sentence");
+  expect(whisper.hasActiveTimers()).toBe(false);
+
+  // Advance virtual clock 15 seconds while play() is still pending -> MUST NOT enter pause_countdown!
+  advanceClock(15_000);
+  expect(whisper.getState().phase).toBe("playing_sentence");
+  expect(whisper.hasActiveTimers()).toBe(false);
+
+  // 3. Resolve the active whisper play() -> NOW audio really plays & safety timer arms
+  pendingResolvers[1]!();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(voicePlayer.state).toBe("playing");
+  expect(whisper.hasActiveTimers()).toBe(true);
+
+  // Media reaches sentence 0 end -> enters pause_countdown cleanly
+  whisper.notifyMediaTime(timeline.sentences[0]!.endSec);
+  expect(whisper.getState().phase).toBe("pause_countdown");
+
+  // Clean up pending initial promise and dispose
+  pendingResolvers[0]!();
+  await normalReplayPromise;
+  whisper.dispose();
+  store.dispose();
+});
+
+test("Regression Fix R3 (Round 2): cold-start Store 2 deduplicates against persisted outbox during blocked loadCatalog() and never writes duplicate event", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const voicePlayer = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const syncClient1 = createSyncClient({ storage });
+  await syncClient1.hydrate();
+
+  // Store 1 collects "alpha" into outbox and unmounts/disposes
+  const store1 = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient: syncClient1,
+  });
+  await store1.hydrate();
+  const firstCollect = await store1.collectVocab({
+    word: "alpha",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[0],
+  });
+  expect(firstCollect.ok).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(1);
+  store1.dispose();
+
+  // Store 2 cold-starts with loadCatalog() blocked inside hydrate()
+  const syncClient2 = createSyncClient({ storage });
+  await syncClient2.hydrate();
+  const realLoader = createEnSeedLoader({ storage });
+  let releaseCatalog!: () => void;
+  const catalogGate = new Promise<void>((resolve) => {
+    releaseCatalog = resolve;
+  });
+  const delayedLoader = Object.assign(Object.create(realLoader), {
+    async loadCatalog() {
+      await catalogGate;
+      return realLoader.loadCatalog();
+    },
+  });
+
+  const store2 = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient: syncClient2,
+    seedLoader: delayedLoader,
+  });
+
+  const hydrate2Promise = store2.hydrate();
+  // Collect "alpha" again while loadCatalog() is still blocked -> MUST deduplicate via persisted storage!
+  const dupCollect = await store2.collectVocab({
+    word: "alpha",
+    clipId: EN_SEED_SCRIPTS[0].id,
+    context: EN_SEED_SCRIPTS[0].sentences[0],
+  });
+  expect(dupCollect.ok).toBe(true);
+  if (dupCollect.ok) {
+    expect(dupCollect.alreadyCollected).toBe(true);
+  }
+  expect(store2.getState().vocabCount).toBe(1);
+  expect(store2.isVocabCollected("alpha")).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(1);
+
+  // Release blocked loadCatalog() -> outbox STILL has strictly 1 event and vocabCount stays 1
+  releaseCatalog();
+  await hydrate2Promise;
+  expect(store2.getState().hydrated).toBe(true);
+  expect(store2.getState().vocabCount).toBe(1);
+  expect(store2.isVocabCollected("alpha")).toBe(true);
+  expect(await storage.readOutbox()).toHaveLength(1);
+
+  store2.dispose();
 });
 
 test("Pure unit check: normalizeVocabLemma, buildEnVocabEntityId, matchVocabNotesToWords, and projectEnVocabStates handle edge cases", () => {

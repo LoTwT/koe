@@ -785,7 +785,7 @@ export class EnStore {
           playbackState: "idle",
           audioNotice:
             currentStage === "reveal_ready"
-              ? "音频暂时无法播放，仍可逐词查看释义、收藏词库或使用静音小声跟读。"
+              ? "音频暂时无法播放，仍可查看精选释义、收藏原句词或使用静音小声跟读。"
               : "音频暂时无法播放，可直接以静音模式完成本段自评与关键词小选。",
         });
       }),
@@ -831,10 +831,25 @@ export class EnStore {
       // a newly mounted Store automatically waits for any old Store's in-flight write.
       // Vocab snapshots + outbox are read atomically inside `withOutboxLock` (following
       // the strict `withOutboxLock -> withCardsLock` lock ordering invariant).
+      const vocabHydratePromise = this.readPersistedVocabProjectionQueued().then(
+        (projection) => {
+          // R3: Publish hydrated vocab projection immediately once storage read
+          // completes so UI & in-memory state reflect persisted entries even if
+          // `loadCatalog()` is still pending.
+          if (!this.disposed && projection.seq === this.vocabProjectionSeq) {
+            this.setState({
+              vocabStates: projection.vocabStates,
+              vocabCount: projection.vocabCount,
+            });
+          }
+          return projection;
+        },
+      );
+
       const [catalog, progress, vocabProjection] = await Promise.all([
         this.seedLoader.loadCatalog(),
         readBlindProgressSerialized(this.storage),
-        this.readPersistedVocabProjectionQueued(),
+        vocabHydratePromise,
       ]);
 
       if (this.disposed) {
@@ -1191,7 +1206,28 @@ export class EnStore {
           };
         }
 
-        if (this.isVocabCollected(entityId)) {
+        // R3: Deduplicate authoritatively against persisted `(cards:xx, outbox)`
+        // under `withOutboxLock` inside the serialized vocab queue rather than
+        // relying on potentially unhydrated in-memory `this.state.vocabStates`.
+        const latestProjection = await this.readPersistedVocabProjectionDirectly();
+        if (this.disposed) {
+          return {
+            ok: false,
+            entityId,
+            code: "DISPOSED",
+            message: "工作台已卸载",
+          };
+        }
+
+        if (latestProjection.seq === this.vocabProjectionSeq) {
+          this.setState({
+            vocabStates: latestProjection.vocabStates,
+            vocabCount: latestProjection.vocabCount,
+          });
+        }
+
+        const existingEntry = latestProjection.vocabStates[entityId];
+        if (existingEntry !== undefined && !existingEntry.archived) {
           return {
             ok: true,
             entityId,
@@ -1618,7 +1654,7 @@ export class EnStore {
         playbackState: "idle",
         audioNotice:
           this.state.stage === "reveal_ready"
-            ? "当前为离线内置段（音频尚未同步），可点词查看语境释义或使用静音模式小声跟读。"
+            ? "当前为离线内置段（音频尚未同步），可查看精选释义、收藏原句词或使用静音模式小声跟读。"
             : "当前为离线内置段（音频尚未同步），可全程静音直接完成听后自评与关键词小选。",
       });
       return;
@@ -1703,11 +1739,11 @@ export class EnStore {
       this.isOwnedPlaybackActive(segment.audioUrl) &&
       this.voicePlayer.src === segment.audioUrl;
 
-    if (
-      isOwnedActive &&
-      (this.voicePlayer.state === "playing" ||
-        this.voicePlayer.state === "loading")
-    ) {
+    // R1: Only use the in-place seek fast-path when `voicePlayer` is genuinely
+    // `"playing"`. When `"loading"` (in-flight async `play()`), `"paused"`,
+    // `"idle"`, or `"ended"`, fall through to `playOwnedFrom()` so callers wait
+    // for real playback startup before arming any whisper safety timer.
+    if (isOwnedActive && this.voicePlayer.state === "playing") {
       this.setState({ currentTimeSec: target, audioNotice: null });
       this.voicePlayer.seek(target);
       return { ok: true, currentTimeSec: target };
@@ -1759,7 +1795,8 @@ export class EnStore {
         this.disposed ||
         this.activeOwnedPlayToken !== myPlayToken ||
         this.sessionEpoch !== capturedSessionEpoch ||
-        !isPlaybackStage(this.state.stage)
+        !isPlaybackStage(this.state.stage) ||
+        this.voicePlayer.state !== "playing"
       ) {
         return false;
       }
@@ -1788,7 +1825,7 @@ export class EnStore {
         playbackState: "idle",
         audioNotice:
           currentStage === "reveal_ready"
-            ? "音频暂时无法播放，仍可逐词查看释义、收藏词库或使用静音小声跟读。"
+            ? "音频暂时无法播放，仍可查看精选释义、收藏原句词或使用静音小声跟读。"
             : "音频暂时无法播放，可直接以静音模式完成本段自评与关键词小选。",
       });
       return false;
