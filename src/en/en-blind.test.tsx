@@ -2301,3 +2301,166 @@ test("Regression R11: delayed quota failure or late success from segment A never
   storeMix.dispose();
   playerMix.dispose();
 });
+
+test("Regression R9.1: out-of-order CDN syncs never overwrite newer manifest in Storage, and later-started hydrate() never blocks earlier remote sync", async () => {
+  const manifestV1 = buildValidManifest(1, {
+    version: "1.0.0",
+    hashPrefix: "v1cdn",
+  });
+  const manifestV2 = buildValidManifest(1, {
+    version: "2.0.0",
+    hashPrefix: "v2cdn",
+  });
+
+  // --- Scenario A: Two CDN syncs finish out of order (v1 delayed -> v2 completes -> release v1) ---
+  const gateV1Fetch = createDeferred<void>();
+  const v1FetchStarted = createDeferred<void>();
+  const netA = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.includes("1.0.0")) {
+        v1FetchStarted.resolve();
+        await gateV1Fetch.promise;
+        return new Response(JSON.stringify(manifestV1), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backendA = createMemoryBackend();
+  const storageA = createKoeStorage({ backend: backendA });
+  const playerA = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeA = createEnStore({
+    storage: storageA,
+    voicePlayer: playerA,
+    networkClient: netA,
+  });
+
+  const v1SyncPromise = storeA.syncSeedPackFromCdn("en/packs/1.0.0/manifest.json");
+  await v1FetchStarted.promise;
+
+  // v2 sync completes cleanly first
+  const v2Res = await storeA.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  expect(v2Res.ok).toBe(true);
+  expect(storeA.getState().manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backendA.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version).toBe("2.0.0");
+
+  // Now release delayed v1 response -> MUST be rejected as superseded & NEVER overwrite Storage!
+  gateV1Fetch.resolve();
+  const v1Res = await v1SyncPromise;
+  expect(v1Res.ok).toBe(false);
+  if (!v1Res.ok) {
+    expect(v1Res.reason).toBe("superseded");
+  }
+  expect(storeA.getState().manifestVersion).toBe("2.0.0");
+  expect(JSON.parse(backendA.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version).toBe("2.0.0");
+
+  // Dispose and recreate offline Store -> MUST still load v2 ("2.0.0"), never downgraded to v1
+  storeA.dispose();
+  const offlineStoreA = createEnStore({
+    storage: storageA,
+    voicePlayer: playerA,
+    networkClient: createNetworkClient({ isOnline: () => false }),
+  });
+  await offlineStoreA.hydrate();
+  expect(offlineStoreA.getState().manifestVersion).toBe("2.0.0");
+  offlineStoreA.dispose();
+  playerA.dispose();
+
+  // --- Scenario B: Remote v2 sync starts FIRST and stalls -> ensureHydrated() reads local v1 -> release v2 ---
+  const gateV2Fetch = createDeferred<void>();
+  const v2FetchStarted = createDeferred<void>();
+  const netB = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      v2FetchStarted.resolve();
+      await gateV2Fetch.promise;
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backendB = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storageB = createKoeStorage({ backend: backendB });
+  const playerB = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeB = createEnStore({
+    storage: storageB,
+    voicePlayer: playerB,
+    networkClient: netB,
+  });
+
+  // Start remote v2 sync FIRST
+  const remoteV2Promise = storeB.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  await v2FetchStarted.promise;
+
+  // Start local ensureHydrated() SECOND -> reads local v1 cache cleanly
+  await storeB.ensureHydrated();
+  expect(storeB.getState().manifestVersion).toBe("1.0.0");
+
+  // Release remote v2 sync -> MUST commit to Storage AND update live Store to 2.0.0!
+  gateV2Fetch.resolve();
+  const remoteV2Res = await remoteV2Promise;
+  expect(remoteV2Res.ok).toBe(true);
+  expect(JSON.parse(backendB.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version).toBe("2.0.0");
+  expect(storeB.getState().manifestVersion).toBe("2.0.0");
+  storeB.dispose();
+  playerB.dispose();
+});
+
+test("Regression R11.1: catalog replacement via applyCatalog() clears previous segment's stale quotaNotice", async () => {
+  const segA = EN_SEED_SCRIPTS[0];
+  const remoteIdB = "en-99-edge-streaming";
+  const manifestOnlyB = buildRemoteNewSegmentManifest(remoteIdB);
+
+  const backend = createMemoryBackend();
+  backend.failQuotaOnKeys.add(EN_BLIND_PROGRESS_STORAGE_KEY);
+  const storage = createKoeStorage({ backend });
+  const player = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const net = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.endsWith("breakdown.json")) {
+        return new Response(
+          JSON.stringify(buildRemoteNewSegmentBreakdown(remoteIdB)),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(manifestOnlyB), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const store = createEnStore({ storage, voicePlayer: player, networkClient: net });
+  await store.hydrate();
+
+  // Trigger ERR_NSH_QUOTA_EXCEEDED on segment A
+  store.selectSegment(segA.id, { enterBlind: true });
+  await store.setSelfRating("partial");
+  await store.selectKeywordChoice(0);
+  expect(store.getState().quotaNotice).toContain("ERR_NSH_QUOTA_EXCEEDED");
+
+  // Storage recovers, then sync new catalog containing ONLY segment B
+  backend.failQuotaOnKeys.clear();
+  const syncRes = await store.syncSeedPackFromCdn("en/packs/1.0.0/only-b/manifest.json");
+  expect(syncRes.ok).toBe(true);
+
+  expect(store.getState().selectedSegmentId).toBe(remoteIdB);
+  expect(store.getState().quotaNotice).toBeNull();
+  store.dispose();
+  player.dispose();
+});

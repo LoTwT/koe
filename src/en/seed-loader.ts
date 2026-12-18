@@ -42,6 +42,30 @@ export const EN_SEED_STORAGE_KEYS = {
  */
 const storageWriteLocks = new WeakMap<KoeStorage, Promise<void>>();
 
+/**
+ * R9.1: Per-`KoeStorage` monotonic sequence tracking for remote manifest commits
+ * so older out-of-order `fetchAndCacheManifest()` responses can never overwrite
+ * a newer manifest already persisted to Storage.
+ */
+interface ManifestSyncSeqState {
+  nextSeq: number;
+  committedSeq: number;
+}
+
+const manifestSyncStateByStorage = new WeakMap<
+  KoeStorage,
+  ManifestSyncSeqState
+>();
+
+function getManifestSyncState(storage: KoeStorage): ManifestSyncSeqState {
+  let state = manifestSyncStateByStorage.get(storage);
+  if (!state) {
+    state = { nextSeq: 0, committedSeq: 0 };
+    manifestSyncStateByStorage.set(storage, state);
+  }
+  return state;
+}
+
 export function withEnStorageLock<T>(
   storage: KoeStorage,
   fn: () => Promise<T>,
@@ -145,6 +169,7 @@ export type EnRemoteFetchResult<T> =
       readonly ok: true;
       readonly value: T;
       readonly cacheWrite: EnCacheWriteResult;
+      readonly commitSeq: number;
     }
   | {
       readonly ok: false;
@@ -152,7 +177,8 @@ export type EnRemoteFetchResult<T> =
         | "unconfigured"
         | "network_error"
         | "invalid_schema"
-        | "missing_asset_path";
+        | "missing_asset_path"
+        | "superseded";
       readonly message: string;
     };
 
@@ -676,10 +702,16 @@ export class EnSeedLoader {
     if (!validation.ok) {
       return { ok: false, reason: "invalid_schema" };
     }
-    return this.writeJsonWithBudget(
+    const syncState = getManifestSyncState(this.storage);
+    const requestSeq = ++syncState.nextSeq;
+    const result = await this.writeJsonWithBudget(
       EN_SEED_STORAGE_KEYS.MANIFEST,
       validation.value,
     );
+    if (result.ok && requestSeq > syncState.committedSeq) {
+      syncState.committedSeq = requestSeq;
+    }
+    return result;
   }
 
   async saveCachedWaveform(
@@ -953,6 +985,9 @@ export class EnSeedLoader {
       };
     }
 
+    const syncState = getManifestSyncState(this.storage);
+    const requestSeq = ++syncState.nextSeq;
+
     let payload: unknown;
     try {
       payload = await this.networkClient.requestJson<unknown>({
@@ -977,14 +1012,78 @@ export class EnSeedLoader {
       };
     }
 
-    const cacheWrite = await this.writeJsonWithBudget(
-      EN_SEED_STORAGE_KEYS.MANIFEST,
-      validation.value,
-    );
+    // R9.1: Check sequence inside `withEnStorageLock` before persisting so an
+    // older delayed CDN response can NEVER overwrite a newer committed manifest.
+    const guardedWrite = await withEnStorageLock(this.storage, async () => {
+      if (requestSeq < syncState.committedSeq) {
+        return { superseded: true as const };
+      }
+
+      const key = EN_SEED_STORAGE_KEYS.MANIFEST;
+      const serialized = JSON.stringify(validation.value);
+      const incomingBytes =
+        estimateUtf8Bytes(key) + estimateUtf8Bytes(serialized);
+
+      const [usage, existingRaw] = await Promise.all([
+        this.storage.estimateUsage(),
+        this.storage.getRaw(key),
+      ]);
+      const existingBytes =
+        existingRaw !== null
+          ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
+          : 0;
+      const projectedBytes =
+        Math.max(0, usage.totalBytes - existingBytes) + incomingBytes;
+
+      if (projectedBytes >= this.budgetBytes) {
+        return {
+          superseded: false as const,
+          cacheWrite: {
+            ok: false as const,
+            reason: "budget_exceeded" as const,
+            projectedBytes,
+            budgetBytes: this.budgetBytes,
+          },
+        };
+      }
+
+      const writeRes = await this.storage.writeJsonSafe(key, validation.value);
+      if (!writeRes.ok) {
+        return {
+          superseded: false as const,
+          cacheWrite: {
+            ok: false as const,
+            reason: "quota_exceeded" as const,
+            code: writeRes.code,
+            error: writeRes.error,
+            previousPreserved: true as const,
+          },
+        };
+      }
+
+      syncState.committedSeq = requestSeq;
+      return {
+        superseded: false as const,
+        cacheWrite: {
+          ok: true as const,
+          bytesWritten: writeRes.bytesWritten,
+        },
+      };
+    });
+
+    if (guardedWrite.superseded) {
+      return {
+        ok: false,
+        reason: "superseded",
+        message: "Manifest fetch superseded by a newer committed manifest",
+      };
+    }
+
     return {
       ok: true,
       value: validation.value,
-      cacheWrite,
+      cacheWrite: guardedWrite.cacheWrite,
+      commitSeq: requestSeq,
     };
   }
 

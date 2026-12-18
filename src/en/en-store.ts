@@ -344,9 +344,13 @@ export class EnStore {
   /** Monotonic token for async breakdown loading (R3/R5/R7). */
   private nextBreakdownLoadToken = 0;
   private activeBreakdownLoadToken = 0;
-  /** Shared catalog request sequence across hydrate() & syncSeedPackFromCdn() (R9). */
-  private catalogRequestSeq = 0;
-  private appliedCatalogSeq = 0;
+  /**
+   * Tracks the highest remote manifest commit sequence applied to this Store (R9.1).
+   * Kept distinct from local `hydrate()` reads so a later-started local hydrate
+   * never blocks an already-committed remote sync, while a stale local hydrate
+   * never rolls back a remote catalog applied while it was in flight.
+   */
+  private appliedRemoteCatalogSeq = 0;
   private pendingCatalogOps = 0;
 
   constructor(options: EnStoreOptions) {
@@ -579,7 +583,7 @@ export class EnStore {
   }
 
   private async runHydrate(): Promise<void> {
-    const requestSeq = ++this.catalogRequestSeq;
+    const startRemoteCatalogSeq = this.appliedRemoteCatalogSeq;
     const startProgressEpoch = this.progressMutationEpoch;
     const startSessionEpoch = this.sessionEpoch;
 
@@ -605,10 +609,10 @@ export class EnStore {
           ? { ...progress.records, ...this.state.progressRecords }
           : progress.records;
 
-      // R9: If a newer catalog load (e.g. syncSeedPackFromCdn) has already been
-      // applied while hydrate() was in flight, never roll back the catalog or
+      // R9 / R9.1: If a remote catalog commit was applied while this local
+      // hydrate was in flight, never roll back the newer remote catalog or
       // clear the active session — only finish non-catalog hydration fields.
-      if (requestSeq < this.appliedCatalogSeq) {
+      if (this.appliedRemoteCatalogSeq > startRemoteCatalogSeq) {
         this.setState({
           hydrated: true,
           progressRecords: mergedRecords,
@@ -617,7 +621,6 @@ export class EnStore {
         return;
       }
 
-      this.appliedCatalogSeq = requestSeq;
       this.applyCatalog(catalog, {
         progressRecords: mergedRecords,
         lastSegmentId: progress.lastSegmentId,
@@ -714,6 +717,8 @@ export class EnStore {
         currentSelfRating: null,
         currentKeywordChoice: null,
         lastBlindOutcome: null,
+        // R11.1: Clear previous segment's quotaNotice when catalog replacement switches segment/asset identity.
+        quotaNotice: null,
       });
 
       if (
@@ -752,7 +757,6 @@ export class EnStore {
   async syncSeedPackFromCdn(
     overrideManifestPath?: string,
   ): Promise<EnRemoteFetchResult<EnSeedPackManifest>> {
-    const requestSeq = ++this.catalogRequestSeq;
     this.pendingCatalogOps += 1;
     this.setState({ loadingSeedPack: true });
     try {
@@ -769,12 +773,20 @@ export class EnStore {
                 ? `本地存储已达上限，已保留原有数据（${result.cacheWrite.code}）`
                 : "本地缓存接近 1.5 MB 热数据预算，已跳过写入",
           });
-        }
-        const catalog = await this.seedLoader.loadCatalog();
-        if (this.disposed || requestSeq < this.appliedCatalogSeq) {
           return result;
         }
-        this.appliedCatalogSeq = requestSeq;
+
+        // R9.1: Coordinate remote commits by their Storage commit sequence so
+        // an out-of-order older CDN response never overwrites a newer commit,
+        // while a local hydrate() never blocks this remote update.
+        if (result.commitSeq < this.appliedRemoteCatalogSeq) {
+          return result;
+        }
+        const catalog = await this.seedLoader.loadCatalog();
+        if (this.disposed || result.commitSeq < this.appliedRemoteCatalogSeq) {
+          return result;
+        }
+        this.appliedRemoteCatalogSeq = result.commitSeq;
         this.applyCatalog(catalog);
       }
       return result;
