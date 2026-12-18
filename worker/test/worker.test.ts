@@ -1007,13 +1007,20 @@ test("Regression R2b: automatic recovery materializes orphaned Phase 3 failures 
     assert.equal(bodyB.cursor, 0);
 
     // Once past the 5s recovery grace window, a pull-only sync recovers `ja:recover-pull`
-    // and unblocks both snapshots cleanly!
+    // and unblocks both snapshots cleanly within <= 2 DB.batch calls (Regression R6)!
+    fixture.batchCallCount = 0;
     const pullRecovered = await callWorker(
       syncRequest({ device_id: "android-1", cursor: 0, events: [] }),
       env,
       { now: () => T0 + 6_000 },
     );
     assert.equal(pullRecovered.status, 200);
+    assert.equal(
+      fixture.batchCallCount,
+      2,
+      "pull-only stale recovery must stay strictly within 2 DB.batch calls",
+    );
+    assert.ok(fixture.maxParamsObserved <= D1_MAX_BOUND_PARAMS);
     const pullRecoveredBody = (await pullRecovered.json()) as SyncResponse;
     assert.deepEqual(
       pullRecoveredBody.snapshots.map((s) => [s.entity_id, s.last_seq]),
@@ -1056,13 +1063,21 @@ test("Regression R2b: automatic recovery materializes orphaned Phase 3 failures 
     );
     assert.equal(failedResC.status, 500);
 
-    // Upload sync after grace window recovers `ja:recover-upload` AND persists `ja:triggers-upload-recovery`.
+    // Upload sync after grace window recovers `ja:recover-upload` AND persists `ja:triggers-upload-recovery`
+    // strictly within 2 DB.batch calls (Regression R6)!
+    fixture.batchCallCount = 0;
     const uploadRecovered = await callWorker(
       syncRequest({ device_id: "android-1", cursor: 2, events: [eventD] }),
       env,
       { now: () => T0 + 16_000 },
     );
     assert.equal(uploadRecovered.status, 200);
+    assert.equal(
+      fixture.batchCallCount,
+      2,
+      "upload sync with stale recovery must stay strictly within 2 DB.batch calls",
+    );
+    assert.ok(fixture.maxParamsObserved <= D1_MAX_BOUND_PARAMS);
     const uploadRecoveredBody = (await uploadRecovered.json()) as SyncResponse;
     assert.deepEqual(uploadRecoveredBody.accepted_event_ids, [eventD.event_id]);
     assert.deepEqual(
@@ -1073,6 +1088,87 @@ test("Regression R2b: automatic recovery materializes orphaned Phase 3 failures 
       ],
     );
     assert.equal(uploadRecoveredBody.cursor, 4);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("Regression R5: raw JSON -0 in cursor, occurred_at, and nested payload canonicalizes to 0 with zero dirty writes on rejection", async () => {
+  const { fixture, env } = createFixtureAndEnv();
+  try {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x88) });
+    const id1 = ulid(T0);
+    const id2 = ulid(T0 + 1_000);
+    const id3 = ulid(T0 + 2_000);
+
+    // 1. Empty DB: two brand-new events where raw JSON contains `-0` in cursor,
+    // `occurred_at`, and nested payload. Must succeed (200), never misreport 409!
+    const rawNegZeroBatch = `{"device_id":"mac-1","cursor":-0,"events":[` +
+      `{"event_id":"${id1}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:neg0-a","kind":"ja_kana_quiz","payload":{"correct":true,"meta":{"n":-0,"arr":[-0]}},"occurred_at":-0},` +
+      `{"event_id":"${id2}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:neg0-b","kind":"ja_kana_listen","payload":{"source":"chart"},"occurred_at":${T0 + 1_000}}` +
+      `]}`;
+
+    const res1 = await callWorker(
+      syncRequest(null, { rawBody: rawNegZeroBatch }),
+      env,
+      { now: () => T0 },
+    );
+    assert.equal(res1.status, 200);
+    const body1 = (await res1.json()) as SyncResponse;
+    assert.deepEqual(body1.accepted_event_ids, [id1, id2]);
+    assert.equal(body1.snapshots.length, 2);
+    assert.equal(body1.cursor, 2);
+
+    // 2. Idempotent retry with +0 (and again with raw -0) both succeed cleanly.
+    const retryPosZero = await callWorker(
+      syncRequest(null, {
+        rawBody: rawNegZeroBatch.replaceAll("-0", "0"),
+      }),
+      env,
+      { now: () => T0 + 100 },
+    );
+    assert.equal(retryPosZero.status, 200);
+    const retryNegZero = await callWorker(
+      syncRequest(null, { rawBody: rawNegZeroBatch }),
+      env,
+      { now: () => T0 + 200 },
+    );
+    assert.equal(retryNegZero.status, 200);
+
+    // 3. Conflicting mixed batch containing a new event + tampered id1 (-0) returns 409
+    // and leaves ZERO dirty writes in review_events or entity_snapshots (even after recovery grace).
+    const rawConflicting = `{"device_id":"mac-1","cursor":2,"events":[` +
+      `{"event_id":"${id3}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:should-not-exist","kind":"ja_kana_listen","payload":{"source":"drill"},"occurred_at":-0},` +
+      `{"event_id":"${id1}","device_id":"mac-1","schema_version":1,"channel":"ja","entity_type":"ja_kana","entity_id":"ja:neg0-a","kind":"ja_kana_quiz","payload":{"correct":false,"meta":{"n":-0,"arr":[-0]}},"occurred_at":-0}` +
+      `]}`;
+    const conflictRes = await callWorker(
+      syncRequest(null, { rawBody: rawConflicting }),
+      env,
+      { now: () => T0 + 300 },
+    );
+    assert.equal(conflictRes.status, 409);
+
+    // Verify no residual event or snapshot exists before OR after recovery window.
+    assert.equal(
+      fixture.raw.prepare("SELECT event_id FROM review_events WHERE event_id = ?").get(id3),
+      undefined,
+    );
+    assert.equal(
+      fixture.raw
+        .prepare("SELECT entity_id FROM entity_snapshots WHERE entity_id = ?")
+        .get("ja:should-not-exist"),
+      undefined,
+    );
+
+    const postGracePull = await callWorker(
+      syncRequest({ device_id: "android-1", cursor: 2, events: [] }),
+      env,
+      { now: () => T0 + 10_000 },
+    );
+    assert.equal(postGracePull.status, 200);
+    const postGraceBody = (await postGracePull.json()) as SyncResponse;
+    assert.deepEqual(postGraceBody.snapshots, []);
+    assert.equal(postGraceBody.cursor, 2);
   } finally {
     fixture.close();
   }

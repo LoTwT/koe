@@ -8,9 +8,9 @@
  *     cross-batch content conflict and entity-type immutability atomically inside the
  *     transaction so any conflict rolls back the entire batch with zero compensating DELETE.
  *   - Query stored rows for all incoming `event_id`s to confirm idempotent acceptance.
- *   - Query full event history for affected `entity_id`s in `(occurred_at ASC, event_id ASC)`
- *     order, per-entity `MAX(server_seq)`, global `MAX(server_seq)`, and any stale pending
- *     entities awaiting recovery after an earlier failed Phase 3.
+ *   - Query full event history & `MAX(server_seq)` for affected `entity_id`s, global
+ *     `MAX(server_seq)`, and (via CTE in the same batch) full history & `MAX(server_seq)`
+ *     for up to 50 stale pending entities awaiting recovery after a prior failed Phase 3.
  *
  * Phase 2 (Worker JS pure deterministic replay):
  *   - Call `replayEventsByEntity()` from `src/core/replay.ts` (JA Leitner + EN `ts-fsrs@5.3.1`).
@@ -21,6 +21,11 @@
  *     sequence (`min_pending_seq`), so in-flight cross-entity writes never advance `cursor`
  *     past unmaterialized events while legitimate AUTOINCREMENT gaps still advance freely.
  *   - Authoritative global `MAX(server_seq)` watermark query.
+ *
+ * Strictly executes <= 2 `DB.batch` calls on every path (including stale recovery):
+ *   - Pull-only steady state: 1 `DB.batch`
+ *   - Pull-only with stale recovery: 2 `DB.batch`
+ *   - Upload sync (with or without stale recovery): 2 `DB.batch`
  */
 
 import { replayEventsByEntity } from "../../src/core/replay.ts";
@@ -71,10 +76,6 @@ interface EntityLastSeqRow {
   readonly last_seq: number;
 }
 
-interface PendingEntityRow {
-  readonly entity_id: string;
-}
-
 interface MaxServerSeqRow {
   readonly max_server_seq: number | null;
 }
@@ -104,7 +105,14 @@ export type SyncExecutionResult =
       readonly entity_id?: string;
     };
 
+function normalizeNumber(value: number): number {
+  return Object.is(value, -0) ? 0 : value;
+}
+
 function canonicalizeValue(value: unknown): unknown {
+  if (typeof value === "number") {
+    return normalizeNumber(value);
+  }
   if (Array.isArray(value)) {
     return value.map((item) => canonicalizeValue(item));
   }
@@ -128,8 +136,9 @@ export function canonicalJsonStringify(value: unknown): string {
 
 /**
  * Reconstructs a validated event into its exact 9-field canonical shape with
- * canonicalized payload so validation, storage, SQL trigger comparison, and
- * `areReviewEventsEqual` always operate on identical structures.
+ * `-0 -> 0` numeric normalization and canonicalized payload so validation,
+ * storage, SQL trigger comparison, and `areReviewEventsEqual` (which uses
+ * `Object.is`) always operate on identical structures.
  */
 export function canonicalizeReviewEvent(event: ReviewEvent): ReviewEvent {
   return {
@@ -141,14 +150,14 @@ export function canonicalizeReviewEvent(event: ReviewEvent): ReviewEvent {
     entity_id: event.entity_id,
     kind: event.kind,
     payload: canonicalizeValue(event.payload),
-    occurred_at: event.occurred_at,
+    occurred_at: normalizeNumber(event.occurred_at),
   } as ReviewEvent;
 }
 
 /**
- * Validates an incoming sync request with `src/core`'s `validateSyncRequest` and
- * strictly rejects unknown top-level event fields with `400 INVALID_EVENT`, then
- * returns canonicalized events.
+ * Validates an incoming sync request with `src/core`'s `validateSyncRequest`,
+ * strictly rejects unknown top-level event fields with `400 INVALID_EVENT`,
+ * and canonicalizes `-0 -> 0` and event shapes before Phase 1.
  */
 export function validateWorkerSyncRequest(
   input: unknown,
@@ -178,7 +187,7 @@ export function validateWorkerSyncRequest(
     ok: true,
     value: {
       device_id: base.value.device_id,
-      cursor: base.value.cursor,
+      cursor: normalizeNumber(base.value.cursor),
       events: canonicalEvents,
     },
   };
@@ -404,51 +413,55 @@ SELECT COALESCE(MAX(server_seq), 0) AS max_server_seq
 FROM review_events
 `.trim();
 
-const SELECT_STALE_PENDING_ENTITIES_SQL = `
-SELECT r.entity_id
-FROM review_events r
-LEFT JOIN entity_snapshots s ON s.entity_id = r.entity_id
-WHERE (s.entity_id IS NULL OR r.server_seq > s.last_seq)
-  AND r.received_at <= ?
-GROUP BY r.entity_id
-ORDER BY MIN(r.server_seq) ASC
-LIMIT ${MAX_RECOVERY_ENTITIES_PER_PASS}
+const STALE_ENTITIES_CTE = `
+WITH stale_entities AS (
+  SELECT r.entity_id
+  FROM review_events r
+  LEFT JOIN entity_snapshots s ON s.entity_id = r.entity_id
+  WHERE (s.entity_id IS NULL OR r.server_seq > s.last_seq)
+    AND r.received_at <= ?
+  GROUP BY r.entity_id
+  ORDER BY MIN(r.server_seq) ASC, r.entity_id ASC
+  LIMIT ${MAX_RECOVERY_ENTITIES_PER_PASS}
+)
 `.trim();
 
-async function fetchEntitiesForReplay(
-  db: D1Database,
-  entityIds: readonly string[],
-): Promise<{
-  readonly historyEvents: ReviewEvent[];
-  readonly lastSeqByEntity: Map<string, number>;
-}> {
-  if (entityIds.length === 0) {
-    return { historyEvents: [], lastSeqByEntity: new Map() };
-  }
-  const placeholders = buildPlaceholders(entityIds.length);
-  const results = await db.batch([
-    db
-      .prepare(
-        `SELECT server_seq, event_id, device_id, schema_version, channel, entity_type, entity_id, kind, payload_json, occurred_at, received_at FROM review_events WHERE entity_id IN (${placeholders}) ORDER BY occurred_at ASC, event_id ASC`,
-      )
-      .bind(...entityIds),
-    db
-      .prepare(
-        `SELECT entity_id, MAX(server_seq) AS last_seq FROM review_events WHERE entity_id IN (${placeholders}) GROUP BY entity_id`,
-      )
-      .bind(...entityIds),
-  ]);
+/**
+ * CTE executed inside Batch #1 (1 bound param: `staleBefore`) to retrieve complete
+ * event history for up to 50 stale pending entities without requiring an extra D1 batch.
+ */
+const SELECT_STALE_PENDING_HISTORY_SQL = `
+${STALE_ENTITIES_CTE}
+SELECT
+  r.server_seq,
+  r.event_id,
+  r.device_id,
+  r.schema_version,
+  r.channel,
+  r.entity_type,
+  r.entity_id,
+  r.kind,
+  r.payload_json,
+  r.occurred_at,
+  r.received_at
+FROM review_events r
+INNER JOIN stale_entities se ON se.entity_id = r.entity_id
+ORDER BY r.occurred_at ASC, r.event_id ASC
+`.trim();
 
-  const historyRows = results[0].results as unknown as StoredReviewEventRow[];
-  const lastSeqRows = results[1].results as unknown as EntityLastSeqRow[];
-
-  const historyEvents = historyRows.map(rowToReviewEvent);
-  const lastSeqByEntity = new Map<string, number>();
-  for (const row of lastSeqRows) {
-    lastSeqByEntity.set(row.entity_id, Number(row.last_seq));
-  }
-  return { historyEvents, lastSeqByEntity };
-}
+/**
+ * Matching CTE executed inside Batch #1 (1 bound param: `staleBefore`) to retrieve
+ * `MAX(server_seq)` for the exact same stale pending entities.
+ */
+const SELECT_STALE_PENDING_LAST_SEQ_SQL = `
+${STALE_ENTITIES_CTE}
+SELECT
+  r.entity_id,
+  MAX(r.server_seq) AS last_seq
+FROM review_events r
+INNER JOIN stale_entities se ON se.entity_id = r.entity_id
+GROUP BY r.entity_id
+`.trim();
 
 async function runPhase3UpsertAndDownlink(
   db: D1Database,
@@ -511,29 +524,33 @@ export async function executeThreePhaseSync(
     ),
   );
   const staleBefore = nowMs - graceMs;
+  const normalizedCursor = normalizeNumber(request.cursor);
 
   // =========================================================================
   // Pull-only sync (`events.length === 0`):
-  // Single read-only batch in steady state; triggers bounded recovery only
-  // when stale unmaterialized entities exist (e.g. after a prior Phase 3 failure).
+  // - Steady state: 1 DB.batch
+  // - Stale recovery: 2 DB.batch (Batch 1 CTE fetches stale history + last_seq;
+  //   Batch 2 upserts recovered snapshots + safe downlink)
   // =========================================================================
   if (request.events.length === 0) {
     const pullResults = await db.batch([
-      db.prepare(SELECT_SAFE_DOWNLINK_SNAPSHOTS_SQL).bind(request.cursor),
+      db.prepare(SELECT_SAFE_DOWNLINK_SNAPSHOTS_SQL).bind(normalizedCursor),
       db.prepare(SELECT_GLOBAL_MAX_SEQ_SQL),
-      db.prepare(SELECT_STALE_PENDING_ENTITIES_SQL).bind(staleBefore),
+      db.prepare(SELECT_STALE_PENDING_HISTORY_SQL).bind(staleBefore),
+      db.prepare(SELECT_STALE_PENDING_LAST_SEQ_SQL).bind(staleBefore),
     ]);
     const downlinkRows = pullResults[0].results as unknown as StoredSnapshotRow[];
     const globalMaxSeq = extractMaxSeq(
       pullResults[1].results as unknown as MaxServerSeqRow[],
     );
-    const staleEntityRows = pullResults[2].results as unknown as PendingEntityRow[];
+    const staleHistoryRows = pullResults[2].results as unknown as StoredReviewEventRow[];
+    const staleLastSeqRows = pullResults[3].results as unknown as EntityLastSeqRow[];
 
-    if (staleEntityRows.length === 0) {
+    if (staleHistoryRows.length === 0) {
       return {
         ok: true,
         response: buildDownlinkResponse(
-          request.cursor,
+          normalizedCursor,
           [],
           downlinkRows,
           globalMaxSeq,
@@ -541,25 +558,28 @@ export async function executeThreePhaseSync(
       };
     }
 
-    const staleEntityIds = staleEntityRows.map((row) => row.entity_id);
-    const recovered = await fetchEntitiesForReplay(db, staleEntityIds);
-    const recoveredSnapshots =
-      recovered.historyEvents.length > 0
-        ? replayEventsByEntity(recovered.historyEvents, recovered.lastSeqByEntity)
-        : [];
+    const staleHistoryEvents = staleHistoryRows.map(rowToReviewEvent);
+    const staleLastSeqByEntity = new Map<string, number>();
+    for (const row of staleLastSeqRows) {
+      staleLastSeqByEntity.set(row.entity_id, Number(row.last_seq));
+    }
+    const recoveredSnapshots = replayEventsByEntity(
+      staleHistoryEvents,
+      staleLastSeqByEntity,
+    );
 
     const response = await runPhase3UpsertAndDownlink(
       db,
       recoveredSnapshots,
-      request.cursor,
+      normalizedCursor,
       [],
       globalMaxSeq,
     );
     return { ok: true, response };
   }
 
-  // Canonicalize & deduplicate identical intra-batch duplicates (conflicts already
-  // rejected by validateSyncRequest).
+  // Canonicalize (`-0 -> 0`, sorted payload keys, exact 9 fields) & deduplicate
+  // identical intra-batch duplicates before Phase 1.
   const uniqueEvents: ReviewEvent[] = [];
   const seenEventIds = new Set<string>();
   const entityIdSet = new Set<string>();
@@ -579,6 +599,7 @@ export async function executeThreePhaseSync(
 
   // =========================================================================
   // Phase 1 (1st DB.batch): atomic INSERT ... ON CONFLICT DO NOTHING + triggers
+  // + batch verification + batch history + CTE stale recovery history
   // =========================================================================
   const phase1Statements: D1PreparedStatement[] = [];
   for (const event of uniqueEvents) {
@@ -633,9 +654,14 @@ export async function executeThreePhaseSync(
   const globalMaxSeqIdx = phase1Statements.length;
   phase1Statements.push(db.prepare(SELECT_GLOBAL_MAX_SEQ_SQL));
 
-  const stalePendingIdx = phase1Statements.length;
+  const staleHistoryIdx = phase1Statements.length;
   phase1Statements.push(
-    db.prepare(SELECT_STALE_PENDING_ENTITIES_SQL).bind(staleBefore),
+    db.prepare(SELECT_STALE_PENDING_HISTORY_SQL).bind(staleBefore),
+  );
+
+  const staleLastSeqIdx = phase1Statements.length;
+  phase1Statements.push(
+    db.prepare(SELECT_STALE_PENDING_LAST_SEQ_SQL).bind(staleBefore),
   );
 
   let phase1Results;
@@ -687,27 +713,27 @@ export async function executeThreePhaseSync(
     lastSeqByEntity.set(row.entity_id, Number(row.last_seq));
   }
 
+  // Merge any stale pending entities outside this batch directly from Batch #1 CTE results
+  // so upload sync with recovery stays strictly at 2 DB.batch calls.
+  const staleHistoryRows = phase1Results[staleHistoryIdx]
+    .results as unknown as StoredReviewEventRow[];
+  for (const row of staleHistoryRows) {
+    if (!entityIdSet.has(row.entity_id)) {
+      historyEvents.push(rowToReviewEvent(row));
+    }
+  }
+
+  const staleLastSeqRows = phase1Results[staleLastSeqIdx]
+    .results as unknown as EntityLastSeqRow[];
+  for (const row of staleLastSeqRows) {
+    if (!entityIdSet.has(row.entity_id)) {
+      lastSeqByEntity.set(row.entity_id, Number(row.last_seq));
+    }
+  }
+
   const phase1GlobalMaxSeq = extractMaxSeq(
     phase1Results[globalMaxSeqIdx].results as unknown as MaxServerSeqRow[],
   );
-
-  // If stale unmaterialized entities exist outside this batch (e.g. prior Phase 3 failure),
-  // fetch and merge them into Phase 2 + Phase 3 recovery.
-  const staleEntityRows = phase1Results[stalePendingIdx]
-    .results as unknown as PendingEntityRow[];
-  const extraRecoveryEntityIds = staleEntityRows
-    .map((row) => row.entity_id)
-    .filter((id) => !entityIdSet.has(id));
-
-  if (extraRecoveryEntityIds.length > 0) {
-    const recovered = await fetchEntitiesForReplay(db, extraRecoveryEntityIds);
-    for (const ev of recovered.historyEvents) {
-      historyEvents.push(ev);
-    }
-    for (const [eid, seq] of recovered.lastSeqByEntity) {
-      lastSeqByEntity.set(eid, seq);
-    }
-  }
 
   // =========================================================================
   // Phase 2 (Worker JS pure replay): Leitner (JA) + ts-fsrs@5.3.1 (EN)
@@ -720,7 +746,7 @@ export async function executeThreePhaseSync(
   const response = await runPhase3UpsertAndDownlink(
     db,
     replayedSnapshots,
-    request.cursor,
+    normalizedCursor,
     eventIds,
     phase1GlobalMaxSeq,
   );
