@@ -6,6 +6,7 @@ import {
   decodeUlidTime,
   generateUlid,
   isValidUlid,
+  MAX_EVENT_TIMESTAMP_MS,
   MAX_SYNC_BATCH_SIZE,
   nextUlid,
   replayEntityEvents,
@@ -523,5 +524,256 @@ export function registerCoreTestCases(
       GOLDEN_REPLAY_SNAPSHOTS,
       "cross-runtime golden snapshot parity (QuickJS == Node == Worker)",
     );
+  });
+
+  register("Regression R1: rejects out-of-range timestamps and safely replays MAX_EVENT_TIMESTAMP_MS", () => {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x33) });
+    const tooLargeEvent: EnVocabEvent = {
+      event_id: ulid(T0),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:overflow",
+      kind: "en_vocab_collect",
+      payload: { word: "overflow" },
+      occurred_at: Number.MAX_SAFE_INTEGER,
+    };
+
+    const resMaxSafe = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [tooLargeEvent],
+    });
+    assertEqual(resMaxSafe.ok, false, "MAX_SAFE_INTEGER timestamp must fail validation");
+    if (!resMaxSafe.ok) {
+      assertEqual(resMaxSafe.code, "INVALID_EVENT", "error code for MAX_SAFE_INTEGER");
+    }
+
+    const resOverBoundary = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [{ ...tooLargeEvent, occurred_at: MAX_EVENT_TIMESTAMP_MS + 1 }],
+    });
+    assertEqual(resOverBoundary.ok, false, "MAX_EVENT_TIMESTAMP_MS + 1 must fail validation");
+
+    assertThrows(
+      () => replayEntityEvents([tooLargeEvent]),
+      "occurred_at",
+      "direct replay rejects out-of-range timestamp",
+    );
+
+    // Boundary timestamp + FSRS scheduling remains valid ISO 8601
+    const boundaryCollect: EnVocabEvent = {
+      event_id: ulid(T0 + 1),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:boundary",
+      kind: "en_vocab_collect",
+      payload: { word: "boundary" },
+      occurred_at: MAX_EVENT_TIMESTAMP_MS,
+    };
+    const boundaryReview: EnVocabEvent = {
+      event_id: ulid(T0 + 2),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "en",
+      entity_type: "en_vocab",
+      entity_id: "en:vocab:boundary",
+      kind: "en_vocab_review",
+      payload: { rating: "easy" },
+      occurred_at: MAX_EVENT_TIMESTAMP_MS,
+    };
+    const okBoundary = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [boundaryCollect, boundaryReview],
+    });
+    assertEqual(okBoundary.ok, true, "MAX_EVENT_TIMESTAMP_MS events must pass validation");
+    const snap = replayEntityEvents([boundaryCollect, boundaryReview]);
+    assertEqual(snap.channel, "en", "boundary snapshot channel");
+    if (snap.channel === "en") {
+      assert(
+        /^\d{4}-\d{2}-\d{2}T/.test(snap.state.card.due),
+        `expected 4-digit-year ISO due date, got ${snap.state.card.due}`,
+      );
+    }
+  });
+
+  register("Regression R2: rejects conflicting duplicate event_id (in-entity and cross-entity) while preserving idempotent dedup", () => {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x44) });
+    const sharedId = ulid(T0);
+
+    const quizTrue: JaKanaEvent = {
+      event_id: sharedId,
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:kana:a",
+      kind: "ja_kana_quiz",
+      payload: { correct: true, hint_used: false },
+      occurred_at: T0,
+    };
+    // Identical semantic content with different key order in payload -> idempotent dedup
+    const quizTrueReordered: JaKanaEvent = {
+      event_id: sharedId,
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:kana:a",
+      kind: "ja_kana_quiz",
+      payload: { hint_used: false, correct: true },
+      occurred_at: T0,
+    };
+    const okDup = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [quizTrue, quizTrueReordered],
+    });
+    assertEqual(okDup.ok, true, "identical duplicate event_id must pass validation");
+    const dedupSnap = replayEntityEvents([quizTrue, quizTrueReordered]);
+    assertEqual(dedupSnap.channel, "ja", "dedup snapshot channel");
+    if (dedupSnap.channel === "ja") {
+      assertEqual(dedupSnap.state.seen_count, 1, "identical duplicate collapsed once");
+    }
+
+    // Same entity, same event_id, conflicting payload (order-independent rejection)
+    const quizFalse: JaKanaEvent = {
+      ...quizTrue,
+      payload: { correct: false, hint_used: false },
+    };
+    const reqConflictAB = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [quizTrue, quizFalse],
+    });
+    const reqConflictBA = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [quizFalse, quizTrue],
+    });
+    assertEqual(reqConflictAB.ok, false, "conflicting duplicate [A,B] rejected");
+    assertEqual(reqConflictBA.ok, false, "conflicting duplicate [B,A] rejected");
+    if (!reqConflictAB.ok) {
+      assertEqual(reqConflictAB.code, "CONFLICTING_EVENT_ID", "conflict error code");
+    }
+    assertThrows(
+      () => replayEntityEvents([quizTrue, quizFalse]),
+      "Conflicting duplicate event_id",
+      "replayEntityEvents rejects [A,B] conflict",
+    );
+    assertThrows(
+      () => replayEntityEvents([quizFalse, quizTrue]),
+      "Conflicting duplicate event_id",
+      "replayEntityEvents rejects [B,A] conflict",
+    );
+
+    // Cross-entity conflict sharing the same event_id
+    const otherEntityEvent: JaKanaEvent = {
+      ...quizTrue,
+      entity_id: "ja:kana:ka",
+    };
+    const reqCrossEntity = validateSyncRequest({
+      device_id: "mac-1",
+      cursor: 0,
+      events: [quizTrue, otherEntityEvent],
+    });
+    assertEqual(reqCrossEntity.ok, false, "cross-entity duplicate event_id rejected");
+    if (!reqCrossEntity.ok) {
+      assertEqual(reqCrossEntity.code, "CONFLICTING_EVENT_ID", "cross-entity conflict code");
+    }
+    assertThrows(
+      () => replayEventsByEntity([quizTrue, otherEntityEvent]),
+      "Conflicting duplicate event_id",
+      "replayEventsByEntity rejects cross-entity duplicate event_id before grouping",
+    );
+  });
+
+  register("Regression R3: plain-object lastSeqByEntity ignores prototype keys and validates numeric watermarks", () => {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x55) });
+    const protoEvents: JaKanaEvent[] = [
+      {
+        event_id: ulid(T0),
+        device_id: "mac-1",
+        schema_version: SYNC_SCHEMA_VERSION,
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "constructor",
+        kind: "ja_kana_listen",
+        payload: { source: "chart" },
+        occurred_at: T0,
+      },
+      {
+        event_id: ulid(T0 + 1),
+        device_id: "mac-1",
+        schema_version: SYNC_SCHEMA_VERSION,
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "toString",
+        kind: "ja_kana_listen",
+        payload: { source: "chart" },
+        occurred_at: T0 + 1,
+      },
+    ];
+
+    const snaps = replayEventsByEntity(protoEvents, {});
+    assertEqual(snaps.length, 2, "both prototype-named entities replayed");
+    assertEqual(snaps[0].entity_id, "constructor", "constructor entity");
+    assertEqual(snaps[0].last_seq, 0, "constructor falls back to 0 instead of Object.constructor");
+    assertEqual(snaps[1].entity_id, "toString", "toString entity");
+    assertEqual(snaps[1].last_seq, 0, "toString falls back to 0 instead of Object.toString");
+
+    assertThrows(
+      () =>
+        replayEventsByEntity([protoEvents[0]], {
+          constructor: "invalid" as unknown as number,
+        }),
+      "non-negative safe integer",
+      "invalid non-numeric watermark rejected",
+    );
+    assertThrows(
+      () => replayEntityEvents([protoEvents[0]], { lastSeq: -1 }),
+      "non-negative safe integer",
+      "negative lastSeq rejected",
+    );
+  });
+
+  register("Regression R4: validator returns INVALID_EVENT without throwing on non-coercible JSON objects", () => {
+    const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x66) });
+    const hostileObj = { toString: 1 };
+    const base = {
+      event_id: ulid(T0),
+      device_id: "mac-1",
+      schema_version: SYNC_SCHEMA_VERSION,
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: "ja:kana:a",
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+      occurred_at: T0,
+    };
+
+    const hostileCases = [
+      { ...base, schema_version: hostileObj },
+      { ...base, kind: hostileObj },
+      { ...base, channel: hostileObj, entity_type: hostileObj },
+      { ...base, channel: "en", entity_type: "en_vocab", kind: hostileObj },
+    ];
+
+    for (let i = 0; i < hostileCases.length; i += 1) {
+      const result = validateSyncRequest({
+        device_id: "mac-1",
+        cursor: 0,
+        events: [hostileCases[i]],
+      });
+      assertEqual(result.ok, false, `hostile case ${i} must return ok: false without throwing`);
+      if (!result.ok) {
+        assertEqual(result.code, "INVALID_EVENT", `hostile case ${i} error code`);
+      }
+    }
   });
 }

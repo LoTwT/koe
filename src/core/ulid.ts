@@ -39,8 +39,9 @@ export function defaultRandomBytes(length: number): Uint8Array {
 
 function assertValidTime(timeMs: number): void {
   if (!Number.isInteger(timeMs) || timeMs < 0 || timeMs > ULID_MAX_TIME) {
+    const repr = typeof timeMs === "number" ? `${timeMs}` : `[${typeof timeMs}]`;
     throw new RangeError(
-      `ULID timestamp must be an integer between 0 and ${ULID_MAX_TIME}, got ${String(timeMs)}`,
+      `ULID timestamp must be an integer between 0 and ${ULID_MAX_TIME}, got ${repr}`,
     );
   }
 }

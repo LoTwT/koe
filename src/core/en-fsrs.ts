@@ -7,6 +7,8 @@ import {
   type Grade,
 } from "ts-fsrs";
 import {
+  assertValidEventTimestamp,
+  assertValidLastSeq,
   normalizeReviewEvents,
   type EnFsrsCardState,
   type EnFsrsStateCode,
@@ -81,6 +83,7 @@ export interface CreateEnVocabInput {
 export function createInitialEnVocabState(
   input: CreateEnVocabInput,
 ): EnVocabState {
+  assertValidEventTimestamp(input.collected_at, "collected_at");
   const emptyCard = createEmptyCard(new Date(input.collected_at));
   return {
     word: input.word,
@@ -101,6 +104,7 @@ export function reviewEnVocabState(
   rating: EnReviewRating,
   reviewedAtMs: number,
 ): EnVocabState {
+  assertValidEventTimestamp(reviewedAtMs, "reviewedAtMs");
   const card = deserializeFsrsCard(current.card);
   const record = scheduler.next(card, new Date(reviewedAtMs), toFsrsGrade(rating));
   return {
@@ -115,6 +119,7 @@ export function applyEnVocabEvent(
   current: EnVocabState | null,
   event: EnVocabEvent,
 ): EnVocabState {
+  assertValidEventTimestamp(event.occurred_at, "event.occurred_at");
   if (event.kind === "en_vocab_collect") {
     if (current === null) {
       return createInitialEnVocabState({
@@ -167,6 +172,7 @@ export function replayEnVocabEvents(
   events: readonly EnVocabEvent[],
   lastSeq: number = 0,
 ): EnVocabSnapshot {
+  const validLastSeq = assertValidLastSeq(lastSeq, "lastSeq");
   if (events.length === 0) {
     throw new Error(
       `replayEnVocabEvents requires at least one event for entity "${entityId}"`,
@@ -202,7 +208,7 @@ export function replayEnVocabEvents(
     channel: "en",
     entity_type: "en_vocab",
     entity_id: entityId,
-    last_seq: lastSeq,
+    last_seq: validLastSeq,
     updated_at: updatedAt,
     state: state!,
   };

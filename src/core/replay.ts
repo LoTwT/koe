@@ -1,6 +1,7 @@
 import { replayEnVocabEvents } from "./en-fsrs.ts";
 import { replayJaKanaEvents } from "./ja-leitner.ts";
 import {
+  assertValidLastSeq,
   normalizeReviewEvents,
   type EnVocabEvent,
   type EntitySnapshot,
@@ -24,6 +25,7 @@ export function replayEntityEvents(
     throw new Error("replayEntityEvents requires at least one event");
   }
 
+  const lastSeq = assertValidLastSeq(options.lastSeq ?? 0, "options.lastSeq");
   const ordered = normalizeReviewEvents(events);
   const first = ordered[0];
   const { channel, entity_type, entity_id } = first;
@@ -41,8 +43,6 @@ export function replayEntityEvents(
     }
   }
 
-  const lastSeq = options.lastSeq ?? 0;
-
   if (channel === "ja" && entity_type === "ja_kana") {
     return replayJaKanaEvents(entity_id, ordered as JaKanaEvent[], lastSeq);
   }
@@ -50,9 +50,7 @@ export function replayEntityEvents(
     return replayEnVocabEvents(entity_id, ordered as EnVocabEvent[], lastSeq);
   }
 
-  throw new Error(
-    `Unsupported entity replay target: ${String(channel)}/${String(entity_type)}`,
-  );
+  throw new Error("Unsupported entity replay target");
 }
 
 function getLastSeqForEntity(
@@ -66,13 +64,27 @@ function getLastSeqForEntity(
     return 0;
   }
   if (lastSeqByEntity instanceof Map) {
-    return lastSeqByEntity.get(entityId) ?? 0;
+    if (!lastSeqByEntity.has(entityId)) {
+      return 0;
+    }
+    return assertValidLastSeq(
+      lastSeqByEntity.get(entityId),
+      `lastSeqByEntity.get(${JSON.stringify(entityId)})`,
+    );
   }
-  return (lastSeqByEntity as Readonly<Record<string, number>>)[entityId] ?? 0;
+  if (!Object.hasOwn(lastSeqByEntity, entityId)) {
+    return 0;
+  }
+  const record = lastSeqByEntity as Readonly<Record<string, unknown>>;
+  return assertValidLastSeq(
+    record[entityId],
+    `lastSeqByEntity[${JSON.stringify(entityId)}]`,
+  );
 }
 
 /**
- * Groups mixed-entity events by `entity_id`, replays each entity deterministically,
+ * Deduplicates and validates global `event_id` uniqueness across the batch,
+ * groups events by `entity_id`, replays each entity deterministically,
  * and returns snapshots sorted by `entity_id` (code-unit ascending).
  */
 export function replayEventsByEntity(
@@ -81,8 +93,10 @@ export function replayEventsByEntity(
     | ReadonlyMap<string, number>
     | Readonly<Record<string, number>>,
 ): EntitySnapshot[] {
+  // Enforce global event_id conflict detection before splitting across entities.
+  const ordered = normalizeReviewEvents(events);
   const groups = new Map<string, ReviewEvent[]>();
-  for (const event of events) {
+  for (const event of ordered) {
     const existing = groups.get(event.entity_id);
     if (existing) {
       existing.push(event);

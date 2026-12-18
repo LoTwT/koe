@@ -3,6 +3,14 @@ import { isValidUlid } from "./ulid.ts";
 export const SYNC_SCHEMA_VERSION = 1 as const;
 export const MAX_SYNC_BATCH_SIZE = 50 as const;
 
+/**
+ * Upper bound for event timestamps (`9000-01-01T00:00:00.000Z`).
+ * Strictly within 48-bit ULID time (`ULID_MAX_TIME`) and leaves >999 years of
+ * headroom for FSRS `maximum_interval` (36,500 days = 100 years) while staying
+ * within standard 4-digit-year ISO 8601 and JS `Date` bounds.
+ */
+export const MAX_EVENT_TIMESTAMP_MS = Date.UTC(9000, 0, 1, 0, 0, 0, 0);
+
 export type Channel = "ja" | "en";
 export type EntityType = "ja_kana" | "en_vocab";
 
@@ -172,7 +180,8 @@ export type SyncValidationErrorCode =
   | "INVALID_CURSOR"
   | "INVALID_EVENTS"
   | "BATCH_TOO_LARGE"
-  | "INVALID_EVENT";
+  | "INVALID_EVENT"
+  | "CONFLICTING_EVENT_ID";
 
 export type ValidationResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -183,6 +192,35 @@ export type ValidationResult<T> =
     };
 
 const VALID_EN_RATINGS = new Set<string>(["again", "hard", "good", "easy"]);
+
+/**
+ * Formats an untrusted value for error messages without invoking `toString`/`valueOf`,
+ * so objects like `{ toString: 1 }` or `Object.create(null)` never throw `TypeError`.
+ */
+function describeUnknownValue(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  switch (typeof value) {
+    case "undefined":
+      return "undefined";
+    case "string":
+      return JSON.stringify(value);
+    case "number":
+    case "boolean":
+      return `${value}`;
+    case "bigint":
+      return `${value}n`;
+    case "symbol":
+      return "[symbol]";
+    case "function":
+      return "[function]";
+    case "object":
+      return Array.isArray(value) ? "[array]" : "[object]";
+    default:
+      return "[unknown]";
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -202,6 +240,80 @@ function isNonNegativeSafeInt(value: unknown): value is number {
 
 function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
+}
+
+export function isValidEventTimestamp(value: unknown): value is number {
+  return isNonNegativeSafeInt(value) && value <= MAX_EVENT_TIMESTAMP_MS;
+}
+
+export function assertValidEventTimestamp(
+  value: number,
+  label: string = "occurred_at",
+): void {
+  if (!isValidEventTimestamp(value)) {
+    throw new RangeError(
+      `${label} must be an integer between 0 and ${MAX_EVENT_TIMESTAMP_MS}, got ${describeUnknownValue(value)}`,
+    );
+  }
+}
+
+export function assertValidLastSeq(
+  value: unknown,
+  label: string = "last_seq",
+): number {
+  if (!isNonNegativeSafeInt(value)) {
+    throw new RangeError(
+      `${label} must be a non-negative safe integer, got ${describeUnknownValue(value)}`,
+    );
+  }
+  return value;
+}
+
+function canonicalEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    a === null ||
+    b === null
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!canonicalEqual(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.hasOwn(recB, key) || !canonicalEqual(recA[key], recB[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Checks whether two review events carry identical semantic content (independent of
+ * property insertion order or explicit `undefined` optional fields).
+ */
+export function areReviewEventsEqual(a: ReviewEvent, b: ReviewEvent): boolean {
+  return canonicalEqual(a, b);
 }
 
 /**
@@ -226,17 +338,26 @@ export function compareReviewEvents(
 
 /**
  * Returns a new array deduplicated by `event_id` and sorted by `(occurred_at ASC, event_id ASC)`.
+ * Identical duplicates are collapsed idempotently; conflicting payloads sharing an `event_id`
+ * throw an error regardless of input ordering.
  */
 export function normalizeReviewEvents<
   T extends Pick<ReviewEvent, "occurred_at" | "event_id">,
 >(events: readonly T[]): T[] {
-  const seen = new Set<string>();
+  const seen = new Map<string, T>();
   const unique: T[] = [];
   for (const event of events) {
-    if (!seen.has(event.event_id)) {
-      seen.add(event.event_id);
-      unique.push(event);
+    const existing = seen.get(event.event_id);
+    if (existing !== undefined) {
+      if (!canonicalEqual(existing, event)) {
+        throw new Error(
+          `Conflicting duplicate event_id "${event.event_id}" with differing content`,
+        );
+      }
+      continue;
     }
+    seen.set(event.event_id, event);
+    unique.push(event);
   }
   unique.sort(compareReviewEvents);
   return unique;
@@ -268,7 +389,7 @@ export function advanceSyncCursor(
 ): number {
   if (!isNonNegativeSafeInt(currentCursor) || !isNonNegativeSafeInt(incomingSeq)) {
     throw new RangeError(
-      `Sync cursor values must be non-negative safe integers, got current=${String(currentCursor)}, incoming=${String(incomingSeq)}`,
+      `Sync cursor values must be non-negative safe integers, got current=${describeUnknownValue(currentCursor)}, incoming=${describeUnknownValue(incomingSeq)}`,
     );
   }
   return incomingSeq > currentCursor ? incomingSeq : currentCursor;
@@ -298,7 +419,7 @@ export function validateReviewEvent(
     return {
       ok: false,
       code: "INVALID_EVENT",
-      message: `Unsupported schema_version: ${String(input.schema_version)}`,
+      message: `Unsupported schema_version: ${describeUnknownValue(input.schema_version)}`,
     };
   }
   if (!isNonEmptyString(input.entity_id)) {
@@ -308,11 +429,11 @@ export function validateReviewEvent(
       message: "entity_id must be a non-empty string",
     };
   }
-  if (!isNonNegativeSafeInt(input.occurred_at)) {
+  if (!isValidEventTimestamp(input.occurred_at)) {
     return {
       ok: false,
       code: "INVALID_EVENT",
-      message: "occurred_at must be a non-negative integer timestamp in ms",
+      message: `occurred_at must be an integer between 0 and ${MAX_EVENT_TIMESTAMP_MS}`,
     };
   }
   if (!isRecord(input.payload)) {
@@ -363,7 +484,7 @@ export function validateReviewEvent(
     return {
       ok: false,
       code: "INVALID_EVENT",
-      message: `Unsupported ja_kana event kind: ${String(kind)}`,
+      message: `Unsupported ja_kana event kind: ${describeUnknownValue(kind)}`,
     };
   }
 
@@ -413,14 +534,14 @@ export function validateReviewEvent(
     return {
       ok: false,
       code: "INVALID_EVENT",
-      message: `Unsupported en_vocab event kind: ${String(kind)}`,
+      message: `Unsupported en_vocab event kind: ${describeUnknownValue(kind)}`,
     };
   }
 
   return {
     ok: false,
     code: "INVALID_EVENT",
-    message: `Invalid channel/entity_type pair: ${String(channel)}/${String(entity_type)}`,
+    message: `Invalid channel/entity_type pair: ${describeUnknownValue(channel)}/${describeUnknownValue(entity_type)}`,
   };
 }
 
@@ -464,6 +585,8 @@ export function validateSyncRequest(
   }
 
   const validatedEvents: ReviewEvent[] = [];
+  const seenById = new Map<string, ReviewEvent>();
+
   for (let i = 0; i < input.events.length; i += 1) {
     const result = validateReviewEvent(input.events[i]);
     if (!result.ok) {
@@ -473,6 +596,15 @@ export function validateSyncRequest(
         message: `events[${i}]: ${result.message}`,
       };
     }
+    const existing = seenById.get(result.value.event_id);
+    if (existing !== undefined && !areReviewEventsEqual(existing, result.value)) {
+      return {
+        ok: false,
+        code: "CONFLICTING_EVENT_ID",
+        message: `events[${i}]: conflicting duplicate event_id "${result.value.event_id}"`,
+      };
+    }
+    seenById.set(result.value.event_id, result.value);
     validatedEvents.push(result.value);
   }
 

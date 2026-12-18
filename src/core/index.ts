@@ -16,7 +16,12 @@ export {
 
 export {
   advanceSyncCursor,
+  areReviewEventsEqual,
+  assertValidEventTimestamp,
+  assertValidLastSeq,
   compareReviewEvents,
+  isValidEventTimestamp,
+  MAX_EVENT_TIMESTAMP_MS,
   MAX_SYNC_BATCH_SIZE,
   normalizeReviewEvents,
   shouldApplySnapshot,

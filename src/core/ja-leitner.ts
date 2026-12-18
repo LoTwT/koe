@@ -1,4 +1,6 @@
 import {
+  assertValidEventTimestamp,
+  assertValidLastSeq,
   normalizeReviewEvents,
   type JaKanaEvent,
   type JaKanaSnapshot,
@@ -55,6 +57,7 @@ export function applyJaKanaEvent(
   current: JaKanaState,
   event: JaKanaEvent,
 ): JaKanaState {
+  assertValidEventTimestamp(event.occurred_at, "event.occurred_at");
   if (event.kind === "ja_kana_listen") {
     const nextBox = current.box === 0 ? 1 : current.box;
     const nextDue =
@@ -111,6 +114,7 @@ export function replayJaKanaEvents(
   events: readonly JaKanaEvent[],
   lastSeq: number = 0,
 ): JaKanaSnapshot {
+  const validLastSeq = assertValidLastSeq(lastSeq, "lastSeq");
   for (const event of events) {
     if (event.channel !== "ja" || event.entity_type !== "ja_kana") {
       throw new Error(
@@ -139,7 +143,7 @@ export function replayJaKanaEvents(
     channel: "ja",
     entity_type: "ja_kana",
     entity_id: entityId,
-    last_seq: lastSeq,
+    last_seq: validLastSeq,
     updated_at: updatedAt,
     state,
   };
