@@ -519,13 +519,28 @@ export class EnSeedLoader {
     });
   }
 
-  private async discardCorruptKey(key: string): Promise<void> {
+  /**
+   * Compare-and-delete guard (R8): removes a corrupt cache key ONLY if the
+   * stored raw string inside `withEnStorageLock` still strictly equals the
+   * corrupt value observed on read, preventing concurrent `save*` writes from
+   * being clobbered.
+   */
+  private async removeCorruptKeyIfUnchanged(
+    key: string,
+    observedCorruptRaw: string,
+  ): Promise<boolean> {
     try {
-      await withEnStorageLock(this.storage, async () => {
+      return await withEnStorageLock(this.storage, async () => {
+        const currentRaw = await this.storage.getRaw(key);
+        if (currentRaw !== observedCorruptRaw) {
+          return false;
+        }
         await this.storage.removeKey(key);
+        return true;
       });
     } catch {
       // Best-effort cleanup; never throw during fallback.
+      return false;
     }
   }
 
@@ -542,13 +557,13 @@ export class EnSeedLoader {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await this.discardCorruptKey(EN_SEED_STORAGE_KEYS.MANIFEST);
+      await this.removeCorruptKeyIfUnchanged(EN_SEED_STORAGE_KEYS.MANIFEST, raw);
       return { manifest: null, discardedCorrupt: true };
     }
 
     const validation = validateSeedPackManifest(parsed);
     if (!validation.ok) {
-      await this.discardCorruptKey(EN_SEED_STORAGE_KEYS.MANIFEST);
+      await this.removeCorruptKeyIfUnchanged(EN_SEED_STORAGE_KEYS.MANIFEST, raw);
       return { manifest: null, discardedCorrupt: true };
     }
 
@@ -654,21 +669,21 @@ export class EnSeedLoader {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
 
     const unwrapped = unwrapValidatedEnvelope(parsed, identity);
     if (!unwrapped.ok) {
       if (unwrapped.discard) {
-        await this.discardCorruptKey(key);
+        await this.removeCorruptKeyIfUnchanged(key, raw);
       }
       return null;
     }
 
     const validation = validateWaveformFile(unwrapped.payload, segmentId);
     if (!validation.ok) {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
     return validation.value;
@@ -691,21 +706,21 @@ export class EnSeedLoader {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
 
     const unwrapped = unwrapValidatedEnvelope(parsed, identity);
     if (!unwrapped.ok) {
       if (unwrapped.discard) {
-        await this.discardCorruptKey(key);
+        await this.removeCorruptKeyIfUnchanged(key, raw);
       }
       return null;
     }
 
     const validation = validateBreakdownFile(unwrapped.payload, segmentId);
     if (!validation.ok) {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
     return validation.value;
@@ -728,7 +743,7 @@ export class EnSeedLoader {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
 
@@ -738,7 +753,7 @@ export class EnSeedLoader {
     });
     if (!unwrapped.ok) {
       if (unwrapped.discard) {
-        await this.discardCorruptKey(key);
+        await this.removeCorruptKeyIfUnchanged(key, raw);
       }
       return null;
     }
@@ -750,7 +765,7 @@ export class EnSeedLoader {
       sentences: options.sentences,
     });
     if (!validation.ok) {
-      await this.discardCorruptKey(key);
+      await this.removeCorruptKeyIfUnchanged(key, raw);
       return null;
     }
     return validation.value;

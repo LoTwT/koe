@@ -716,7 +716,7 @@ export function EnBlindView(props: EnBlindViewProps) {
                               color: fg,
                             }}
                           >
-                            {matched ? "已选 ✓" : "已记"}
+                            {matched ? "已选 ✓" : "已选"}
                           </Text>
                         </If>
                       </View>
@@ -749,7 +749,7 @@ export function EnBlindView(props: EnBlindViewProps) {
                     >
                       {matched
                         ? "抓到核心大意了，已解锁下方「进入揭晓与拆解（Step 2）」。"
-                        : "已记录你的第一直觉，点击下方进入 Step 2 核对细节即可。"}
+                        : "这是你的第一直觉，点击下方进入 Step 2 核对细节即可。"}
                     </Text>
                   </View>
                 </If>

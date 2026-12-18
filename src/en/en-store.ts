@@ -11,6 +11,7 @@ import {
   toBlindSegmentView,
   withEnStorageLock,
   type EnBlindSegmentView,
+  type EnLoadedCatalog,
   type EnRemoteFetchResult,
   type EnResolvedSegment,
   type EnSeedLoader,
@@ -90,6 +91,33 @@ export interface EnStoreOptions {
   readonly now?: () => number;
 }
 
+interface EnSegmentAssetIdentity {
+  readonly segmentId: string;
+  readonly manifestVersion: string | null;
+  readonly breakdownPath: string | null;
+  readonly audioUrl: string | null;
+}
+
+interface BlindRecordPatchInput {
+  readonly segmentId: string;
+  readonly selfRating: EnSelfRating | null;
+  readonly keywordChoiceIndex: (0 | 1 | 2) | null;
+  readonly keywordMatched: boolean | null;
+  readonly completedAt: number;
+  readonly incrementListenCount: boolean;
+}
+
+type BlindPatchWriteResult =
+  | {
+      readonly ok: true;
+      readonly record: EnBlindSegmentRecord;
+      readonly records: Readonly<Record<string, EnBlindSegmentRecord>>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "ERR_NSH_QUOTA_EXCEEDED";
+    };
+
 const VALID_SELF_RATINGS = new Set<string>([
   "understood",
   "partial",
@@ -98,6 +126,35 @@ const VALID_SELF_RATINGS = new Set<string>([
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getSegmentAssetIdentity(
+  segment: EnResolvedSegment | null,
+): EnSegmentAssetIdentity | null {
+  if (!segment) {
+    return null;
+  }
+  return {
+    segmentId: segment.id,
+    manifestVersion: segment.manifestVersion,
+    breakdownPath: segment.breakdownPath,
+    audioUrl: segment.audioUrl,
+  };
+}
+
+function isSameAssetIdentity(
+  a: EnSegmentAssetIdentity | null,
+  b: EnSegmentAssetIdentity | null,
+): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return (
+    a.segmentId === b.segmentId &&
+    a.manifestVersion === b.manifestVersion &&
+    a.breakdownPath === b.breakdownPath &&
+    a.audioUrl === b.audioUrl
+  );
 }
 
 function sanitizeProgressDocument(raw: unknown): EnBlindProgressDocument {
@@ -172,6 +229,76 @@ function sanitizeProgressDocument(raw: unknown): EnBlindProgressDocument {
   };
 }
 
+/**
+ * R2.1: Store-lifecycle-independent single-segment patch persistence.
+ *
+ * Once accepted, runs inside the shared per-`KoeStorage` mutex even if the
+ * originating `EnStore` is disposed before the lock is acquired. Inside the
+ * lock it always re-reads the latest persisted `en:blind_progress` document
+ * and merges ONLY `patch.segmentId`, so a stale store can never roll back
+ * records written by another store instance.
+ */
+function persistBlindSegmentPatch(
+  storage: KoeStorage,
+  patch: BlindRecordPatchInput,
+): Promise<BlindPatchWriteResult> {
+  return withEnStorageLock(storage, async () => {
+    const rawExisting = await storage.readJson<unknown>(
+      EN_BLIND_PROGRESS_STORAGE_KEY,
+    );
+    const persistedDoc = sanitizeProgressDocument(rawExisting);
+    const existing = persistedDoc.records[patch.segmentId];
+    const listenCount = patch.incrementListenCount
+      ? (existing?.listenCount ?? 0) + 1
+      : (existing?.listenCount ?? 1);
+
+    const nextRecord: EnBlindSegmentRecord = {
+      segmentId: patch.segmentId,
+      selfRating: patch.selfRating,
+      keywordChoiceIndex: patch.keywordChoiceIndex,
+      keywordMatched: patch.keywordMatched,
+      completedAt: patch.completedAt,
+      listenCount,
+    };
+
+    const nextRecords: Record<string, EnBlindSegmentRecord> = {
+      ...persistedDoc.records,
+      [patch.segmentId]: nextRecord,
+    };
+
+    const doc: EnBlindProgressDocument = {
+      schemaVersion: 1,
+      records: nextRecords,
+      lastSegmentId: patch.segmentId,
+    };
+
+    // Protocol invariant: blind-listening progress is strictly local
+    // (`en:blind_progress`) and NEVER enqueued into SyncClient outbox.
+    const writeResult = await storage.writeJsonSafe(
+      EN_BLIND_PROGRESS_STORAGE_KEY,
+      doc,
+    );
+    if (!writeResult.ok) {
+      return { ok: false, code: writeResult.code };
+    }
+
+    return {
+      ok: true,
+      record: nextRecord,
+      records: nextRecords,
+    };
+  });
+}
+
+function readBlindProgressSerialized(
+  storage: KoeStorage,
+): Promise<EnBlindProgressDocument> {
+  return withEnStorageLock(storage, async () => {
+    const raw = await storage.readJson<unknown>(EN_BLIND_PROGRESS_STORAGE_KEY);
+    return sanitizeProgressDocument(raw);
+  });
+}
+
 function pickRecommendedSegmentId(
   segments: readonly EnResolvedSegment[],
   records: Readonly<Record<string, EnBlindSegmentRecord>>,
@@ -201,17 +328,22 @@ export class EnStore {
   private readonly listeners = new Set<(state: EnStoreState) => void>();
   private readonly unsubs: Array<() => void> = [];
   private hydratePromise: Promise<void> | null = null;
-  private sessionCountedForSessionEpoch: number | null = null;
+  private listenCountClaimedForSessionEpoch: number | null = null;
   private lastKnownSyncedCursor = -1;
   private disposed = false;
 
-  /** Monotonic counter incremented on every blind session / navigation boundary (R3/R4). */
+  /** Monotonic counter incremented on every blind session / navigation / catalog-identity boundary. */
   private sessionEpoch = 0;
   /** Monotonic counter incremented whenever local progress persistence runs (R2). */
   private progressMutationEpoch = 0;
-  /** Explicit playback ownership so EN never interferes with JA audio or stale sessions (R4). */
+  /** Monotonic token for each EN `play()` call so stale promises never stop newer playback (R4.1). */
+  private nextPlayToken = 0;
+  private activeOwnedPlayToken: number | null = null;
   private ownedPlaybackSessionEpoch: number | null = null;
   private ownedPlaybackSrc: string | null = null;
+  /** Monotonic token for async breakdown loading (R3/R5/R7). */
+  private nextBreakdownLoadToken = 0;
+  private activeBreakdownLoadToken = 0;
 
   constructor(options: EnStoreOptions) {
     this.storage = options.storage;
@@ -298,6 +430,7 @@ export class EnStore {
       return false;
     }
     if (
+      this.activeOwnedPlayToken === null ||
       this.ownedPlaybackSessionEpoch === null ||
       this.ownedPlaybackSessionEpoch !== this.sessionEpoch ||
       this.state.stage !== "blind" ||
@@ -310,16 +443,38 @@ export class EnStore {
     return seg !== null && seg.audioUrl === src;
   }
 
+  private hasActiveSharedPlayerOwnership(): boolean {
+    if (
+      this.activeOwnedPlayToken === null ||
+      this.ownedPlaybackSrc === null ||
+      this.voicePlayer.src !== this.ownedPlaybackSrc
+    ) {
+      return false;
+    }
+    const s = this.voicePlayer.state;
+    return s === "playing" || s === "loading" || s === "paused";
+  }
+
   /**
    * Stops playback ONLY if EN currently owns the active `VoicePlayer` source,
-   * guaranteeing JA channel audio is never disturbed (R4).
+   * and restores the shared player's default `1.0x` rate afterward so EN `0.85x`
+   * never leaks to subsequent JA playback (R4.1 / R4.2).
+   * If JA has already taken over `voicePlayer.src`, neither playback nor rate
+   * is touched.
    */
   stopOwnedPlayback(): void {
     const ownedSrc = this.ownedPlaybackSrc;
+    const hadOwnership =
+      this.activeOwnedPlayToken !== null && ownedSrc !== null;
+    this.activeOwnedPlayToken = null;
     this.ownedPlaybackSessionEpoch = null;
     this.ownedPlaybackSrc = null;
-    if (ownedSrc !== null && this.voicePlayer.src === ownedSrc) {
+
+    if (hadOwnership && this.voicePlayer.src === ownedSrc) {
       this.voicePlayer.stop();
+      if (this.voicePlayer.src === null && this.voicePlayer.rate !== 1.0) {
+        this.voicePlayer.setRate(1.0);
+      }
     }
   }
 
@@ -373,8 +528,17 @@ export class EnStore {
         if (!this.isOwnedPlaybackActive(src)) {
           return;
         }
+        const ownedSrc = this.ownedPlaybackSrc;
+        this.activeOwnedPlayToken = null;
         this.ownedPlaybackSessionEpoch = null;
         this.ownedPlaybackSrc = null;
+        if (
+          (this.voicePlayer.src === null || this.voicePlayer.src === ownedSrc) &&
+          this.voicePlayer.state === "idle" &&
+          this.voicePlayer.rate !== 1.0
+        ) {
+          this.voicePlayer.setRate(1.0);
+        }
         this.setState({
           playbackState: "idle",
           audioNotice:
@@ -415,9 +579,12 @@ export class EnStore {
     const startSessionEpoch = this.sessionEpoch;
 
     this.setState({ loadingSeedPack: true });
-    const [catalog, rawProgress, enSnapshots] = await Promise.all([
+
+    // R2.1: Read `en:blind_progress` through the same shared per-storage lock so
+    // a newly mounted Store automatically waits for any old Store's in-flight write.
+    const [catalog, progress, enSnapshots] = await Promise.all([
       this.seedLoader.loadCatalog(),
-      this.storage.readJson<unknown>(EN_BLIND_PROGRESS_STORAGE_KEY),
+      readBlindProgressSerialized(this.storage),
       this.storage.getSnapshotsByChannel("en"),
     ]);
 
@@ -425,49 +592,122 @@ export class EnStore {
       return;
     }
 
-    const progress = sanitizeProgressDocument(rawProgress);
     const vocabCount = countActiveEnVocab(enSnapshots);
-
-    // R2 generation guard: if newer local mutations happened while hydrate() was
-    // reading storage, merge older persisted records underneath newer in-memory state
-    // so stale reads can never erase freshly saved progress.
     const mergedRecords: Readonly<Record<string, EnBlindSegmentRecord>> =
       this.progressMutationEpoch !== startProgressEpoch
         ? { ...progress.records, ...this.state.progressRecords }
         : progress.records;
 
-    const userNavigatedDuringHydrate = this.sessionEpoch !== startSessionEpoch;
-    const nextSelectedId = userNavigatedDuringHydrate
-      ? catalog.segments.some((s) => s.id === this.state.selectedSegmentId)
-        ? this.state.selectedSegmentId
-        : (catalog.segments[0]?.id ?? "")
-      : this.state.stage === "home"
-        ? pickRecommendedSegmentId(
-            catalog.segments,
-            mergedRecords,
-            progress.lastSegmentId,
-          )
-        : catalog.segments.some((s) => s.id === this.state.selectedSegmentId)
-          ? this.state.selectedSegmentId
-          : (catalog.segments[0]?.id ?? "");
+    this.applyCatalog(catalog, {
+      progressRecords: mergedRecords,
+      lastSegmentId: progress.lastSegmentId,
+      vocabCount,
+      preserveHomeSelection: this.sessionEpoch !== startSessionEpoch,
+      markHydrated: true,
+    });
+  }
 
-    const selected =
+  /**
+   * Unified catalog replacement entrypoint (R3 / R5 / R7).
+   *
+   * Compares the full asset identity `(segmentId, manifestVersion, breakdownPath,
+   * audioUrl)` of the currently selected segment before and after replacement.
+   * Whenever the segment vanishes or any version/path changes, immediately bumps
+   * `sessionEpoch`, stops EN-owned playback, clears stale answers & breakdown
+   * loading flags, and triggers fresh keywordCheck loading if in blind stage.
+   */
+  private applyCatalog(
+    catalog: EnLoadedCatalog,
+    options: {
+      readonly progressRecords?: Readonly<Record<string, EnBlindSegmentRecord>>;
+      readonly lastSegmentId?: string | null;
+      readonly vocabCount?: number;
+      readonly preserveHomeSelection?: boolean;
+      readonly markHydrated?: boolean;
+    } = {},
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const nextRecords = options.progressRecords ?? this.state.progressRecords;
+    const prevSegment = this.getSelectedSegment();
+    const prevIdentity = getSegmentAssetIdentity(prevSegment);
+
+    const keepExistingSegmentId =
+      (this.state.stage !== "home" || options.preserveHomeSelection === true) &&
+      catalog.segments.some((s) => s.id === this.state.selectedSegmentId);
+
+    const nextSelectedId = keepExistingSegmentId
+      ? this.state.selectedSegmentId
+      : pickRecommendedSegmentId(
+          catalog.segments,
+          nextRecords,
+          options.lastSegmentId ?? null,
+        );
+
+    const nextSegment =
       catalog.segments.find((s) => s.id === nextSelectedId) ??
       catalog.segments[0] ??
       null;
+    const nextIdentity = getSegmentAssetIdentity(nextSegment);
+    const identityChanged = !isSameAssetIdentity(prevIdentity, nextIdentity);
 
-    this.setState({
-      hydrated: true,
+    let nextStage: EnWorkspaceStage = this.state.stage;
+    if (identityChanged) {
+      this.sessionEpoch += 1;
+      this.activeBreakdownLoadToken = 0;
+      this.listenCountClaimedForSessionEpoch = null;
+      this.stopOwnedPlayback();
+      if (nextStage === "reveal_ready") {
+        nextStage = nextSegment ? "blind" : "home";
+      }
+    }
+
+    const basePatch: Partial<EnStoreState> = {
+      ...(options.markHydrated ? { hydrated: true } : {}),
       loadingSeedPack: false,
       seedSource: catalog.source,
       manifestVersion: catalog.manifest?.version ?? null,
       segments: catalog.segments,
-      selectedSegmentId: selected?.id ?? "",
-      durationSec: userNavigatedDuringHydrate
-        ? this.state.durationSec
-        : (selected?.durationSec ?? 0),
-      progressRecords: mergedRecords,
-      vocabCount,
+      selectedSegmentId: nextSegment?.id ?? "",
+      progressRecords: nextRecords,
+      ...(options.vocabCount !== undefined
+        ? { vocabCount: options.vocabCount }
+        : {}),
+    };
+
+    if (identityChanged) {
+      this.setState({
+        ...basePatch,
+        stage: nextStage,
+        playbackState: "idle",
+        currentTimeSec: 0,
+        durationSec: nextSegment?.durationSec ?? 0,
+        audioNotice: null,
+        loadingKeywordCheck: false,
+        currentSelfRating: null,
+        currentKeywordChoice: null,
+        lastBlindOutcome: null,
+      });
+
+      if (
+        nextStage === "blind" &&
+        nextSegment !== null &&
+        nextSegment.keywordCheck === null &&
+        nextSegment.breakdownPath !== null
+      ) {
+        void this.ensureKeywordCheckLoaded(nextSegment, this.sessionEpoch);
+      }
+      return;
+    }
+
+    this.setState({
+      ...basePatch,
+      durationSec:
+        this.state.playbackState === "idle"
+          ? (nextSegment?.durationSec ?? this.state.durationSec)
+          : this.state.durationSec,
     });
   }
 
@@ -507,17 +747,7 @@ export class EnStore {
         if (this.disposed) {
           return result;
         }
-        const selected =
-          catalog.segments.find(
-            (s) => s.id === this.state.selectedSegmentId,
-          ) ?? catalog.segments[0];
-        this.setState({
-          seedSource: catalog.source,
-          manifestVersion: catalog.manifest?.version ?? null,
-          segments: catalog.segments,
-          selectedSegmentId: selected?.id ?? "",
-          durationSec: selected?.durationSec ?? 0,
-        });
+        this.applyCatalog(catalog);
       }
       return result;
     } finally {
@@ -574,8 +804,10 @@ export class EnStore {
 
   /**
    * For remote-only manifest segments without built-in keywordCheck (R5), fetches
-   * and validates `breakdown.json` on demand. If offline or invalid, clears loading
-   * so Step 1 smoothly falls back to self-rating completion without deadlocking.
+   * and validates `breakdown.json` on demand. Captures the full 4-tuple
+   * `(sessionEpoch, segmentId, manifestVersion, breakdownPath)` plus load token
+   * so stale v1 responses can never pollute v2 segments or clear newer loading
+   * state (R3 / R5 / R7).
    */
   private async ensureKeywordCheckLoaded(
     segment: EnResolvedSegment,
@@ -584,21 +816,44 @@ export class EnStore {
     if (segment.keywordCheck !== null || !segment.breakdownPath) {
       return;
     }
+
+    const loadToken = ++this.nextBreakdownLoadToken;
+    this.activeBreakdownLoadToken = loadToken;
+    const capturedSegmentId = segment.id;
+    const capturedManifestVersion = segment.manifestVersion;
+    const capturedBreakdownPath = segment.breakdownPath;
+
     this.setState({ loadingKeywordCheck: true });
+
+    const matchesCurrentTarget = (): boolean => {
+      if (
+        this.disposed ||
+        this.activeBreakdownLoadToken !== loadToken ||
+        this.sessionEpoch !== capturedSessionEpoch
+      ) {
+        return false;
+      }
+      const current = this.getSelectedSegment();
+      return (
+        current !== null &&
+        current.id === capturedSegmentId &&
+        current.manifestVersion === capturedManifestVersion &&
+        current.breakdownPath === capturedBreakdownPath
+      );
+    };
+
     try {
       const breakdown = await this.seedLoader.resolveSegmentBreakdown(segment, {
         fetchIfMissing: true,
       });
-      if (
-        this.disposed ||
-        this.sessionEpoch !== capturedSessionEpoch ||
-        this.state.selectedSegmentId !== segment.id
-      ) {
+      if (!matchesCurrentTarget()) {
         return;
       }
       if (breakdown !== null) {
         const updatedSegments = this.state.segments.map((item) =>
-          item.id === segment.id
+          item.id === capturedSegmentId &&
+          item.manifestVersion === capturedManifestVersion &&
+          item.breakdownPath === capturedBreakdownPath
             ? { ...item, keywordCheck: breakdown.keywordCheck }
             : item,
         );
@@ -610,7 +865,7 @@ export class EnStore {
       }
       this.setState({ loadingKeywordCheck: false });
     } catch {
-      if (!this.disposed && this.sessionEpoch === capturedSessionEpoch) {
+      if (matchesCurrentTarget()) {
         this.setState({ loadingKeywordCheck: false });
       }
     }
@@ -627,15 +882,16 @@ export class EnStore {
 
     const switchingSegment = target.id !== this.state.selectedSegmentId;
     const enterBlind = options.enterBlind === true;
+    const resetSession = switchingSegment || enterBlind;
 
-    if (switchingSegment || enterBlind) {
+    if (resetSession) {
       this.sessionEpoch += 1;
+      this.activeBreakdownLoadToken = 0;
+      this.listenCountClaimedForSessionEpoch = null;
       this.stopOwnedPlayback();
-      this.sessionCountedForSessionEpoch = null;
     }
 
     const nextStage: EnWorkspaceStage = enterBlind ? "blind" : this.state.stage;
-    const resetSession = switchingSegment || enterBlind;
 
     this.setState({
       selectedSegmentId: target.id,
@@ -668,6 +924,7 @@ export class EnStore {
 
   returnToHome(): void {
     this.sessionEpoch += 1;
+    this.activeBreakdownLoadToken = 0;
     this.stopOwnedPlayback();
     this.setState({
       stage: "home",
@@ -678,10 +935,7 @@ export class EnStore {
   }
 
   pausePlayback(): void {
-    if (
-      this.ownedPlaybackSrc !== null &&
-      this.voicePlayer.src === this.ownedPlaybackSrc
-    ) {
+    if (this.hasActiveSharedPlayerOwnership()) {
       this.voicePlayer.pause();
     }
     if (
@@ -718,15 +972,15 @@ export class EnStore {
     }
 
     const capturedSessionEpoch = this.sessionEpoch;
+    const myPlayToken = ++this.nextPlayToken;
     const audioUrl = segment.audioUrl;
-    // Always pass an explicit `startAt` (including 0 on idle/ended/re-blind) so
-    // reusing an AudioPlayer instance never resumes from a previous session's offset (R4).
     const startAt =
       this.state.playbackState === "ended" ||
       this.state.playbackState === "idle"
         ? 0
         : Math.max(0, this.state.currentTimeSec);
 
+    this.activeOwnedPlayToken = myPlayToken;
     this.ownedPlaybackSessionEpoch = capturedSessionEpoch;
     this.ownedPlaybackSrc = audioUrl;
 
@@ -741,22 +995,35 @@ export class EnStore {
         rate: this.state.playbackRate,
         startAt,
       });
+      // R4.1: Check exact play token! If superseded by a newer EN play() on the
+      // same URL, or by stop/dispose, simply exit without calling voicePlayer.stop()
+      // (VoicePlayer already isolated/disposed the superseded underlying player).
       if (
         this.disposed ||
+        this.activeOwnedPlayToken !== myPlayToken ||
         this.sessionEpoch !== capturedSessionEpoch ||
         this.state.stage !== "blind"
       ) {
-        if (this.voicePlayer.src === audioUrl) {
-          this.voicePlayer.stop();
-        }
         return;
       }
     } catch {
-      if (this.disposed || this.sessionEpoch !== capturedSessionEpoch) {
+      if (
+        this.disposed ||
+        this.activeOwnedPlayToken !== myPlayToken ||
+        this.sessionEpoch !== capturedSessionEpoch
+      ) {
         return;
       }
+      this.activeOwnedPlayToken = null;
       this.ownedPlaybackSessionEpoch = null;
       this.ownedPlaybackSrc = null;
+      if (
+        (this.voicePlayer.src === null || this.voicePlayer.src === audioUrl) &&
+        this.voicePlayer.state === "idle" &&
+        this.voicePlayer.rate !== 1.0
+      ) {
+        this.voicePlayer.setRate(1.0);
+      }
       this.setState({
         playbackState: "idle",
         audioNotice:
@@ -765,9 +1032,16 @@ export class EnStore {
     }
   }
 
+  /**
+   * R4.2: Only mutates the shared `VoicePlayer` rate while EN actively owns
+   * playback; otherwise updates EN's local rate preference so subsequent JA
+   * playback never inherits EN's `0.85x` speed.
+   */
   setPlaybackRate(rate: EnPlaybackRate): void {
-    this.voicePlayer.setRate(rate);
     this.setState({ playbackRate: rate });
+    if (this.hasActiveSharedPlayerOwnership()) {
+      this.voicePlayer.setRate(rate);
+    }
   }
 
   togglePlaybackRate(): void {
@@ -806,7 +1080,6 @@ export class EnStore {
     const capturedSessionEpoch = this.sessionEpoch;
     this.setState({ currentSelfRating: rating });
 
-    // Persist immediately if keyword check is already answered OR unavailable (R5 fallback).
     if (this.state.currentKeywordChoice !== null) {
       await this.persistBlindRecord(
         segment,
@@ -842,7 +1115,7 @@ export class EnStore {
     );
   }
 
-  private persistBlindRecord(
+  private async persistBlindRecord(
     segment: EnResolvedSegment,
     capturedSessionEpoch: number,
     selfRating: EnSelfRating | null,
@@ -850,100 +1123,46 @@ export class EnStore {
   ): Promise<boolean> {
     this.progressMutationEpoch += 1;
 
-    // R2: Serialize all read-modify-write operations on `en:blind_progress` per
-    // `KoeStorage` so delayed writes for segment A can never clobber segment B.
-    return withEnStorageLock(this.storage, async () => {
-      if (this.disposed) {
-        return false;
+    const incrementListenCount =
+      this.listenCountClaimedForSessionEpoch !== capturedSessionEpoch;
+    this.listenCountClaimedForSessionEpoch = capturedSessionEpoch;
+
+    const keywordMatched: boolean | null =
+      keywordChoiceIndex === null
+        ? null
+        : segment.keywordCheck !== null
+          ? keywordChoiceIndex === segment.keywordCheck.correctIndex
+          : false;
+
+    const result = await persistBlindSegmentPatch(this.storage, {
+      segmentId: segment.id,
+      selfRating,
+      keywordChoiceIndex,
+      keywordMatched,
+      completedAt: this.now(),
+      incrementListenCount,
+    });
+
+    // Storage write has already committed cleanly even if the store was disposed
+    // while waiting on the lock (R2.1). Only skip updating in-memory UI state.
+    if (this.disposed) {
+      return result.ok;
+    }
+
+    this.progressMutationEpoch += 1;
+    const stillSameSession =
+      this.sessionEpoch === capturedSessionEpoch &&
+      this.state.selectedSegmentId === segment.id;
+
+    if (!result.ok) {
+      if (
+        incrementListenCount &&
+        this.listenCountClaimedForSessionEpoch === capturedSessionEpoch
+      ) {
+        this.listenCountClaimedForSessionEpoch = null;
       }
-
-      const rawExisting = await this.storage.readJson<unknown>(
-        EN_BLIND_PROGRESS_STORAGE_KEY,
-      );
-      if (this.disposed) {
-        return false;
-      }
-
-      const persistedDoc = sanitizeProgressDocument(rawExisting);
-      const baseRecords: Record<string, EnBlindSegmentRecord> = {
-        ...persistedDoc.records,
-        ...this.state.progressRecords,
-      };
-
-      const existing = baseRecords[segment.id];
-      const alreadyCountedThisSession =
-        this.sessionCountedForSessionEpoch === capturedSessionEpoch;
-      const listenCount = alreadyCountedThisSession
-        ? (existing?.listenCount ?? 1)
-        : (existing?.listenCount ?? 0) + 1;
-
-      const keywordMatched: boolean | null =
-        keywordChoiceIndex === null
-          ? null
-          : segment.keywordCheck !== null
-            ? keywordChoiceIndex === segment.keywordCheck.correctIndex
-            : false;
-
-      const nextRecord: EnBlindSegmentRecord = {
-        segmentId: segment.id,
-        selfRating,
-        keywordChoiceIndex,
-        keywordMatched,
-        completedAt: this.now(),
-        listenCount,
-      };
-
-      const nextRecords: Record<string, EnBlindSegmentRecord> = {
-        ...baseRecords,
-        [segment.id]: nextRecord,
-      };
-
-      const doc: EnBlindProgressDocument = {
-        schemaVersion: 1,
-        records: nextRecords,
-        lastSegmentId: segment.id,
-      };
-
-      // Protocol invariant: blind-listening progress is strictly local (en:blind_progress)
-      // and NEVER enqueued into SyncClient outbox (only ja_kana & en_vocab sync).
-      const writeResult = await this.storage.writeJsonSafe(
-        EN_BLIND_PROGRESS_STORAGE_KEY,
-        doc,
-      );
-      if (this.disposed) {
-        return false;
-      }
-
-      this.progressMutationEpoch += 1;
-
-      const stillSameSession =
-        this.sessionEpoch === capturedSessionEpoch &&
-        this.state.selectedSegmentId === segment.id;
-
-      if (!writeResult.ok) {
-        // R2 honest failure: do NOT add unsaved record into `progressRecords`
-        // and clearly flag `persisted: false` so UI never claims "已记录".
-        this.setState({
-          quotaNotice: `本地存储已达上限，本段记录未能保存（${writeResult.code}），已有本地进度已保留`,
-          ...(stillSameSession
-            ? {
-                lastBlindOutcome: {
-                  segmentId: segment.id,
-                  selfRating,
-                  keywordChoiceIndex,
-                  keywordMatched,
-                  persisted: false,
-                },
-              }
-            : {}),
-        });
-        return false;
-      }
-
-      this.sessionCountedForSessionEpoch = capturedSessionEpoch;
       this.setState({
-        progressRecords: nextRecords,
-        quotaNotice: null,
+        quotaNotice: `本地存储已达上限，本段记录未能保存（${result.code}），已有本地进度已保留`,
         ...(stillSameSession
           ? {
               lastBlindOutcome: {
@@ -951,13 +1170,30 @@ export class EnStore {
                 selfRating,
                 keywordChoiceIndex,
                 keywordMatched,
-                persisted: true,
+                persisted: false,
               },
             }
           : {}),
       });
-      return true;
+      return false;
+    }
+
+    this.setState({
+      progressRecords: result.records,
+      quotaNotice: null,
+      ...(stillSameSession
+        ? {
+            lastBlindOutcome: {
+              segmentId: segment.id,
+              selfRating,
+              keywordChoiceIndex,
+              keywordMatched,
+              persisted: true,
+            },
+          }
+        : {}),
     });
+    return true;
   }
 
   canEnterReveal(): boolean {
@@ -972,8 +1208,6 @@ export class EnStore {
       return false;
     }
     if (segment.keywordCheck === null) {
-      // R5 no-deadlock fallback: remote segment with unavailable breakdown
-      // unlocks Step 2 once post-listening self-rating is completed.
       return true;
     }
     return this.state.currentKeywordChoice !== null;
@@ -988,8 +1222,6 @@ export class EnStore {
       return false;
     }
 
-    // R3: Capture segment + session generation before async persistence so a
-    // mid-flight segment switch cannot push an unanswered segment into reveal_ready.
     const capturedSegmentId = segment.id;
     const capturedSessionEpoch = this.sessionEpoch;
     const capturedRating = this.state.currentSelfRating;
@@ -1024,8 +1256,9 @@ export class EnStore {
   reenterBlindStep(): void {
     const segment = this.getSelectedSegment();
     this.sessionEpoch += 1;
+    this.activeBreakdownLoadToken = 0;
+    this.listenCountClaimedForSessionEpoch = null;
     this.stopOwnedPlayback();
-    this.sessionCountedForSessionEpoch = null;
     this.setState({
       stage: "blind",
       currentTimeSec: 0,
@@ -1063,6 +1296,7 @@ export class EnStore {
       return;
     }
     this.sessionEpoch += 1;
+    this.activeBreakdownLoadToken = 0;
     this.stopOwnedPlayback();
     this.disposed = true;
     for (const unsub of this.unsubs) {

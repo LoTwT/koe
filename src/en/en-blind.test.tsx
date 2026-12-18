@@ -34,6 +34,7 @@ import {
   tokenizeWords,
   validateWaveformBars,
   waveformCacheKey,
+  withEnStorageLock,
   type EnBreakdownFile,
   type EnSeedPackManifest,
   type EnSegmentMeta,
@@ -239,8 +240,13 @@ interface MockAudioPlayerRecord {
 
 function createMockAudioFactory(options: {
   readonly rejectPlay?: boolean;
+  readonly onPlayAttempt?: (
+    callIndex: number,
+    src: string,
+  ) => Promise<void> | void;
 } = {}) {
   const records: MockAudioPlayerRecord[] = [];
+  let totalPlayAttempts = 0;
   const factory = (
     src: string,
     playerOptions?: AudioPlayerOptions | null,
@@ -304,6 +310,10 @@ function createMockAudioFactory(options: {
       on,
       async play() {
         record.playCalls += 1;
+        const attempt = ++totalPlayAttempts;
+        if (options.onPlayAttempt) {
+          await options.onPlayAttempt(attempt, src);
+        }
         if (options.rejectPlay) {
           throw new Error("Simulated offline audio playback error");
         }
@@ -972,14 +982,19 @@ test("Regression R2 & R3: serialized progress writes, generation-guarded hydrate
   storeA.dispose();
   playerA.dispose();
 
-  // --- R2b: Stale hydrate() read must NOT overwrite newer completion made while hydrate() was pending ---
+  // --- R2b: Stale hydrate() (captures old empty progress BEFORE B completes while manifest read is delayed) must NOT overwrite B ---
   const backendB = createMemoryBackend();
-  const gateHydrateRead = createDeferred<void>();
-  let blockedFirstRead = false;
+  const gateHydrateManifest = createDeferred<void>();
+  let progressReadDone = false;
+  let heldManifest = false;
   backendB.beforeGet = async (key) => {
-    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && !blockedFirstRead) {
-      blockedFirstRead = true;
-      await gateHydrateRead.promise;
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && !progressReadDone) {
+      progressReadDone = true;
+      return;
+    }
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST && !heldManifest) {
+      heldManifest = true;
+      await gateHydrateManifest.promise;
     }
   };
   const storageB = createKoeStorage({ backend: backendB });
@@ -987,12 +1002,17 @@ test("Regression R2 & R3: serialized progress writes, generation-guarded hydrate
   const storeB = createEnStore({ storage: storageB, voicePlayer: playerB });
 
   const hydratePromise = storeB.hydrate();
-  // Immediately complete segment B while hydrate() is blocked on the old empty storage read
+  // Yield so `readBlindProgressSerialized` finishes reading the genuinely old empty value `{}`
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(progressReadDone).toBe(true);
+
+  // Now complete segment B while hydrate() still holds stale `{}` waiting on manifest read
   storeB.selectSegment(segB.id, { enterBlind: true });
   await storeB.setSelfRating("understood");
   await storeB.selectKeywordChoice(0);
 
-  gateHydrateRead.resolve();
+  gateHydrateManifest.resolve();
   await hydratePromise;
 
   expect(storeB.getState().progressRecords[segB.id]).toBeDefined();
@@ -1450,8 +1470,15 @@ test("Regression R2 & R4 UI: quota-failure placeholder never claims saved, resiz
 
   await app.press("id:en-rating-partial");
   await app.waitFor("id:en-keyword-check");
-  await app.press("id:en-keyword-opt-0");
+  // R2.2: Select non-matched option 1 under quota failure -> must NOT say "已记录" or "已记"
+  await app.press("id:en-keyword-opt-1");
   await app.waitFor("id:en-quota-notice");
+  await app.waitFor("id:en-keyword-feedback");
+  const blindQuotaText = app.texts().join(" ");
+  expect(blindQuotaText).toContain("这是你的第一直觉");
+  expect(blindQuotaText).toContain("本段记录未能保存");
+  expect(blindQuotaText).not.toContain("已记录");
+  expect(blindQuotaText).not.toContain("已记");
 
   // Enter Step 2 placeholder -> MUST show unsaved status and NEVER claim "已记录"
   await app.press("id:en-enter-reveal-btn");
@@ -1466,4 +1493,444 @@ test("Regression R2 & R4 UI: quota-failure placeholder never claims saved, resiz
   await app.waitFor("id:ja-workspace");
   expect(app.shows("id:en-workspace")).toBe(false);
   expect(app.shows("id:en-sidebar-extra")).toBe(false);
+});
+
+test("Regression R2.1: dispose while write lock is held preserves commit; cross-store delayed write A + new store save B never rolls back A", async () => {
+  const segA = EN_SEED_SCRIPTS[0];
+  const segB = EN_SEED_SCRIPTS[1];
+
+  // Part 1: Hold storage lock -> select keyword choice -> dispose store -> release lock -> record MUST still persist
+  const backend1 = createMemoryBackend();
+  const storage1 = createKoeStorage({ backend: backend1 });
+  const player1 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const store1 = createEnStore({ storage: storage1, voicePlayer: player1 });
+  await store1.hydrate();
+
+  store1.selectSegment(segA.id, { enterBlind: true });
+  await store1.setSelfRating("understood");
+
+  const gateExternalLock = createDeferred<void>();
+  const holder = withEnStorageLock(storage1, () => gateExternalLock.promise);
+
+  const saveWhileLocked = store1.selectKeywordChoice(0);
+  // Dispose store BEFORE lock releases
+  store1.dispose();
+  gateExternalLock.resolve();
+  await Promise.all([holder, saveWhileLocked]);
+
+  const persistedAfterDispose = JSON.parse(
+    backend1.data.get(EN_BLIND_PROGRESS_STORAGE_KEY)!,
+  );
+  expect(persistedAfterDispose.records[segA.id]).toBeDefined();
+  expect(persistedAfterDispose.records[segA.id].keywordChoiceIndex).toBe(0);
+  player1.dispose();
+
+  // Part 2: Old store delays write of A -> new store created & hydrates -> release A -> new store saves B -> BOTH A and B remain
+  const backend2 = createMemoryBackend();
+  const gateWriteA = createDeferred<void>();
+  let heldWriteA = false;
+  backend2.beforeSet = async (key) => {
+    if (key === EN_BLIND_PROGRESS_STORAGE_KEY && !heldWriteA) {
+      heldWriteA = true;
+      await gateWriteA.promise;
+    }
+  };
+  const storage2 = createKoeStorage({ backend: backend2 });
+  const player2 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+
+  const oldStore = createEnStore({ storage: storage2, voicePlayer: player2 });
+  await oldStore.hydrate();
+  oldStore.selectSegment(segA.id, { enterBlind: true });
+  await oldStore.setSelfRating("understood");
+  const oldWriteA = oldStore.selectKeywordChoice(0);
+  oldStore.dispose();
+
+  // New store starts hydrating while old store's write of A is still pending under the lock
+  const newStore = createEnStore({ storage: storage2, voicePlayer: player2 });
+  const newHydrate = newStore.hydrate();
+
+  gateWriteA.resolve();
+  await Promise.all([oldWriteA, newHydrate]);
+
+  // New store waited on the lock and observed A
+  expect(newStore.getState().progressRecords[segA.id]).toBeDefined();
+  expect(newStore.getCompletedCount()).toBe(1);
+
+  // Saving B on new store preserves both A and B (never rolls back A to 0)
+  newStore.selectSegment(segB.id, { enterBlind: true });
+  await newStore.setSelfRating("partial");
+  await newStore.selectKeywordChoice(0);
+
+  const finalDoc = JSON.parse(
+    backend2.data.get(EN_BLIND_PROGRESS_STORAGE_KEY)!,
+  );
+  expect(Object.keys(finalDoc.records).sort()).toEqual([segA.id, segB.id].sort());
+  expect(newStore.getCompletedCount()).toBe(2);
+  newStore.dispose();
+  player2.dispose();
+});
+
+test("Regression R4.1 & R4.2: overlapping same-URL play() never kills newer session; EN 0.85x never leaks to JA playback", async () => {
+  const manifest = buildValidManifest(2);
+  const seg0 = EN_SEED_SCRIPTS[0];
+
+  // --- R4.1: Overlapping play() on the same URL ---
+  const gateFirstPlay = createDeferred<void>();
+  const mockAudioOverlap = createMockAudioFactory({
+    onPlayAttempt: async (attempt) => {
+      if (attempt === 1) {
+        await gateFirstPlay.promise;
+      }
+    },
+  });
+  const backend1 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+  });
+  const storage1 = createKoeStorage({ backend: backend1 });
+  const player1 = createVoicePlayer({ createPlayer: mockAudioOverlap.factory });
+  const store1 = createEnStore({ storage: storage1, voicePlayer: player1 });
+  await store1.hydrate();
+
+  store1.selectSegment(seg0.id, { enterBlind: true });
+  const firstPlayPromise = store1.togglePlayPause();
+  expect(mockAudioOverlap.records).toHaveLength(1);
+
+  // Reselect same segment and start a second play() before first play() resolves
+  store1.selectSegment(seg0.id, { enterBlind: true });
+  await store1.togglePlayPause();
+  expect(mockAudioOverlap.records).toHaveLength(2);
+  expect(player1.state).toBe("playing");
+
+  // Resolve superseded first play() -> MUST NOT stop the active second play() session!
+  gateFirstPlay.resolve();
+  await firstPlayPromise;
+
+  expect(player1.state).toBe("playing");
+  expect(store1.getState().playbackState).toBe("playing");
+  expect(mockAudioOverlap.records[1].disposed).toBe(false);
+  store1.dispose();
+  player1.dispose();
+
+  // --- R4.2: EN 0.85x never leaks into shared VoicePlayer for subsequent JA playback ---
+  const mockAudioRate = createMockAudioFactory();
+  const backend2 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+  });
+  const storage2 = createKoeStorage({ backend: backend2 });
+  const sharedPlayer = createVoicePlayer({ createPlayer: mockAudioRate.factory });
+
+  // Case A: Toggle 0.85x while EN is idle -> shared VoicePlayer stays 1.0x
+  const storeIdle = createEnStore({ storage: storage2, voicePlayer: sharedPlayer });
+  await storeIdle.hydrate();
+  storeIdle.selectSegment(seg0.id, { enterBlind: true });
+  storeIdle.setPlaybackRate(0.85);
+  expect(storeIdle.getState().playbackRate).toBe(0.85);
+  expect(sharedPlayer.rate).toBe(1.0);
+  storeIdle.dispose();
+
+  await sharedPlayer.play("asset:/ja/a.m4a");
+  expect(sharedPlayer.rate).toBe(1.0);
+  expect(mockAudioRate.records.at(-1)?.options?.rate).toBe(1.0);
+  sharedPlayer.stop();
+
+  // Case B: Play EN -> toggle live to 0.85x -> dispose EN -> shared player resets to 1.0x for JA
+  const storeActive = createEnStore({ storage: storage2, voicePlayer: sharedPlayer });
+  await storeActive.hydrate();
+  storeActive.selectSegment(seg0.id, { enterBlind: true });
+  await storeActive.togglePlayPause();
+  storeActive.setPlaybackRate(0.85);
+  expect(sharedPlayer.rate).toBe(0.85);
+  storeActive.dispose();
+  expect(sharedPlayer.state).toBe("idle");
+  expect(sharedPlayer.rate).toBe(1.0);
+
+  await sharedPlayer.play("asset:/ja/a.m4a");
+  expect(sharedPlayer.rate).toBe(1.0);
+  expect(mockAudioRate.records.at(-1)?.options?.rate).toBe(1.0);
+
+  // Case C: JA takes over shared player while EN is alive -> EN setPlaybackRate / dispose MUST NOT disturb JA
+  const storeBg = createEnStore({ storage: storage2, voicePlayer: sharedPlayer });
+  await storeBg.hydrate();
+  storeBg.selectSegment(seg0.id, { enterBlind: true });
+  await storeBg.togglePlayPause();
+  storeBg.setPlaybackRate(0.85);
+
+  // JA takes over with its own playback
+  await sharedPlayer.play("asset:/ja/i.m4a", { rate: 1.0 });
+  expect(sharedPlayer.src).toBe("asset:/ja/i.m4a");
+  expect(sharedPlayer.rate).toBe(1.0);
+
+  storeBg.setPlaybackRate(0.85);
+  storeBg.dispose();
+  expect(sharedPlayer.state).toBe("playing");
+  expect(sharedPlayer.src).toBe("asset:/ja/i.m4a");
+  expect(sharedPlayer.rate).toBe(1.0);
+  sharedPlayer.dispose();
+});
+
+test("Regression R3/R5/R7: unified applyCatalog resets stale answers on segment replacement, clears stuck breakdown loading, and rejects stale v1 breakdown on v2 upgrade", async () => {
+  const newId = "en-99-edge-streaming";
+  const remoteManifestV1 = buildRemoteNewSegmentManifest(newId);
+
+  // --- Case 1: Cold-start delayed manifest replaces built-in A with remote-only B ---
+  const gateManifestRead = createDeferred<void>();
+  let heldManifest = false;
+  const backend1 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifestV1),
+  });
+  backend1.beforeGet = async (key) => {
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST && !heldManifest) {
+      heldManifest = true;
+      await gateManifestRead.promise;
+    }
+  };
+  const storage1 = createKoeStorage({ backend: backend1 });
+  const player1 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const store1 = createEnStore({
+    storage: storage1,
+    voicePlayer: player1,
+    networkClient: createNetworkClient({ isOnline: () => false }),
+  });
+
+  const hydrate1 = store1.hydrate();
+  // Before manifest finishes loading, answer built-in segment A
+  store1.selectSegment(EN_SEED_SCRIPTS[0].id, { enterBlind: true });
+  await store1.setSelfRating("understood");
+  await store1.selectKeywordChoice(0);
+  expect(store1.canEnterReveal()).toBe(true);
+
+  gateManifestRead.resolve();
+  await hydrate1;
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Remote segment B MUST NOT inherit A's rating/keywordChoice or unlock reveal
+  expect(store1.getState().selectedSegmentId).toBe(newId);
+  expect(store1.getState().currentSelfRating).toBeNull();
+  expect(store1.getState().currentKeywordChoice).toBeNull();
+  expect(store1.canEnterReveal()).toBe(false);
+  expect(await store1.enterRevealStep()).toBe(false);
+  store1.dispose();
+  player1.dispose();
+
+  // --- Case 2: Breakdown loading on remote A replaced by catalog without A must not stick loadingKeywordCheck ---
+  const gateBreakdownA = createDeferred<void>();
+  const builtinOnlyManifest = buildValidManifest(1, {
+    version: "2.0.0",
+    hashPrefix: "m2hash",
+  });
+  const net2 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.endsWith("newseg01/breakdown.json")) {
+        await gateBreakdownA.promise;
+        return new Response(JSON.stringify(buildRemoteNewSegmentBreakdown(newId)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(builtinOnlyManifest), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backend2 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifestV1),
+  });
+  const storage2 = createKoeStorage({ backend: backend2 });
+  const player2 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const store2 = createEnStore({
+    storage: storage2,
+    voicePlayer: player2,
+    networkClient: net2,
+  });
+
+  await store2.hydrate();
+  store2.selectSegment(newId, { enterBlind: true });
+  expect(store2.getState().loadingKeywordCheck).toBe(true);
+
+  await store2.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  expect(store2.getState().selectedSegmentId).toBe(EN_SEED_SCRIPTS[0].id);
+  expect(store2.getState().loadingKeywordCheck).toBe(false);
+
+  gateBreakdownA.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  expect(store2.getState().loadingKeywordCheck).toBe(false);
+  expect(store2.getState().segments[0].keywordCheck?.questionZh).toBe(
+    EN_SEED_SCRIPTS[0].keywordCheck.questionZh,
+  );
+  store2.dispose();
+  player2.dispose();
+
+  // --- Case 3: Same segment upgrades v1 -> v2 with rotated breakdownPath; delayed v1 response MUST NOT pollute v2 ---
+  const gateV1Breakdown = createDeferred<void>();
+  const v1Breakdown: EnBreakdownFile = {
+    ...buildRemoteNewSegmentBreakdown(newId),
+    keywordCheck: {
+      questionZh: "V1 旧版本问题（绝不能注入 V2）",
+      options: ["V1 选项 A", "V1 选项 B", "V1 选项 C"],
+      correctIndex: 0,
+    },
+  };
+  const v2Breakdown: EnBreakdownFile = {
+    ...buildRemoteNewSegmentBreakdown(newId),
+    keywordCheck: {
+      questionZh: "V2 新版本问题",
+      options: ["V2 选项 A", "V2 选项 B", "V2 选项 C"],
+      correctIndex: 1,
+    },
+  };
+  const remoteManifestV2: EnSeedPackManifest = {
+    ...remoteManifestV1,
+    version: "2.0.0",
+    segments: [
+      {
+        ...remoteManifestV1.segments[0],
+        audioPath: "en/newseg02/audio.m4a",
+        breakdownPath: "en/newseg02/breakdown.json",
+        waveformPath: "en/newseg02/waveform.json",
+        timingsPath: "en/newseg02/word_timings.json",
+      },
+    ],
+  };
+
+  const net3 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.endsWith("newseg01/breakdown.json")) {
+        await gateV1Breakdown.promise;
+        return new Response(JSON.stringify(v1Breakdown), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (input.endsWith("newseg02/breakdown.json")) {
+        return new Response(JSON.stringify(v2Breakdown), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(remoteManifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const backend3 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(remoteManifestV1),
+  });
+  const storage3 = createKoeStorage({ backend: backend3 });
+  const player3 = createVoicePlayer({ createPlayer: createMockAudioFactory().factory });
+  const store3 = createEnStore({
+    storage: storage3,
+    voicePlayer: player3,
+    networkClient: net3,
+  });
+
+  await store3.hydrate();
+  store3.selectSegment(newId, { enterBlind: true });
+  expect(store3.getState().loadingKeywordCheck).toBe(true);
+
+  // Upgrade same segment from v1 -> v2 while v1 breakdown fetch is still pending
+  await store3.syncSeedPackFromCdn("en/packs/2.0.0/manifest.json");
+  await new Promise((r) => setTimeout(r, 15));
+  expect(store3.getState().manifestVersion).toBe("2.0.0");
+  expect(store3.getState().segments[0].keywordCheck?.questionZh).toBe(
+    "V2 新版本问题",
+  );
+
+  // Now delayed v1 breakdown resolves -> MUST be discarded, leaving v2 intact
+  gateV1Breakdown.resolve();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(store3.getState().segments[0].keywordCheck?.questionZh).toBe(
+    "V2 新版本问题",
+  );
+  expect(store3.getState().loadingKeywordCheck).toBe(false);
+  store3.dispose();
+  player3.dispose();
+});
+
+test("Regression R8: corrupt cache compare-and-delete never deletes concurrently written valid manifest or waveform", async () => {
+  const validManifest = buildValidManifest(1);
+  const seg0 = EN_SEED_SCRIPTS[0];
+
+  // Part A: Direct `Promise.all([saveManifest(valid), readCachedManifest()])` against corrupt initial cache
+  const backendM = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: "{corrupt-json",
+  });
+  const storageM = createKoeStorage({ backend: backendM });
+  const loaderM = createEnSeedLoader({ storage: storageM });
+
+  const [saveRes, readRes] = await Promise.all([
+    loaderM.saveManifest(validManifest),
+    loaderM.readCachedManifest(),
+  ]);
+  expect(saveRes.ok).toBe(true);
+  const storedRaw = backendM.data.get(EN_SEED_STORAGE_KEYS.MANIFEST);
+  expect(storedRaw).toBeDefined();
+  expect(JSON.parse(storedRaw!)).toEqual(validManifest);
+  expect(
+    readRes.manifest === null ||
+      readRes.manifest.version === validManifest.version,
+  ).toBe(true);
+
+  // Part B: Deterministic worst-case interleaving (read observes "{corrupt-json" first ->
+  // saveManifest acquires lock & writes valid -> compare-and-delete runs after save & sees new value -> MUST NOT delete)
+  const backendM2 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: "{corrupt-json",
+  });
+  const storageM2 = createKoeStorage({ backend: backendM2 });
+  const loaderM2 = createEnSeedLoader({ storage: storageM2 });
+
+  const holdLock = createDeferred<void>();
+  const lockHolder = withEnStorageLock(storageM2, () => holdLock.promise);
+  // readCachedManifest reads "{corrupt-json" immediately, then queues on lock for compare-and-delete
+  const staleReadPromise = loaderM2.readCachedManifest();
+  await Promise.resolve();
+  // Overwrite raw key directly before releasing lock to simulate concurrent save landing first
+  backendM2.data.set(
+    EN_SEED_STORAGE_KEYS.MANIFEST,
+    JSON.stringify(validManifest),
+  );
+  holdLock.resolve();
+  await Promise.all([lockHolder, staleReadPromise]);
+
+  expect(backendM2.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(true);
+  expect(JSON.parse(backendM2.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!)).toEqual(
+    validManifest,
+  );
+
+  // Part C: Same compare-and-delete guarantee for waveform cache
+  const backendW = createMemoryBackend({
+    [waveformCacheKey(seg0.id)]: "{corrupt-waveform",
+  });
+  const storageW = createKoeStorage({ backend: backendW });
+  const loaderW = createEnSeedLoader({ storage: storageW });
+  const validWf = {
+    segmentId: seg0.id,
+    barCount: 24,
+    bars: Array.from({ length: 24 }, () => 0.5),
+    audioDurationMs: 27000,
+  };
+  const wfIdentity = {
+    assetPath: validManifest.segments[0].waveformPath!,
+    manifestVersion: validManifest.version,
+  };
+
+  const [wfSaveRes] = await Promise.all([
+    loaderW.saveCachedWaveform(validWf, wfIdentity),
+    loaderW.readCachedWaveform(seg0.id, {
+      expectedAssetPath: wfIdentity.assetPath,
+      expectedManifestVersion: wfIdentity.manifestVersion,
+    }),
+  ]);
+  expect(wfSaveRes.ok).toBe(true);
+  expect(backendW.data.has(waveformCacheKey(seg0.id))).toBe(true);
+  expect(
+    await loaderW.readCachedWaveform(seg0.id, {
+      expectedAssetPath: wfIdentity.assetPath,
+      expectedManifestVersion: wfIdentity.manifestVersion,
+    }),
+  ).toEqual(validWf);
 });
