@@ -135,6 +135,187 @@ export function isSameOrAncestorPath(candidate, descendant) {
 }
 
 /**
+ * Check that a manifest/artifact path is a strict canonical relative POSIX path:
+ * - non-empty string with no surrounding whitespace, NUL bytes, or backslashes
+ * - no leading/trailing '/' and no repeated '//'
+ * - no '.' or '..' segments
+ *
+ * @param {unknown} rawPath
+ * @returns {boolean}
+ */
+export function isCanonicalRelativePosixPath(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return false;
+  }
+  if (rawPath.trim() !== rawPath) {
+    return false;
+  }
+  if (
+    rawPath.includes("\0") ||
+    rawPath.includes("\\") ||
+    rawPath.startsWith("/") ||
+    rawPath.endsWith("/") ||
+    rawPath.includes("//")
+  ) {
+    return false;
+  }
+  const segments = rawPath.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Walk a canonical relative POSIX path under `rootDir` segment-by-segment using
+ * `lstatSync` (never following symlinks), rejecting any symlink on the root,
+ * any intermediate directory, or the final target, and verifying `realpathSync`
+ * stays strictly inside `realpathSync(rootDir)`.
+ *
+ * @param {string} rootDir
+ * @param {string} relPosixPath
+ * @param {typeof fs} [fsOps]
+ * @returns {{
+ *   ok: true;
+ *   fullPath: string;
+ *   realPath: string;
+ *   realRoot: string;
+ *   stat: fs.Stats;
+ * } | {
+ *   ok: false;
+ *   code: string;
+ *   reason: string;
+ * }}
+ */
+export function resolveContainedNoSymlinkPath(
+  rootDir,
+  relPosixPath,
+  fsOps = fs,
+) {
+  if (!isCanonicalRelativePosixPath(relPosixPath)) {
+    return {
+      ok: false,
+      code: "INVALID_PATH",
+      reason: `Path must be a canonical relative POSIX path (got ${JSON.stringify(relPosixPath)})`,
+    };
+  }
+
+  const resolvedRoot = path.resolve(rootDir);
+  let rootStat;
+  try {
+    rootStat = fsOps.lstatSync(resolvedRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      code: err?.code === "ENOENT" ? "ROOT_MISSING" : "ROOT_ERROR",
+      reason: `Release root directory unavailable (${resolvedRoot}): ${err?.message ?? err}`,
+    };
+  }
+  if (rootStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      code: "ROOT_SYMLINK",
+      reason: `Release root directory must not be a symlink: ${resolvedRoot}`,
+    };
+  }
+  if (!rootStat.isDirectory()) {
+    return {
+      ok: false,
+      code: "ROOT_NOT_DIR",
+      reason: `Release root path is not a directory: ${resolvedRoot}`,
+    };
+  }
+
+  let realRoot;
+  try {
+    realRoot = fsOps.realpathSync(resolvedRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "ROOT_REALPATH_ERROR",
+      reason: `Failed to resolve realpath of release root ${resolvedRoot}: ${err?.message ?? err}`,
+    };
+  }
+
+  const segments = relPosixPath.split("/");
+  let cursor = resolvedRoot;
+  let finalStat = null;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]);
+    const isLast = i === segments.length - 1;
+    let segStat;
+    try {
+      segStat = fsOps.lstatSync(cursor);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return {
+          ok: false,
+          code: "MISSING",
+          reason: `Path does not exist: ${relPosixPath}`,
+        };
+      }
+      return {
+        ok: false,
+        code: "STAT_ERROR",
+        reason: `Failed to inspect ${relPosixPath}: ${err?.message ?? err}`,
+      };
+    }
+
+    if (segStat.isSymbolicLink()) {
+      const partialRel = segments.slice(0, i + 1).join("/");
+      return {
+        ok: false,
+        code: isLast ? "TARGET_SYMLINK" : "INTERMEDIATE_SYMLINK",
+        reason: `Path component "${partialRel}" must not be a symlink`,
+      };
+    }
+
+    if (!isLast && !segStat.isDirectory()) {
+      const partialRel = segments.slice(0, i + 1).join("/");
+      return {
+        ok: false,
+        code: "INTERMEDIATE_NOT_DIR",
+        reason: `Intermediate path component "${partialRel}" is not a directory`,
+      };
+    }
+
+    if (isLast) {
+      finalStat = segStat;
+    }
+  }
+
+  let realTarget;
+  try {
+    realTarget = fsOps.realpathSync(cursor);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "TARGET_REALPATH_ERROR",
+      reason: `Failed to resolve realpath of ${relPosixPath}: ${err?.message ?? err}`,
+    };
+  }
+
+  if (!isSameOrAncestorPath(realRoot, realTarget) || realTarget === realRoot) {
+    return {
+      ok: false,
+      code: "ESCAPES_ROOT",
+      reason: `Resolved path for "${relPosixPath}" escapes release root (${realRoot})`,
+    };
+  }
+
+  return {
+    ok: true,
+    fullPath: cursor,
+    realPath: realTarget,
+    realRoot,
+    stat: finalStat,
+  };
+}
+
+/**
  * Strictly validate `--out` (rejecting empty values, flag-like values such as
  * `--out=--help`, `/`, `.`, `..`, user home directory, or repository root/ancestors).
  *
@@ -309,9 +490,9 @@ export function createManagedMarkerContent({ scope, appId, version, build }) {
   )}\n`;
 }
 
-export function computeFileSha256(filePath) {
+export function computeFileSha256(filePath, fsOps = fs) {
   const hash = crypto.createHash("sha256");
-  const buf = fs.readFileSync(filePath);
+  const buf = fsOps.readFileSync(filePath);
   hash.update(buf);
   return {
     sizeBytes: buf.length,
@@ -323,19 +504,56 @@ export function computeFileSha256(filePath) {
  * Compute deterministic size and SHA-256 digest for a file or directory artifact.
  * - For files: direct file byte SHA-256 (matching `shasum -a 256`).
  * - For directories: lexicographically sorted tree hash covering relative paths,
- *   file executable bits, file sizes, file SHA-256 hashes, symlink targets, and
- *   subdirectory entries without following symlinks.
+ *   file executable bits, file sizes, file SHA-256 hashes, internal symlink targets,
+ *   and subdirectory entries without following symlinks.
+ * - Rejects any symlink at `artifactPath` itself, any symlink escaping the
+ *   artifact root (or optional `options.rootDir`), and any path escaping `rootDir`.
  *
  * @param {string} artifactPath
+ * @param {{ rootDir?: string; fsOps?: typeof fs }} [options]
  * @returns {{ kind: "file" | "directory"; sizeBytes: number; fileCount: number; sha256: string }}
  */
-export function computeArtifactDigest(artifactPath) {
-  const stat = fs.lstatSync(artifactPath);
+export function computeArtifactDigest(artifactPath, options = {}) {
+  const fsOps = options.fsOps ?? fs;
+  const resolvedArtifact = path.resolve(artifactPath);
+  const stat = fsOps.lstatSync(resolvedArtifact);
   if (stat.isSymbolicLink()) {
     throw new Error(`Artifact path must not be a symlink: ${artifactPath}`);
   }
+
+  let realBoundaryRoot = null;
+  if (options.rootDir) {
+    const resolvedRoot = path.resolve(options.rootDir);
+    const rootStat = fsOps.lstatSync(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(
+        `Artifact root directory must be a non-symlink directory: ${options.rootDir}`,
+      );
+    }
+    realBoundaryRoot = fsOps.realpathSync(resolvedRoot);
+    const relFromRoot = path.relative(resolvedRoot, resolvedArtifact);
+    if (
+      relFromRoot === "" ||
+      relFromRoot.startsWith("..") ||
+      path.isAbsolute(relFromRoot)
+    ) {
+      throw new Error(
+        `Artifact path escapes root directory: ${artifactPath}`,
+      );
+    }
+    const relPosix = relFromRoot.split(path.sep).join("/");
+    const containment = resolveContainedNoSymlinkPath(
+      resolvedRoot,
+      relPosix,
+      fsOps,
+    );
+    if (!containment.ok) {
+      throw new Error(containment.reason);
+    }
+  }
+
   if (stat.isFile()) {
-    const { sizeBytes, sha256 } = computeFileSha256(artifactPath);
+    const { sizeBytes, sha256 } = computeFileSha256(resolvedArtifact, fsOps);
     return {
       kind: "file",
       sizeBytes,
@@ -349,24 +567,64 @@ export function computeArtifactDigest(artifactPath) {
     );
   }
 
+  const realArtifactRoot = fsOps.realpathSync(resolvedArtifact);
   const treeHash = crypto.createHash("sha256");
   let totalBytes = 0;
   let fileCount = 0;
 
+  function assertInternalSymlinkContained(linkFullPath, linkTarget, relPosix) {
+    if (path.isAbsolute(linkTarget)) {
+      throw new Error(
+        `Symlink inside artifact must not use absolute target (${relPosix} -> ${linkTarget})`,
+      );
+    }
+    const lexicalDest = path.resolve(path.dirname(linkFullPath), linkTarget);
+    if (!isSameOrAncestorPath(realArtifactRoot, lexicalDest)) {
+      throw new Error(
+        `Symlink inside artifact escapes artifact root (${relPosix} -> ${linkTarget})`,
+      );
+    }
+    if (realBoundaryRoot && !isSameOrAncestorPath(realBoundaryRoot, lexicalDest)) {
+      throw new Error(
+        `Symlink inside artifact escapes release root (${relPosix} -> ${linkTarget})`,
+      );
+    }
+    try {
+      const realDest = fsOps.realpathSync(linkFullPath);
+      if (!isSameOrAncestorPath(realArtifactRoot, realDest)) {
+        throw new Error(
+          `Symlink inside artifact resolves outside artifact root (${relPosix} -> ${linkTarget})`,
+        );
+      }
+      if (realBoundaryRoot && !isSameOrAncestorPath(realBoundaryRoot, realDest)) {
+        throw new Error(
+          `Symlink inside artifact resolves outside release root (${relPosix} -> ${linkTarget})`,
+        );
+      }
+    } catch (err) {
+      if (err && err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
   function walk(dir, relPrefix) {
-    const names = fs.readdirSync(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const names = fsOps
+      .readdirSync(dir)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const name of names) {
       const full = path.join(dir, name);
       const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
-      const entryStat = fs.lstatSync(full);
+      const entryStat = fsOps.lstatSync(full);
       if (entryStat.isSymbolicLink()) {
-        const linkTarget = fs.readlinkSync(full);
+        const linkTarget = fsOps.readlinkSync(full);
+        assertInternalSymlinkContained(full, linkTarget, relPosix);
         treeHash.update(`L\0${relPosix}\0${linkTarget}\n`);
       } else if (entryStat.isDirectory()) {
         treeHash.update(`D\0${relPosix}\n`);
         walk(full, relPosix);
       } else if (entryStat.isFile()) {
-        const { sizeBytes, sha256 } = computeFileSha256(full);
+        const { sizeBytes, sha256 } = computeFileSha256(full, fsOps);
         const execFlag = (entryStat.mode & 0o111) !== 0 ? "x" : "-";
         treeHash.update(`F\0${relPosix}\0${execFlag}\0${sizeBytes}\0${sha256}\n`);
         totalBytes += sizeBytes;
@@ -377,7 +635,7 @@ export function computeArtifactDigest(artifactPath) {
     }
   }
 
-  walk(artifactPath, "");
+  walk(realArtifactRoot, "");
   return {
     kind: "directory",
     sizeBytes: totalBytes,

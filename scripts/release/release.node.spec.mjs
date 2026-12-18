@@ -785,7 +785,9 @@ describe("verify-release.mjs positive and negative verification suite", () => {
         nshConfig: NSH_CONFIG,
       });
       assert.equal(resTrav.ok, false);
-      assert.ok(resTrav.errors.some((e) => e.includes("escapes release directory")));
+      assert.ok(
+        resTrav.errors.some((e) => e.includes("canonical relative POSIX path")),
+      );
 
       // 3. Restore valid manifest, then tamper a file inside macos/koe.app -> detected!
       fs.writeFileSync(manifestPath, JSON.stringify(original, null, 2), "utf8");
@@ -841,18 +843,506 @@ describe("verify-release.mjs positive and negative verification suite", () => {
     assert.notEqual(cliRes.status, 0);
     assert.match(cliRes.stderr, /does not exist/);
 
-    // Verify computeArtifactDigest is deterministic across repeated calls.
-    const tmpDir = makeTempDir("koe-rel-digest-");
+      // Verify computeArtifactDigest is deterministic across repeated calls.
+      const tmpDir = makeTempDir("koe-rel-digest-");
+      try {
+        fs.writeFileSync(path.join(tmpDir, "b.txt"), "hello", "utf8");
+        fs.writeFileSync(path.join(tmpDir, "a.txt"), "world", "utf8");
+        const d1 = computeArtifactDigest(tmpDir);
+        const d2 = computeArtifactDigest(tmpDir);
+        assert.deepEqual(d1, d2);
+        assert.equal(d1.sizeBytes, 10);
+        assert.equal(d1.fileCount, 2);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+});
+
+describe("Round 1 Review Regressions (R1-R5)", () => {
+  it("R1 regression: rejects intermediate directory symlinks (web/ and android/) escaping release root and internal escaping symlinks", () => {
+    const sandbox = makeTempDir("koe-rel-r1-");
     try {
-      fs.writeFileSync(path.join(tmpDir, "b.txt"), "hello", "utf8");
-      fs.writeFileSync(path.join(tmpDir, "a.txt"), "world", "utf8");
-      const d1 = computeArtifactDigest(tmpDir);
-      const d2 = computeArtifactDigest(tmpDir);
-      assert.deepEqual(d1, d2);
-      assert.equal(d1.sizeBytes, 10);
-      assert.equal(d1.fileCount, 2);
+      const outDir = path.join(sandbox, "release");
+      const externalDir = path.join(sandbox, "outside");
+      fs.mkdirSync(externalDir, { recursive: true });
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // 1. Move web/ outside release root and replace with a symlink pointing outside.
+      const movedWeb = path.join(externalDir, "web");
+      fs.renameSync(path.join(outDir, "web"), movedWeb);
+      fs.symlinkSync(movedWeb, path.join(outDir, "web"));
+
+      const resWebSym = verifyRelease(outDir, {
+        target: "all",
+        execCmd: createMockExecCmd(),
+        aapt2Bin: "/mock/aapt2",
+      });
+      assert.equal(resWebSym.ok, false);
+      assert.equal(resWebSym.summary.manifestVerified, false);
+      assert.ok(
+        resWebSym.errors.some(
+          (e) => e.includes("[web]") && e.includes("symlink"),
+        ),
+        `Expected [web] intermediate symlink error, got: ${resWebSym.errors.join("; ")}`,
+      );
+      assert.ok(
+        resWebSym.errors.some(
+          (e) => e.includes("[manifest]") && e.includes("INTERMEDIATE_SYMLINK"),
+        ),
+        `Expected [manifest] INTERMEDIATE_SYMLINK error, got: ${resWebSym.errors.join("; ")}`,
+      );
+
+      // Restore web/, then move android/ outside and replace with a symlink pointing outside.
+      fs.unlinkSync(path.join(outDir, "web"));
+      fs.renameSync(movedWeb, path.join(outDir, "web"));
+
+      const movedAndroid = path.join(externalDir, "android");
+      fs.renameSync(path.join(outDir, "android"), movedAndroid);
+      fs.symlinkSync(movedAndroid, path.join(outDir, "android"));
+
+      let aapt2Invoked = false;
+      const trackingExec = (cmd, args) => {
+        if (cmd.endsWith("aapt2")) {
+          aapt2Invoked = true;
+        }
+        return createMockExecCmd()(cmd, args);
+      };
+
+      const resAndroidSym = verifyRelease(outDir, {
+        target: "all",
+        execCmd: trackingExec,
+        aapt2Bin: "/mock/aapt2",
+      });
+      assert.equal(resAndroidSym.ok, false);
+      assert.equal(
+        aapt2Invoked,
+        false,
+        "aapt2 must not be invoked when intermediate android/ directory is a symlink",
+      );
+      assert.ok(
+        resAndroidSym.errors.some(
+          (e) => e.includes("[android]") && e.includes("symlink"),
+        ),
+      );
+      assert.ok(
+        resAndroidSym.errors.some(
+          (e) => e.includes("[manifest]") && e.includes("INTERMEDIATE_SYMLINK"),
+        ),
+      );
+
+      // Incremental build of macos must also reject external symlink on untouched android/.
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "macos",
+            outDir,
+            runNsh,
+            buildWebFn,
+            quiet: true,
+          }),
+        /symlink/i,
+      );
+
+      // Restore android/, then place an escaping symlink inside web/koe/ -> rejected by digest.
+      fs.unlinkSync(path.join(outDir, "android"));
+      fs.renameSync(movedAndroid, path.join(outDir, "android"));
+      const outsideSecret = path.join(externalDir, "secret.txt");
+      fs.writeFileSync(outsideSecret, "secret", "utf8");
+      fs.symlinkSync(
+        path.relative(path.join(outDir, "web", "koe"), outsideSecret),
+        path.join(outDir, "web", "koe", "escape.txt"),
+      );
+      assert.throws(
+        () =>
+          computeArtifactDigest(path.join(outDir, "web", "koe"), {
+            rootDir: outDir,
+          }),
+        /escapes artifact root/i,
+      );
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("R2 regression: single-target incremental build refuses to bless tampered untouched artifacts and preserves original dir/manifest", () => {
+    const sandbox = makeTempDir("koe-rel-r2-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      // 1. Initial full build succeeds.
+      buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+      const originalManifestText = fs.readFileSync(manifestPath, "utf8");
+      const originalManifest = JSON.parse(originalManifestText);
+      const webIndexPath = path.join(outDir, "web", "koe", "index.html");
+      const originalWebHtml = fs.readFileSync(webIndexPath, "utf8");
+
+      // 2. Clean single-target rebuild (untampered) succeeds and preserves original macos/android entries verbatim.
+      const cleanInc = buildRelease({
+        target: "web",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+      assert.deepEqual(
+        cleanInc.manifest.artifacts.macos,
+        originalManifest.artifacts.macos,
+      );
+      assert.deepEqual(
+        cleanInc.manifest.artifacts.android,
+        originalManifest.artifacts.android,
+      );
+      assert.equal(
+        verifyRelease(outDir, {
+          target: "all",
+          execCmd: createMockExecCmd(),
+          aapt2Bin: "/mock/aapt2",
+        }).ok,
+        true,
+      );
+
+      // 3. Tamper android/koe.apk, then attempt `--target web` incremental build -> MUST fail!
+      const manifestBeforeTamper = fs.readFileSync(manifestPath, "utf8");
+      fs.appendFileSync(path.join(outDir, "android", "koe.apk"), "TAMPERED");
+
+      let webBuilderCalled = false;
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "web",
+            outDir,
+            runNsh,
+            buildWebFn: (opts) => {
+              webBuilderCalled = true;
+              return buildWebFn(opts);
+            },
+            quiet: true,
+          }),
+        /untouched target "android".*no longer matches release-manifest\.json/i,
+      );
+
+      // Fast-fail prevented web rebuild, and original manifest + web dir stayed untouched.
+      assert.equal(webBuilderCalled, false);
+      assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestBeforeTamper);
+      assert.equal(fs.readFileSync(webIndexPath, "utf8"), originalWebHtml);
+
+      // Verifier still catches the tampered APK.
+      const verifyAfter = verifyRelease(outDir, {
+        target: "all",
+        execCmd: createMockExecCmd(),
+        aapt2Bin: "/mock/aapt2",
+      });
+      assert.equal(verifyAfter.ok, false);
+      assert.ok(
+        verifyAfter.errors.some((e) => e.includes("artifacts.android.sha256")),
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("R3 regression: multi-target publish rolls back ALL targets + manifest on 2nd-target EACCES and on manifest write failure", () => {
+    const sandbox = makeTempDir("koe-rel-r3-");
+    try {
+      const outDir = path.join(sandbox, "release");
+
+      const makeVersionedDeps = (tag) => ({
+        runNsh: (args) => {
+          const rawOut = args[args.indexOf("--out") + 1];
+          const target = args[args.indexOf("--target") + 1];
+          if (target === "macos") {
+            const appPath = path.join(rawOut, `${NSH_CONFIG.name}.app`);
+            createFakeMacosApp(appPath);
+            fs.writeFileSync(
+              path.join(appPath, "Contents", "Resources-tag.txt"),
+              `macos-${tag}`,
+              "utf8",
+            );
+          } else if (target === "android") {
+            fs.writeFileSync(
+              path.join(rawOut, `${NSH_CONFIG.name}.apk`),
+              Buffer.from(`PK\x03\x04apk-${tag}`),
+            );
+          }
+        },
+        buildWebFn: ({ outDir: webOut }) => {
+          const siteDir = path.join(webOut, NSH_CONFIG.name);
+          createMinimalValidWebSite(siteDir);
+          fs.writeFileSync(
+            path.join(siteDir, "nsh-prefetch.0123456789.js"),
+            `export const tag = "${tag}";\n`,
+            "utf8",
+          );
+          return { outDir: webOut, siteDir, hostModule: "./host.0123456789.js" };
+        },
+      });
+
+      // Build v1 baseline.
+      buildRelease({
+        target: "all",
+        outDir,
+        ...makeVersionedDeps("v1"),
+        quiet: true,
+      });
+
+      const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+      const markerPath = path.join(outDir, MANAGED_RELEASE_MARKER_FILE);
+      const macTagPath = path.join(
+        outDir,
+        "macos",
+        "koe.app",
+        "Contents",
+        "Resources-tag.txt",
+      );
+      const apkPath = path.join(outDir, "android", "koe.apk");
+      const webTagPath = path.join(
+        outDir,
+        "web",
+        "koe",
+        "nsh-prefetch.0123456789.js",
+      );
+
+      const v1Manifest = fs.readFileSync(manifestPath, "utf8");
+      const v1Marker = fs.readFileSync(markerPath, "utf8");
+      const v1Apk = fs.readFileSync(apkPath);
+
+      // Case 1: Inject EACCES on Android ready -> target swap (AFTER macOS was already swapped).
+      const androidTargetDir = path.join(outDir, "android");
+      const failOnAndroidSwapFs = {
+        ...fs,
+        renameSync(src, dst) {
+          if (
+            dst === androidTargetDir &&
+            path.basename(src).startsWith(".koe-release-ready-android-")
+          ) {
+            const err = new Error("Simulated EACCES on android swap");
+            err.code = "EACCES";
+            throw err;
+          }
+          return fs.renameSync(src, dst);
+        },
+      };
+
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "all",
+            outDir,
+            ...makeVersionedDeps("v2-fail-android"),
+            fsOps: failOnAndroidSwapFs,
+            quiet: true,
+          }),
+        /Simulated EACCES on android swap/,
+      );
+
+      // macOS, Android, Web, root marker, and manifest MUST ALL be rolled back to v1!
+      assert.equal(fs.readFileSync(macTagPath, "utf8"), "macos-v1");
+      assert.deepEqual(fs.readFileSync(apkPath), v1Apk);
+      assert.equal(
+        fs.readFileSync(webTagPath, "utf8"),
+        'export const tag = "v1";\n',
+      );
+      assert.equal(fs.readFileSync(markerPath, "utf8"), v1Marker);
+      assert.equal(fs.readFileSync(manifestPath, "utf8"), v1Manifest);
+      assert.deepEqual(
+        fs.readdirSync(outDir).filter((n) => n.startsWith(".koe-release-ready") || n.startsWith(".koe-release-backup")),
+        [],
+      );
+      assert.equal(
+        verifyRelease(outDir, {
+          target: "all",
+          execCmd: createMockExecCmd(),
+          aapt2Bin: "/mock/aapt2",
+        }).ok,
+        true,
+      );
+
+      // Case 2: Inject failure when writing `release-manifest.json` (AFTER all 3 targets + root marker swapped).
+      const failOnManifestWriteFs = {
+        ...fs,
+        writeFileSync(filePath, data, opts) {
+          if (String(filePath).includes(RELEASE_MANIFEST_FILE)) {
+            const err = new Error("Simulated ENOSPC writing release-manifest.json");
+            err.code = "ENOSPC";
+            throw err;
+          }
+          return fs.writeFileSync(filePath, data, opts);
+        },
+      };
+
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "all",
+            outDir,
+            ...makeVersionedDeps("v2-fail-manifest"),
+            fsOps: failOnManifestWriteFs,
+            quiet: true,
+          }),
+        /Simulated ENOSPC writing release-manifest\.json/,
+      );
+
+      // All 3 targets + root marker + manifest MUST ALL be rolled back to v1!
+      assert.equal(fs.readFileSync(macTagPath, "utf8"), "macos-v1");
+      assert.deepEqual(fs.readFileSync(apkPath), v1Apk);
+      assert.equal(
+        fs.readFileSync(webTagPath, "utf8"),
+        'export const tag = "v1";\n',
+      );
+      assert.equal(fs.readFileSync(markerPath, "utf8"), v1Marker);
+      assert.equal(fs.readFileSync(manifestPath, "utf8"), v1Manifest);
+      assert.deepEqual(
+        fs.readdirSync(outDir).filter((n) => n.includes(".tmp-") || n.includes(".bak-") || n.startsWith(".koe-release-ready") || n.startsWith(".koe-release-backup")),
+        [],
+      );
+      assert.equal(
+        verifyRelease(outDir, {
+          target: "all",
+          execCmd: createMockExecCmd(),
+          aapt2Bin: "/mock/aapt2",
+        }).ok,
+        true,
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("R4 regression: rejects manifest targets:[], unknown target keys, and non-canonical paths like web/../web/koe", () => {
+    const sandbox = makeTempDir("koe-rel-r4-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+      const original = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+
+      // 1. Empty targets: [] while retaining all 3 artifacts -> rejected!
+      const emptyTargets = structuredClone(original);
+      emptyTargets.targets = [];
+      fs.writeFileSync(manifestPath, JSON.stringify(emptyTargets, null, 2), "utf8");
+      const resEmpty = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resEmpty.ok, false);
+      assert.ok(
+        resEmpty.errors.some((e) => e.includes("non-empty array")),
+        `Expected targets non-empty error, got: ${resEmpty.errors.join("; ")}`,
+      );
+
+      // 2. Unknown target key in artifacts (and targets) -> rejected!
+      const unknownTarget = structuredClone(original);
+      unknownTarget.targets = ["macos", "android", "web", "ios"];
+      unknownTarget.artifacts.ios = structuredClone(original.artifacts.macos);
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(unknownTarget, null, 2),
+        "utf8",
+      );
+      const resUnknown = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resUnknown.ok, false);
+      assert.ok(
+        resUnknown.errors.some((e) => e.includes("unknown target key")),
+      );
+
+      // 3. Non-canonical relative path `web/../web/koe` -> rejected!
+      const nonCanonical = structuredClone(original);
+      nonCanonical.artifacts.web.path = "web/../web/koe";
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(nonCanonical, null, 2),
+        "utf8",
+      );
+      const resNonCanon = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resNonCanon.ok, false);
+      assert.ok(
+        resNonCanon.errors.some((e) =>
+          e.includes("canonical relative POSIX path"),
+        ),
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("R5 regression: rejects macOS Info.plist non-object roots (string, null) and non-string CFBundleVersion like ['1']", () => {
+    const sandbox = makeTempDir("koe-rel-r5-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      buildRelease({
+        target: "macos",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // 1. plutil returns a JSON string root.
+      const resStr = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({ plist: "not-an-object" }),
+      });
+      assert.equal(resStr.ok, false);
+      assert.ok(
+        resStr.errors.some((e) => e.includes("Info.plist root must be a JSON object")),
+      );
+
+      // 2. plutil returns JSON null root.
+      const resNull = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({ plist: null }),
+      });
+      assert.equal(resNull.ok, false);
+      assert.ok(
+        resNull.errors.some((e) => e.includes("Info.plist root must be a JSON object")),
+      );
+
+      // 3. CFBundleVersion is array ["1"] instead of string "1".
+      const resArrVer = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({
+          plist: { ...VALID_PLIST, CFBundleVersion: ["1"] },
+        }),
+      });
+      assert.equal(resArrVer.ok, false);
+      assert.ok(
+        resArrVer.errors.some((e) => e.includes("CFBundleVersion must be a string")),
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
 });

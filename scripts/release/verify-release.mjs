@@ -34,8 +34,10 @@ import {
   VALID_TARGETS,
   computeArtifactDigest,
   formatBytes,
+  isCanonicalRelativePosixPath,
   lstatRegularFile,
   readNshConfig,
+  resolveContainedNoSymlinkPath,
   resolveTargets,
 } from "./release-common.mjs";
 
@@ -273,47 +275,55 @@ export function parseAapt2Badging(output) {
 export function verifyMacosRelease(releaseDir, options) {
   const { nshConfig, execCmd = defaultExecCmd } = options;
   const errors = [];
-  const appPath = path.join(releaseDir, TARGET_ARTIFACT_REL_PATHS.macos);
-
-  let appStat;
-  try {
-    appStat = fs.lstatSync(appPath);
-  } catch {
+  const containedApp = resolveContainedNoSymlinkPath(
+    releaseDir,
+    TARGET_ARTIFACT_REL_PATHS.macos,
+  );
+  if (!containedApp.ok) {
     return {
       ok: false,
-      errors: [`[macos] Missing macOS app bundle: ${appPath}`],
+      errors: [`[macos] Invalid macOS app bundle path: ${containedApp.reason}`],
+      summary: null,
+    };
+  }
+  if (!containedApp.stat.isDirectory()) {
+    return {
+      ok: false,
+      errors: [`[macos] Expected real directory for ${containedApp.fullPath}`],
       summary: null,
     };
   }
 
-  if (appStat.isSymbolicLink() || !appStat.isDirectory()) {
-    return {
-      ok: false,
-      errors: [`[macos] Expected real directory for ${appPath}`],
-      summary: null,
-    };
+  const appPath = containedApp.fullPath;
+  const contentsCheck = resolveContainedNoSymlinkPath(appPath, "Contents");
+  if (!contentsCheck.ok || !contentsCheck.stat.isDirectory()) {
+    errors.push(
+      `[macos] Missing or invalid Contents/ directory in ${appPath}${contentsCheck.ok ? "" : ` (${contentsCheck.reason})`}`,
+    );
+  }
+  const macosDirCheck = resolveContainedNoSymlinkPath(
+    appPath,
+    "Contents/MacOS",
+  );
+  if (!macosDirCheck.ok || !macosDirCheck.stat.isDirectory()) {
+    errors.push(
+      `[macos] Missing or invalid Contents/MacOS/ directory in ${appPath}${macosDirCheck.ok ? "" : ` (${macosDirCheck.reason})`}`,
+    );
   }
 
-  const contentsDir = path.join(appPath, "Contents");
-  const macosDir = path.join(contentsDir, "MacOS");
-  const infoPlistPath = path.join(contentsDir, "Info.plist");
-
-  if (!fs.existsSync(contentsDir) || !fs.lstatSync(contentsDir).isDirectory()) {
-    errors.push(`[macos] Missing Contents/ directory in ${appPath}`);
-  }
-  if (!fs.existsSync(macosDir) || !fs.lstatSync(macosDir).isDirectory()) {
-    errors.push(`[macos] Missing Contents/MacOS/ directory in ${appPath}`);
-  }
-
-  const plistCheck = lstatRegularFile(infoPlistPath);
+  const plistPathCheck = resolveContainedNoSymlinkPath(
+    appPath,
+    "Contents/Info.plist",
+  );
   let plist = null;
   let executablePath = null;
 
-  if (!plistCheck.ok) {
+  if (!plistPathCheck.ok || !plistPathCheck.stat.isFile()) {
     errors.push(
-      `[macos] Missing or invalid Contents/Info.plist (${plistCheck.reason}): ${infoPlistPath}`,
+      `[macos] Missing or invalid Contents/Info.plist (${plistPathCheck.ok ? "not-a-regular-file" : plistPathCheck.reason}): ${path.join(appPath, "Contents", "Info.plist")}`,
     );
   } else {
+    const infoPlistPath = plistPathCheck.fullPath;
     const plutilRes = execCmd("plutil", [
       "-convert",
       "json",
@@ -331,7 +341,18 @@ export function verifyMacosRelease(releaseDir, options) {
       );
     } else {
       try {
-        plist = JSON.parse(plutilRes.stdout);
+        const parsed = JSON.parse(plutilRes.stdout);
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          errors.push(
+            `[macos] Info.plist root must be a JSON object, got ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}`,
+          );
+        } else {
+          plist = parsed;
+        }
       } catch (err) {
         errors.push(
           `[macos] plutil produced invalid JSON: ${err?.message ?? err}`,
@@ -340,18 +361,32 @@ export function verifyMacosRelease(releaseDir, options) {
     }
   }
 
-  if (plist && typeof plist === "object") {
-    if (plist.CFBundleIdentifier !== nshConfig.id) {
+  if (plist !== null) {
+    if (typeof plist.CFBundleIdentifier !== "string") {
+      errors.push(
+        `[macos] CFBundleIdentifier must be a string, got ${JSON.stringify(plist.CFBundleIdentifier)}`,
+      );
+    } else if (plist.CFBundleIdentifier !== nshConfig.id) {
       errors.push(
         `[macos] CFBundleIdentifier mismatch: expected "${nshConfig.id}", got ${JSON.stringify(plist.CFBundleIdentifier)}`,
       );
     }
-    if (plist.CFBundleShortVersionString !== nshConfig.version) {
+
+    if (typeof plist.CFBundleShortVersionString !== "string") {
+      errors.push(
+        `[macos] CFBundleShortVersionString must be a string, got ${JSON.stringify(plist.CFBundleShortVersionString)}`,
+      );
+    } else if (plist.CFBundleShortVersionString !== nshConfig.version) {
       errors.push(
         `[macos] CFBundleShortVersionString mismatch: expected "${nshConfig.version}", got ${JSON.stringify(plist.CFBundleShortVersionString)}`,
       );
     }
-    if (String(plist.CFBundleVersion ?? "") !== String(nshConfig.build)) {
+
+    if (typeof plist.CFBundleVersion !== "string") {
+      errors.push(
+        `[macos] CFBundleVersion must be a string, got ${JSON.stringify(plist.CFBundleVersion)}`,
+      );
+    } else if (plist.CFBundleVersion !== String(nshConfig.build)) {
       errors.push(
         `[macos] CFBundleVersion mismatch: expected "${nshConfig.build}", got ${JSON.stringify(plist.CFBundleVersion)}`,
       );
@@ -370,19 +405,22 @@ export function verifyMacosRelease(releaseDir, options) {
         `[macos] Invalid CFBundleExecutable value: ${JSON.stringify(execName)}`,
       );
     } else {
-      executablePath = path.join(macosDir, execName);
-      const execCheck = lstatRegularFile(executablePath);
-      if (!execCheck.ok) {
+      const execPathCheck = resolveContainedNoSymlinkPath(
+        appPath,
+        `Contents/MacOS/${execName}`,
+      );
+      if (!execPathCheck.ok || !execPathCheck.stat.isFile()) {
         errors.push(
-          `[macos] CFBundleExecutable binary is ${execCheck.reason}: ${executablePath}`,
+          `[macos] CFBundleExecutable binary is ${execPathCheck.ok ? "not-a-regular-file" : execPathCheck.reason}: ${path.join(appPath, "Contents", "MacOS", execName)}`,
         );
       } else {
-        if (execCheck.stat.size === 0) {
+        executablePath = execPathCheck.fullPath;
+        if (execPathCheck.stat.size === 0) {
           errors.push(
             `[macos] CFBundleExecutable binary is empty (0 bytes): ${executablePath}`,
           );
         }
-        if ((execCheck.stat.mode & 0o111) === 0) {
+        if ((execPathCheck.stat.mode & 0o111) === 0) {
           errors.push(
             `[macos] CFBundleExecutable binary is not executable: ${executablePath}`,
           );
@@ -413,7 +451,7 @@ export function verifyMacosRelease(releaseDir, options) {
   let sizeBytes = 0;
   let fileCount = 0;
   try {
-    const digest = computeArtifactDigest(appPath);
+    const digest = computeArtifactDigest(appPath, { rootDir: releaseDir });
     sizeBytes = digest.sizeBytes;
     fileCount = digest.fileCount;
   } catch (err) {
@@ -429,10 +467,10 @@ export function verifyMacosRelease(releaseDir, options) {
       appPath,
       sizeBytes,
       fileCount,
-      bundleId: plist?.CFBundleIdentifier ?? null,
-      version: plist?.CFBundleShortVersionString ?? null,
-      build: plist?.CFBundleVersion ?? null,
-      executable: plist?.CFBundleExecutable ?? null,
+      bundleId: typeof plist?.CFBundleIdentifier === "string" ? plist.CFBundleIdentifier : null,
+      version: typeof plist?.CFBundleShortVersionString === "string" ? plist.CFBundleShortVersionString : null,
+      build: typeof plist?.CFBundleVersion === "string" ? plist.CFBundleVersion : null,
+      executable: typeof plist?.CFBundleExecutable === "string" ? plist.CFBundleExecutable : null,
       codesignOk,
     },
   };
@@ -457,19 +495,28 @@ export function verifyAndroidRelease(releaseDir, options) {
     aapt2Bin,
   } = options;
   const errors = [];
-  const apkPath = path.join(releaseDir, TARGET_ARTIFACT_REL_PATHS.android);
-
-  const apkCheck = lstatRegularFile(apkPath);
-  if (!apkCheck.ok) {
+  const containedApk = resolveContainedNoSymlinkPath(
+    releaseDir,
+    TARGET_ARTIFACT_REL_PATHS.android,
+  );
+  if (!containedApk.ok) {
+    return {
+      ok: false,
+      errors: [`[android] Missing or invalid APK: ${containedApk.reason}`],
+      summary: null,
+    };
+  }
+  if (!containedApk.stat.isFile()) {
     return {
       ok: false,
       errors: [
-        `[android] Missing or invalid APK (${apkCheck.reason}): ${apkPath}`,
+        `[android] Missing or invalid APK (not-a-regular-file): ${containedApk.fullPath}`,
       ],
       summary: null,
     };
   }
-  if (apkCheck.stat.size <= 0) {
+  const apkPath = containedApk.fullPath;
+  if (containedApk.stat.size <= 0) {
     return {
       ok: false,
       errors: [`[android] APK file is empty (0 bytes): ${apkPath}`],
@@ -556,7 +603,7 @@ export function verifyAndroidRelease(releaseDir, options) {
     errors,
     summary: {
       apkPath,
-      sizeBytes: apkCheck.stat.size,
+      sizeBytes: containedApk.stat.size,
       aapt2Bin: resolvedAapt2,
       packageName: badging.packageName,
       versionName: badging.versionName,
@@ -574,30 +621,32 @@ export function verifyAndroidRelease(releaseDir, options) {
  * @param {string} releaseDir
  */
 export function verifyWebRelease(releaseDir) {
-  const siteDir = path.join(releaseDir, TARGET_ARTIFACT_REL_PATHS.web);
-  try {
-    const stat = fs.lstatSync(siteDir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      return {
-        ok: false,
-        errors: [`[web] Expected real directory for ${siteDir}`],
-        summary: null,
-      };
-    }
-  } catch {
+  const containedSite = resolveContainedNoSymlinkPath(
+    releaseDir,
+    TARGET_ARTIFACT_REL_PATHS.web,
+  );
+  if (!containedSite.ok) {
     return {
       ok: false,
-      errors: [`[web] Missing Web PWA directory: ${siteDir}`],
+      errors: [`[web] Invalid Web PWA directory path: ${containedSite.reason}`],
       summary: null,
     };
   }
+  if (!containedSite.stat.isDirectory()) {
+    return {
+      ok: false,
+      errors: [`[web] Expected real directory for ${containedSite.fullPath}`],
+      summary: null,
+    };
+  }
+  const siteDir = containedSite.fullPath;
 
   const webRes = verifyWebDir(siteDir);
   const errors = webRes.errors.map((e) => `[web] ${e}`);
   let sizeBytes = 0;
   let fileCount = 0;
   try {
-    const digest = computeArtifactDigest(siteDir);
+    const digest = computeArtifactDigest(siteDir, { rootDir: releaseDir });
     sizeBytes = digest.sizeBytes;
     fileCount = digest.fileCount;
   } catch (err) {
@@ -685,6 +734,26 @@ export function verifyReleaseManifest(releaseDir, options) {
     );
   }
 
+  const manifestTargetsSet = new Set();
+  if (!Array.isArray(manifest.targets) || manifest.targets.length === 0) {
+    errors.push(
+      `[manifest] "targets" must be a non-empty array of valid targets (${VALID_TARGETS.join(", ")})`,
+    );
+  } else {
+    for (let i = 0; i < manifest.targets.length; i += 1) {
+      const t = manifest.targets[i];
+      if (typeof t !== "string" || !VALID_TARGETS.includes(t)) {
+        errors.push(
+          `[manifest] targets[${i}] is invalid: ${JSON.stringify(t)} (allowed: ${VALID_TARGETS.join(", ")})`,
+        );
+      } else if (manifestTargetsSet.has(t)) {
+        errors.push(`[manifest] duplicate target "${t}" in targets array`);
+      } else {
+        manifestTargetsSet.add(t);
+      }
+    }
+  }
+
   if (
     !manifest.artifacts ||
     typeof manifest.artifacts !== "object" ||
@@ -694,7 +763,33 @@ export function verifyReleaseManifest(releaseDir, options) {
     return { present: true, ok: false, errors, manifest };
   }
 
+  const artifactKeys = Object.keys(manifest.artifacts);
+  for (const key of artifactKeys) {
+    if (!VALID_TARGETS.includes(key)) {
+      errors.push(
+        `[manifest] unknown target key "${key}" in artifacts (allowed: ${VALID_TARGETS.join(", ")})`,
+      );
+    }
+    if (!manifestTargetsSet.has(key)) {
+      errors.push(
+        `[manifest] artifacts key "${key}" is missing from manifest.targets`,
+      );
+    }
+  }
+  for (const t of manifestTargetsSet) {
+    if (!Object.hasOwn(manifest.artifacts, t)) {
+      errors.push(
+        `[manifest] target "${t}" listed in manifest.targets is missing from manifest.artifacts`,
+      );
+    }
+  }
+
   for (const target of targets) {
+    if (!manifestTargetsSet.has(target)) {
+      errors.push(
+        `[manifest] requested target "${target}" is missing from manifest.targets`,
+      );
+    }
     if (!Object.hasOwn(manifest.artifacts, target)) {
       errors.push(
         `[manifest] missing artifact declaration for requested target "${target}"`,
@@ -709,61 +804,38 @@ export function verifyReleaseManifest(releaseDir, options) {
       errors.push(`[manifest] artifacts.${targetKey} must be a JSON object`);
       continue;
     }
-    if (typeof entry.path !== "string" || entry.path.trim().length === 0) {
+    if (!isCanonicalRelativePosixPath(entry.path)) {
       errors.push(
-        `[manifest] artifacts.${targetKey}.path must be a non-empty relative path`,
-      );
-      continue;
-    }
-    if (path.isAbsolute(entry.path)) {
-      errors.push(
-        `[manifest] artifacts.${targetKey}.path must be relative (got "${entry.path}")`,
+        `[manifest] artifacts.${targetKey}.path must be a canonical relative POSIX path (got ${JSON.stringify(entry.path)})`,
       );
       continue;
     }
 
-    const fullPath = path.resolve(resolvedReleaseDir, entry.path);
-    const relFromRoot = path.relative(resolvedReleaseDir, fullPath);
-    if (
-      relFromRoot === "" ||
-      relFromRoot.startsWith("..") ||
-      path.isAbsolute(relFromRoot)
-    ) {
-      errors.push(
-        `[manifest] artifacts.${targetKey}.path escapes release directory: "${entry.path}"`,
-      );
-      continue;
-    }
-
-    const normalizedPosix = relFromRoot.split(path.sep).join("/");
     if (
       Object.hasOwn(TARGET_ARTIFACT_REL_PATHS, targetKey) &&
-      normalizedPosix !== TARGET_ARTIFACT_REL_PATHS[targetKey]
+      entry.path !== TARGET_ARTIFACT_REL_PATHS[targetKey]
     ) {
       errors.push(
         `[manifest] artifacts.${targetKey}.path mismatch: expected "${TARGET_ARTIFACT_REL_PATHS[targetKey]}", got "${entry.path}"`,
       );
     }
 
-    let stat;
-    try {
-      stat = fs.lstatSync(fullPath);
-    } catch {
+    const contained = resolveContainedNoSymlinkPath(
+      resolvedReleaseDir,
+      entry.path,
+    );
+    if (!contained.ok) {
       errors.push(
-        `[manifest] declared artifact for "${targetKey}" does not exist: ${entry.path}`,
-      );
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      errors.push(
-        `[manifest] declared artifact for "${targetKey}" must not be a symlink: ${entry.path}`,
+        `[manifest] declared artifact for "${targetKey}" failed path safety check (${contained.code}): ${contained.reason}`,
       );
       continue;
     }
 
     let digest;
     try {
-      digest = computeArtifactDigest(fullPath);
+      digest = computeArtifactDigest(contained.fullPath, {
+        rootDir: resolvedReleaseDir,
+      });
     } catch (err) {
       errors.push(
         `[manifest] failed to digest artifact "${targetKey}" (${entry.path}): ${err?.message ?? err}`,

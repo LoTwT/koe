@@ -39,8 +39,10 @@ import {
   computeArtifactDigest,
   createManagedMarkerContent,
   formatBytes,
+  isCanonicalRelativePosixPath,
   lstatRegularFile,
   readNshConfig,
+  resolveContainedNoSymlinkPath,
   resolveNshBinary,
   resolveTargets,
   validateOutDir,
@@ -145,24 +147,6 @@ function readDirIdentity(targetPath, fsOps = fs) {
     dev: stat.dev,
     ino: stat.ino,
   };
-}
-
-function writeFileAtomic(filePath, content, fsOps = fs) {
-  const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
-  const nonce = crypto.randomBytes(6).toString("hex");
-  const tmpPath = path.join(dir, `.${base}.tmp-${nonce}`);
-  try {
-    fsOps.writeFileSync(tmpPath, content, "utf8");
-    fsOps.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      fsOps.rmSync(tmpPath, { force: true });
-    } catch {
-      // Preserve primary error.
-    }
-    throw err;
-  }
 }
 
 /**
@@ -451,34 +435,578 @@ function stageWebTarget({ stageRoot, nshConfig, repoRoot, buildWebFn, quiet }) {
   return publishDir;
 }
 
-function readExistingManifestArtifacts(outDir, nshConfig) {
+function validatePreservedManifestTargets({
+  outDir,
+  rebuiltTargets,
+  nshConfig,
+  fsOps = fs,
+}) {
   const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
-  const check = lstatRegularFile(manifestPath);
+  const check = lstatRegularFile(manifestPath, fsOps);
   if (!check.ok) {
-    return {};
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      parsed.appId !== nshConfig.id ||
-      parsed.version !== nshConfig.version ||
-      parsed.build !== nshConfig.build ||
-      !parsed.artifacts ||
-      typeof parsed.artifacts !== "object"
-    ) {
-      return {};
+    if (check.reason === "missing") {
+      return { hasManifest: false, preservedArtifacts: {} };
     }
-    return parsed.artifacts;
-  } catch {
-    return {};
+    throw new Error(
+      `Refusing release publish: existing ${RELEASE_MANIFEST_FILE} is ${check.reason}: ${manifestPath}`,
+    );
   }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fsOps.readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    if (rebuiltTargets.length === VALID_TARGETS.length) {
+      return { hasManifest: true, preservedArtifacts: {} };
+    }
+    throw new Error(
+      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} is invalid JSON (${err?.message ?? err})`,
+    );
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    !parsed.artifacts ||
+    typeof parsed.artifacts !== "object" ||
+    Array.isArray(parsed.artifacts)
+  ) {
+    if (rebuiltTargets.length === VALID_TARGETS.length) {
+      return { hasManifest: true, preservedArtifacts: {} };
+    }
+    throw new Error(
+      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} has invalid structure`,
+    );
+  }
+
+  const rebuiltSet = new Set(rebuiltTargets);
+  const existingKeys = Object.keys(parsed.artifacts);
+  const unbuiltKeys = existingKeys.filter((k) => !rebuiltSet.has(k));
+
+  if (unbuiltKeys.length === 0) {
+    return { hasManifest: true, preservedArtifacts: {} };
+  }
+
+  // Incremental build with preserved targets: strictly verify manifest metadata,
+  // targets<->artifacts parity, symlink containment, and exact byte/SHA-256 parity
+  // for every untouched target before touching `<outDir>`.
+  if (
+    parsed.appId !== nshConfig.id ||
+    parsed.version !== nshConfig.version ||
+    parsed.build !== nshConfig.build
+  ) {
+    throw new Error(
+      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} metadata (${parsed.appId} ${parsed.version}/${parsed.build}) does not match current nsh.json (${nshConfig.id} ${nshConfig.version}/${nshConfig.build}); rebuild with --target all`,
+    );
+  }
+
+  if (!Array.isArray(parsed.targets) || parsed.targets.length === 0) {
+    throw new Error(
+      `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} has invalid "targets" array`,
+    );
+  }
+  const declaredTargetsSet = new Set();
+  for (const t of parsed.targets) {
+    if (
+      typeof t !== "string" ||
+      !VALID_TARGETS.includes(t) ||
+      declaredTargetsSet.has(t)
+    ) {
+      throw new Error(
+        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} contains invalid or duplicate target ${JSON.stringify(t)}`,
+      );
+    }
+    declaredTargetsSet.add(t);
+  }
+  for (const k of existingKeys) {
+    if (!VALID_TARGETS.includes(k) || !declaredTargetsSet.has(k)) {
+      throw new Error(
+        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} artifacts key "${k}" does not match targets`,
+      );
+    }
+  }
+  for (const t of declaredTargetsSet) {
+    if (!Object.hasOwn(parsed.artifacts, t)) {
+      throw new Error(
+        `Refusing incremental release: existing ${RELEASE_MANIFEST_FILE} target "${t}" is missing from artifacts`,
+      );
+    }
+  }
+
+  const preservedArtifacts = {};
+  for (const target of unbuiltKeys) {
+    const entry = parsed.artifacts[target];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(
+        `Refusing incremental release: invalid manifest entry for untouched target "${target}"`,
+      );
+    }
+    const expectedRel = TARGET_ARTIFACT_REL_PATHS[target];
+    if (!isCanonicalRelativePosixPath(entry.path) || entry.path !== expectedRel) {
+      throw new Error(
+        `Refusing incremental release: untouched target "${target}" has invalid manifest path ${JSON.stringify(entry.path)}`,
+      );
+    }
+
+    const subdirSafety = checkTargetReleaseDirSafety(
+      path.join(outDir, target),
+      target,
+      fsOps,
+    );
+    if (!subdirSafety.safe) {
+      throw new Error(
+        `Refusing incremental release: untouched target "${target}" failed directory safety check: ${subdirSafety.reason}`,
+      );
+    }
+
+    const contained = resolveContainedNoSymlinkPath(outDir, entry.path, fsOps);
+    if (!contained.ok) {
+      throw new Error(
+        `Refusing incremental release: untouched target "${target}" failed path containment check (${contained.code}): ${contained.reason}`,
+      );
+    }
+
+    let actual;
+    try {
+      actual = computeArtifactDigest(contained.fullPath, {
+        rootDir: outDir,
+        fsOps,
+      });
+    } catch (err) {
+      throw new Error(
+        `Refusing incremental release: failed to digest untouched target "${target}": ${err?.message ?? err}`,
+      );
+    }
+
+    if (
+      entry.kind !== actual.kind ||
+      entry.sizeBytes !== actual.sizeBytes ||
+      (entry.fileCount !== undefined && entry.fileCount !== actual.fileCount) ||
+      typeof entry.sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(entry.sha256) ||
+      entry.sha256 !== actual.sha256
+    ) {
+      throw new Error(
+        `Refusing incremental release: untouched target "${target}" (${entry.path}) no longer matches ${RELEASE_MANIFEST_FILE} (expected size=${entry.sizeBytes} sha256=${entry.sha256}, actual size=${actual.sizeBytes} sha256=${actual.sha256})`,
+      );
+    }
+
+    preservedArtifacts[target] = {
+      path: entry.path,
+      kind: entry.kind,
+      sizeBytes: entry.sizeBytes,
+      fileCount: entry.fileCount ?? actual.fileCount,
+      sha256: entry.sha256,
+    };
+  }
+
+  return { hasManifest: true, preservedArtifacts };
+}
+
+/**
+ * Two-phase transactional multi-target publisher.
+ *
+ * Phase 1 (Prepare):
+ * - Validates root dir, all target dirs, and untouched targets in existing manifest.
+ * - Materializes all `readyDir` siblings on the target filesystem without touching
+ *   any live target directory, root marker, or `release-manifest.json`.
+ * - Re-verifies target safety, (`dev`, `ino`) identity, and untouched targets.
+ *
+ * Phase 2 (Commit + Reverse Rollback):
+ * - Swaps all targets while retaining all target backups, root marker backup, and
+ *   manifest backup until every target, root marker, and manifest has been committed.
+ * - On any error at any step, unwinds all committed steps in strict reverse order,
+ *   restoring original targets, root marker, and manifest before cleaning up temp dirs.
+ * - Deletes backups only after the entire transaction succeeds.
+ */
+export function publishReleaseTransaction({
+  outDir,
+  targets,
+  stagedByTarget,
+  nshConfig,
+  fsOps = fs,
+}) {
+  const rootSafety = checkTargetReleaseDirSafety(outDir, "root", fsOps);
+  if (!rootSafety.safe) {
+    throw new Error(rootSafety.reason);
+  }
+  const initialOutDirIdentity = readDirIdentity(outDir, fsOps);
+  const outDirExistedInitially = initialOutDirIdentity.exists;
+  const outDirWasNonEmptyInitially =
+    outDirExistedInitially && fsOps.readdirSync(outDir).length > 0;
+
+  // Validate untouched targets against existing manifest before touching anything.
+  validatePreservedManifestTargets({
+    outDir,
+    rebuiltTargets: targets,
+    nshConfig,
+    fsOps,
+  });
+
+  const rootMarkerPath = path.join(outDir, MANAGED_RELEASE_MARKER_FILE);
+  const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+  const initialRootMarkerCheck = lstatRegularFile(rootMarkerPath, fsOps);
+  if (!initialRootMarkerCheck.ok && initialRootMarkerCheck.reason !== "missing") {
+    throw new Error(
+      `Refusing release publish: ${MANAGED_RELEASE_MARKER_FILE} is ${initialRootMarkerCheck.reason}`,
+    );
+  }
+  const initialManifestCheck = lstatRegularFile(manifestPath, fsOps);
+  if (!initialManifestCheck.ok && initialManifestCheck.reason !== "missing") {
+    throw new Error(
+      `Refusing release publish: ${RELEASE_MANIFEST_FILE} is ${initialManifestCheck.reason}`,
+    );
+  }
+
+  const txNonce = crypto.randomBytes(6).toString("hex");
+  const targetPlans = targets.map((target) => {
+    const targetDir = path.join(outDir, target);
+    const safety = checkTargetReleaseDirSafety(targetDir, target, fsOps);
+    if (!safety.safe) {
+      throw new Error(safety.reason);
+    }
+    return {
+      target,
+      targetDir,
+      stagedTargetDir: stagedByTarget.get(target),
+      initialIdentity: readDirIdentity(targetDir, fsOps),
+      readyDir: path.join(outDir, `.koe-release-ready-${target}-${txNonce}`),
+      backupDir: path.join(outDir, `.koe-release-backup-${target}-${txNonce}`),
+      hadExisting: false,
+      digest: null,
+    };
+  });
+
+  fsOps.mkdirSync(outDir, { recursive: true });
+
+  const cleanupReadyArtifacts = (tempFiles = []) => {
+    for (const plan of targetPlans) {
+      try {
+        fsOps.rmSync(plan.readyDir, { recursive: true, force: true });
+      } catch {
+        // Preserve primary error.
+      }
+    }
+    for (const filePath of tempFiles) {
+      try {
+        fsOps.rmSync(filePath, { force: true });
+      } catch {
+        // Preserve primary error.
+      }
+    }
+    if (!outDirExistedInitially) {
+      try {
+        if (fsOps.readdirSync(outDir).length === 0) {
+          fsOps.rmdirSync(outDir);
+        }
+      } catch {
+        // Best-effort empty dir cleanup.
+      }
+    }
+  };
+
+  // Phase 1: materialize all `readyDir`s on the target filesystem and compute new digests.
+  try {
+    for (const plan of targetPlans) {
+      try {
+        fsOps.renameSync(plan.stagedTargetDir, plan.readyDir);
+      } catch (err) {
+        if (err && err.code === "EXDEV") {
+          fsOps.cpSync(plan.stagedTargetDir, plan.readyDir, {
+            recursive: true,
+            force: false,
+            errorOnExist: true,
+            verbatimSymlinks: true,
+          });
+          fsOps.rmSync(plan.stagedTargetDir, { recursive: true, force: true });
+        } else {
+          throw err;
+        }
+      }
+      const relPosix = TARGET_ARTIFACT_REL_PATHS[plan.target];
+      const artifactLeaf = relPosix.slice(`${plan.target}/`.length);
+      plan.digest = computeArtifactDigest(
+        path.join(plan.readyDir, artifactLeaf),
+        { rootDir: plan.readyDir, fsOps },
+      );
+    }
+  } catch (prepErr) {
+    cleanupReadyArtifacts();
+    throw prepErr;
+  }
+
+  // Pre-commit re-verification: confirm root safety, target identities, and
+  // untouched manifest targets did not change during Phase 1 preparation.
+  let preservedArtifacts;
+  let hadRootMarker = false;
+  let hadManifest = false;
+  try {
+    const preCommitOutStat = fsOps.lstatSync(outDir);
+    if (preCommitOutStat.isSymbolicLink() || !preCommitOutStat.isDirectory()) {
+      throw new Error(
+        `Refusing to publish into non-directory or symlink release root: ${outDir}`,
+      );
+    }
+    if (outDirExistedInitially) {
+      if (
+        preCommitOutStat.dev !== initialOutDirIdentity.dev ||
+        preCommitOutStat.ino !== initialOutDirIdentity.ino
+      ) {
+        throw new Error(
+          `Refusing release publish: release root directory identity changed during preparation: ${outDir}`,
+        );
+      }
+    }
+    if (outDirWasNonEmptyInitially) {
+      const preCommitRootSafety = checkTargetReleaseDirSafety(
+        outDir,
+        "root",
+        fsOps,
+      );
+      if (!preCommitRootSafety.safe) {
+        throw new Error(preCommitRootSafety.reason);
+      }
+    } else {
+      const expectedReadyNames = new Set(
+        targetPlans.map((plan) => path.basename(plan.readyDir)),
+      );
+      const unexpectedEntries = fsOps
+        .readdirSync(outDir)
+        .filter((name) => !expectedReadyNames.has(name));
+      if (unexpectedEntries.length > 0) {
+        throw new Error(
+          `Refusing release publish: unexpected entries appeared in new release directory (${unexpectedEntries.join(", ")})`,
+        );
+      }
+    }
+
+    const preservedRes = validatePreservedManifestTargets({
+      outDir,
+      rebuiltTargets: targets,
+      nshConfig,
+      fsOps,
+    });
+    preservedArtifacts = preservedRes.preservedArtifacts;
+
+    for (const plan of targetPlans) {
+      const preSwapSafety = checkTargetReleaseDirSafety(
+        plan.targetDir,
+        plan.target,
+        fsOps,
+      );
+      if (!preSwapSafety.safe) {
+        throw new Error(preSwapSafety.reason);
+      }
+      const preSwapIdentity = readDirIdentity(plan.targetDir, fsOps);
+      if (!plan.initialIdentity.exists && preSwapIdentity.exists) {
+        throw new Error(
+          `Refusing to overwrite target release directory that appeared during publish preparation: ${plan.targetDir}`,
+        );
+      }
+      if (
+        plan.initialIdentity.exists &&
+        preSwapIdentity.exists &&
+        (plan.initialIdentity.dev !== preSwapIdentity.dev ||
+          plan.initialIdentity.ino !== preSwapIdentity.ino)
+      ) {
+        throw new Error(
+          `Refusing to overwrite target release directory whose identity changed during publish preparation: ${plan.targetDir}`,
+        );
+      }
+      plan.hadExisting = preSwapIdentity.exists;
+    }
+
+    const preMarkerCheck = lstatRegularFile(rootMarkerPath, fsOps);
+    if (!preMarkerCheck.ok && preMarkerCheck.reason !== "missing") {
+      throw new Error(
+        `Refusing release publish: ${MANAGED_RELEASE_MARKER_FILE} is ${preMarkerCheck.reason}`,
+      );
+    }
+    hadRootMarker = preMarkerCheck.ok;
+
+    const preManifestCheck = lstatRegularFile(manifestPath, fsOps);
+    if (!preManifestCheck.ok && preManifestCheck.reason !== "missing") {
+      throw new Error(
+        `Refusing release publish: ${RELEASE_MANIFEST_FILE} is ${preManifestCheck.reason}`,
+      );
+    }
+    hadManifest = preManifestCheck.ok;
+  } catch (verifyErr) {
+    cleanupReadyArtifacts();
+    throw verifyErr;
+  }
+
+  // Assemble deterministic manifest from newly staged digests + verified preserved entries.
+  const newDigestByTarget = new Map(
+    targetPlans.map((plan) => [plan.target, plan.digest]),
+  );
+  const artifacts = {};
+  for (const target of VALID_TARGETS) {
+    const relPath = TARGET_ARTIFACT_REL_PATHS[target];
+    if (newDigestByTarget.has(target)) {
+      const digest = newDigestByTarget.get(target);
+      artifacts[target] = {
+        path: relPath,
+        kind: digest.kind,
+        sizeBytes: digest.sizeBytes,
+        fileCount: digest.fileCount,
+        sha256: digest.sha256,
+      };
+    } else if (Object.hasOwn(preservedArtifacts, target)) {
+      artifacts[target] = preservedArtifacts[target];
+    }
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    name: nshConfig.name,
+    appId: nshConfig.id,
+    version: nshConfig.version,
+    build: nshConfig.build,
+    builtAt: new Date().toISOString(),
+    targets: Object.keys(artifacts),
+    artifacts,
+  };
+
+  const rootMarkerContent = createManagedMarkerContent({
+    scope: "root",
+    appId: nshConfig.id,
+    version: nshConfig.version,
+    build: nshConfig.build,
+  });
+  const manifestContent = `${JSON.stringify(manifest, null, 2)}\n`;
+
+  const rootMarkerTmp = path.join(
+    outDir,
+    `.${MANAGED_RELEASE_MARKER_FILE}.tmp-${txNonce}`,
+  );
+  const rootMarkerBackup = path.join(
+    outDir,
+    `.${MANAGED_RELEASE_MARKER_FILE}.bak-${txNonce}`,
+  );
+  const manifestTmp = path.join(
+    outDir,
+    `.${RELEASE_MANIFEST_FILE}.tmp-${txNonce}`,
+  );
+  const manifestBackup = path.join(
+    outDir,
+    `.${RELEASE_MANIFEST_FILE}.bak-${txNonce}`,
+  );
+
+  // Phase 2: commit all targets, root marker, and manifest while preserving every backup.
+  const journal = [];
+  const tempFiles = [rootMarkerTmp, manifestTmp];
+
+  try {
+    for (const plan of targetPlans) {
+      if (plan.hadExisting) {
+        fsOps.renameSync(plan.targetDir, plan.backupDir);
+        journal.push({
+          kind: "target-backed-up",
+          target: plan.target,
+          targetDir: plan.targetDir,
+          backupDir: plan.backupDir,
+        });
+      }
+      fsOps.renameSync(plan.readyDir, plan.targetDir);
+      journal.push({
+        kind: "target-swapped",
+        target: plan.target,
+        targetDir: plan.targetDir,
+        readyDir: plan.readyDir,
+      });
+    }
+
+    fsOps.writeFileSync(rootMarkerTmp, rootMarkerContent, "utf8");
+    if (hadRootMarker) {
+      fsOps.renameSync(rootMarkerPath, rootMarkerBackup);
+      journal.push({
+        kind: "file-backed-up",
+        targetPath: rootMarkerPath,
+        backupPath: rootMarkerBackup,
+      });
+    }
+    fsOps.renameSync(rootMarkerTmp, rootMarkerPath);
+    journal.push({
+      kind: "file-swapped",
+      targetPath: rootMarkerPath,
+      tmpPath: rootMarkerTmp,
+    });
+
+    fsOps.writeFileSync(manifestTmp, manifestContent, "utf8");
+    if (hadManifest) {
+      fsOps.renameSync(manifestPath, manifestBackup);
+      journal.push({
+        kind: "file-backed-up",
+        targetPath: manifestPath,
+        backupPath: manifestBackup,
+      });
+    }
+    fsOps.renameSync(manifestTmp, manifestPath);
+    journal.push({
+      kind: "file-swapped",
+      targetPath: manifestPath,
+      tmpPath: manifestTmp,
+    });
+  } catch (commitErr) {
+    // Reverse rollback of every committed target and root file.
+    for (let i = journal.length - 1; i >= 0; i -= 1) {
+      const entry = journal[i];
+      try {
+        if (entry.kind === "file-swapped") {
+          try {
+            fsOps.renameSync(entry.targetPath, entry.tmpPath);
+          } catch {
+            fsOps.rmSync(entry.targetPath, { force: true });
+          }
+        } else if (entry.kind === "file-backed-up") {
+          fsOps.renameSync(entry.backupPath, entry.targetPath);
+        } else if (entry.kind === "target-swapped") {
+          fsOps.renameSync(entry.targetDir, entry.readyDir);
+        } else if (entry.kind === "target-backed-up") {
+          fsOps.renameSync(entry.backupDir, entry.targetDir);
+        }
+      } catch {
+        // Continue best-effort unwinding of remaining entries while preserving primary error.
+      }
+    }
+    cleanupReadyArtifacts(tempFiles);
+    throw commitErr;
+  }
+
+  // Transaction fully committed: verify and remove backups.
+  for (const plan of targetPlans) {
+    if (plan.hadExisting && fsOps.existsSync(plan.backupDir)) {
+      const backupSafety = checkTargetReleaseDirSafety(
+        plan.backupDir,
+        plan.target,
+        fsOps,
+      );
+      if (!backupSafety.safe) {
+        throw new Error(
+          `Preserved unverified backup directory ${plan.backupDir}: ${backupSafety.reason}`,
+        );
+      }
+      fsOps.rmSync(plan.backupDir, { recursive: true, force: true });
+    }
+  }
+  if (hadRootMarker && fsOps.existsSync(rootMarkerBackup)) {
+    fsOps.rmSync(rootMarkerBackup, { force: true });
+  }
+  if (hadManifest && fsOps.existsSync(manifestBackup)) {
+    fsOps.rmSync(manifestBackup, { force: true });
+  }
+
+  return {
+    manifestPath,
+    manifest,
+  };
 }
 
 /**
  * Build one or all release targets (`macos`, `android`, `web`) into `outDir`
- * with full staging, atomic swap, managed markers, and `release-manifest.json`.
+ * with full staging, two-phase transactional swap, managed markers, and `release-manifest.json`.
  *
  * @param {{
  *   target?: string;
@@ -487,6 +1015,7 @@ function readExistingManifestArtifacts(outDir, nshConfig) {
  *   quiet?: boolean;
  *   runNsh?: (args: string[], opts: { cwd: string; quiet: boolean }) => void;
  *   buildWebFn?: typeof buildWeb;
+ *   fsOps?: typeof fs;
  * }} [options]
  */
 export function buildRelease(options = {}) {
@@ -507,8 +1036,11 @@ export function buildRelease(options = {}) {
     );
   }
 
-  // Fast-fail before invoking any packager if `<outDir>` or any `<outDir>/<target>` is unsafe.
-  const rootSafety = checkTargetReleaseDirSafety(outDir, "root");
+  const fsOps = options.fsOps ?? fs;
+
+  // Fast-fail before invoking any packager if `<outDir>`, any `<outDir>/<target>`,
+  // or any untouched target in an existing manifest is unsafe or tampered.
+  const rootSafety = checkTargetReleaseDirSafety(outDir, "root", fsOps);
   if (!rootSafety.safe) {
     throw new Error(rootSafety.reason);
   }
@@ -516,11 +1048,18 @@ export function buildRelease(options = {}) {
     const targetSafety = checkTargetReleaseDirSafety(
       path.join(outDir, target),
       target,
+      fsOps,
     );
     if (!targetSafety.safe) {
       throw new Error(targetSafety.reason);
     }
   }
+  validatePreservedManifestTargets({
+    outDir,
+    rebuiltTargets: targets,
+    nshConfig,
+    fsOps,
+  });
 
   const runNsh = options.runNsh ?? defaultRunNsh;
   const buildWebFn = options.buildWebFn ?? buildWeb;
@@ -550,74 +1089,13 @@ export function buildRelease(options = {}) {
       }
     }
 
-    // Re-check `<outDir>` safety right before creating/writing root marker.
-    const prePublishRootSafety = checkTargetReleaseDirSafety(outDir, "root");
-    if (!prePublishRootSafety.safe) {
-      throw new Error(prePublishRootSafety.reason);
-    }
-
-    fs.mkdirSync(outDir, { recursive: true });
-    writeFileAtomic(
-      path.join(outDir, MANAGED_RELEASE_MARKER_FILE),
-      createManagedMarkerContent({
-        scope: "root",
-        appId: nshConfig.id,
-        version: nshConfig.version,
-        build: nshConfig.build,
-      }),
-    );
-
-    // Publish each target via same-filesystem atomic swap.
-    for (const target of targets) {
-      publishStagedTargetDir({
-        stagedTargetDir: stagedByTarget.get(target),
-        outDir,
-        targetDir: path.join(outDir, target),
-        target,
-      });
-    }
-
-    // Preserve previously built targets that still exist on disk if this was a single-target run.
-    const priorArtifacts = readExistingManifestArtifacts(outDir, nshConfig);
-    const artifacts = {};
-
-    for (const target of VALID_TARGETS) {
-      const relPath = TARGET_ARTIFACT_REL_PATHS[target];
-      const fullPath = path.join(outDir, relPath);
-      if (targets.includes(target)) {
-        const digest = computeArtifactDigest(fullPath);
-        artifacts[target] = {
-          path: relPath,
-          kind: digest.kind,
-          sizeBytes: digest.sizeBytes,
-          fileCount: digest.fileCount,
-          sha256: digest.sha256,
-        };
-      } else if (priorArtifacts[target] && fs.existsSync(fullPath)) {
-        const digest = computeArtifactDigest(fullPath);
-        artifacts[target] = {
-          path: relPath,
-          kind: digest.kind,
-          sizeBytes: digest.sizeBytes,
-          fileCount: digest.fileCount,
-          sha256: digest.sha256,
-        };
-      }
-    }
-
-    const manifest = {
-      schemaVersion: 1,
-      name: nshConfig.name,
-      appId: nshConfig.id,
-      version: nshConfig.version,
-      build: nshConfig.build,
-      builtAt: new Date().toISOString(),
-      targets: Object.keys(artifacts),
-      artifacts,
-    };
-
-    const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
-    writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const { manifestPath, manifest } = publishReleaseTransaction({
+      outDir,
+      targets,
+      stagedByTarget,
+      nshConfig,
+      fsOps,
+    });
 
     return {
       outDir,
