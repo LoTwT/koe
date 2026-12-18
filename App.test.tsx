@@ -207,10 +207,13 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
   expect(jaText).toContain("PR-5");
   expect(jaText).not.toContain("日语工作台就绪");
 
+  // PR-7 EN slot is now wired into AppShell and renders EN-1 queue cleanly without stale placeholders.
   await app.press("id:channel-tab-en");
+  await app.waitFor("id:en-home-view");
   const enText = app.texts().join(" ");
-  expect(enText).toContain("PR-7");
+  expect(enText).toContain("开始一段 30 秒盲听");
   expect(enText).not.toContain("英语工作台就绪");
+  expect(enText).not.toContain("英语学习模块待接入");
 
   // R8: Attempting to configure koe-cdn.eruoo.dev as sync endpoint is rejected inline.
   await app.press("id:sync-dot-trigger");
@@ -224,4 +227,26 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and placeholders
     "同步节点仅允许 https://koe-api.eruoo.dev",
   );
   expect(app.requests()).toHaveLength(0);
+});
+
+test("EN desktop shell slots: renders isolated EN sidebar progress/queue and syncs selection with workspace", async () => {
+  const app = await open("./App.tsx", {
+    width: 1024,
+    height: 768,
+    colorScheme: "light",
+  });
+
+  await app.press("id:channel-tab-en");
+  await app.waitFor("id:en-home-view");
+  expect(app.shows("id:en-sidebar-extra")).toBe(true);
+  expect(app.shows("id:en-sidebar-summary")).toBe(true);
+  expect(app.shows("id:en-sidebar-queue")).toBe(true);
+
+  const sidebarLayout = app.layout("id:desktop-sidebar");
+  expect(sidebarLayout?.width).toBe(248);
+
+  // Clicking a segment in the EN desktop sidebar enters Step 1 blind listening in the main workspace.
+  await app.press("id:en-sidebar-item-en-02-prompt-caching-in-practice");
+  await app.waitFor("id:en-blind-view");
+  expect(app.texts().join(" ")).toContain("Prompt Caching in Practice");
 });

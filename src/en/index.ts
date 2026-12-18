@@ -41,3 +41,41 @@ export {
 } from "./seed-schema.ts";
 
 export { EN_SEED_SCRIPTS } from "./seed-scripts.ts";
+
+export {
+  breakdownCacheKey,
+  createEnSeedLoader,
+  EN_DEFAULT_CDN_BASE_URL,
+  EN_DEFAULT_WAVEFORM_BAR_COUNT,
+  EN_HOT_DATA_BUDGET_BYTES,
+  EN_SEED_STORAGE_KEYS,
+  EnSeedLoader,
+  generateFallbackWaveformBars,
+  resolveBuiltinSegments,
+  resolveManifestSegments,
+  timingsCacheKey,
+  toBlindSegmentView,
+  waveformCacheKey,
+  type EnBlindSegmentView,
+  type EnCacheWriteResult,
+  type EnLoadedCatalog,
+  type EnRemoteFetchResult,
+  type EnResolvedSegment,
+  type EnSeedLoaderOptions,
+} from "./seed-loader.ts";
+
+export {
+  createEnStore,
+  EN_BLIND_PROGRESS_STORAGE_KEY,
+  EN_REWIND_SECONDS,
+  EnStore,
+  type EnBlindProgressDocument,
+  type EnBlindSegmentRecord,
+  type EnPlaybackRate,
+  type EnPlaybackStatus,
+  type EnSelfRating,
+  type EnStoreOptions,
+  type EnStoreState,
+  type EnTierFilter,
+  type EnWorkspaceStage,
+} from "./en-store.ts";
