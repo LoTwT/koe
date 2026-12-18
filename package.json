@@ -7,11 +7,14 @@
     "build": "nsh build",
     "build:web": "node scripts/web/build-web.mjs",
     "verify:web": "node scripts/web/verify-web.mjs",
+    "build:release": "node scripts/release/build-release.mjs",
+    "verify:release": "node scripts/release/verify-release.mjs",
     "check": "nsh check --tsc ./node_modules/.bin/tsc",
     "check:ts7": "nsh check",
     "typecheck": "tsc --noEmit",
     "test:nsh": "nsh test",
     "test:node": "node --test src/core/core.node.spec.mjs",
+    "test:e2e": "node --test scripts/release/sync-e2e.node.spec.mjs",
     "test": "pnpm run test:nsh && pnpm run test:node"
   },
   "dependencies": {

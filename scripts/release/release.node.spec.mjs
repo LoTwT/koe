@@ -1,0 +1,858 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { brotliCompressSync, gzipSync } from "node:zlib";
+
+import {
+  KOE_APP_ID,
+  MANAGED_RELEASE_MARKER_FILE,
+  RELEASE_MANIFEST_FILE,
+  REPO_ROOT,
+  buildRelease,
+  checkTargetReleaseDirSafety,
+  parseArgs as parseBuildArgs,
+  publishStagedTargetDir,
+  validateOutDir,
+} from "./build-release.mjs";
+import {
+  MANAGED_RELEASE_MARKER_OWNER,
+  computeArtifactDigest,
+  createManagedMarkerContent,
+  readNshConfig,
+} from "./release-common.mjs";
+import {
+  compareBuildToolsVersionsDesc,
+  findAapt2Binary,
+  parseAapt2Badging,
+  parseArgs as parseVerifyArgs,
+  verifyAndroidRelease,
+  verifyMacosRelease,
+  verifyRelease,
+  verifyReleaseManifest,
+} from "./verify-release.mjs";
+
+const NSH_CONFIG = readNshConfig(REPO_ROOT);
+
+const VALID_PLIST = {
+  CFBundleName: NSH_CONFIG.name,
+  CFBundleIdentifier: NSH_CONFIG.id,
+  CFBundleShortVersionString: NSH_CONFIG.version,
+  CFBundleVersion: String(NSH_CONFIG.build),
+  CFBundleExecutable: NSH_CONFIG.name,
+};
+
+const VALID_AAPT2_BADGING = [
+  `package: name='${NSH_CONFIG.id}' versionCode='${NSH_CONFIG.build}' versionName='${NSH_CONFIG.version}' platformBuildVersionName='16' compileSdkVersion='36'`,
+  "sdkVersion:'28'",
+  `targetSdkVersion:'${NSH_CONFIG.androidTargetSdk}'`,
+  "application-label:'koe'",
+  "native-code: 'arm64-v8a'",
+].join("\n");
+
+function makeTempDir(prefix = "koe-release-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createFakeMacosApp(appPath, execName = NSH_CONFIG.name) {
+  const contentsDir = path.join(appPath, "Contents");
+  const macosDir = path.join(contentsDir, "MacOS");
+  fs.mkdirSync(macosDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(contentsDir, "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict></dict></plist>\n`,
+    "utf8",
+  );
+  const execPath = path.join(macosDir, execName);
+  fs.writeFileSync(execPath, "#!/bin/sh\necho koe\n", "utf8");
+  fs.chmodSync(execPath, 0o755);
+}
+
+function createMinimalValidWebSite(siteDir) {
+  fs.mkdirSync(path.join(siteDir, "browser.0123456789"), { recursive: true });
+  fs.mkdirSync(path.join(siteDir, "facades"), { recursive: true });
+
+  const realHeaders = fs.readFileSync(
+    path.join(REPO_ROOT, "web", "_headers"),
+    "utf8",
+  );
+  const realManifest = fs.readFileSync(
+    path.join(REPO_ROOT, "web", "manifest.webmanifest"),
+    "utf8",
+  );
+  const realMediaSession = fs.readFileSync(
+    path.join(REPO_ROOT, "web", "media-session.js"),
+    "utf8",
+  );
+
+  fs.writeFileSync(path.join(siteDir, "_headers"), realHeaders, "utf8");
+  fs.writeFileSync(
+    path.join(siteDir, "manifest.webmanifest"),
+    realManifest,
+    "utf8",
+  );
+
+  // Create minimal reachable ESM graph expected by verify-web.mjs.
+  fs.writeFileSync(
+    path.join(siteDir, "facades", "nsh.0123456789.js"),
+    "export const version = 1;\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "browser.0123456789", "runtime.js"),
+    "export function boot() {}\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "app.0123456789.js"),
+    'import "./facades/nsh.0123456789.js";\nexport default function App() {}\n',
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "host.0123456789.js"),
+    realMediaSession,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "nsh.0123456789.js"),
+    'import "./browser.0123456789/runtime.js";\nexport function start() {}\n',
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "nsh.0123456789.wasm"),
+    Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "nsh-start.0123456789.js"),
+    'import "./nsh.0123456789.js";\nimport "./app.0123456789.js";\nimport "./host.0123456789.js";\n',
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "nsh-prefetch.0123456789.js"),
+    "export const prefetch = [];\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "nsh-page.0123456789.css"),
+    "body { margin: 0; }\n",
+    "utf8",
+  );
+
+  const appConfig = {
+    id: KOE_APP_ID,
+    name: "koe",
+    code: "./app.0123456789.js",
+    host: "./host.0123456789.js",
+    runtime: "./nsh.0123456789.js",
+    wasm: "./nsh.0123456789.wasm",
+  };
+  const fetchConfig = ["./nsh.0123456789.wasm"];
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self' https://koe-api.eruoo.dev https://koe-cdn.eruoo.dev">
+<meta name="theme-color" content="#F8F8F7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131318" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="koe">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="stylesheet" href="./nsh-page.0123456789.css">
+<script type="application/json" id="nsh-app">${JSON.stringify(appConfig)}</script>
+<script type="application/json" id="nsh-fetch">${JSON.stringify(fetchConfig)}</script>
+<script type="module" src="./nsh-start.0123456789.js"></script>
+</head>
+<body></body>
+</html>
+`;
+  const htmlBuf = Buffer.from(html, "utf8");
+  fs.writeFileSync(path.join(siteDir, "index.html"), htmlBuf);
+  fs.writeFileSync(
+    path.join(siteDir, "index.html.gz"),
+    gzipSync(htmlBuf, { level: 9 }),
+  );
+  fs.writeFileSync(
+    path.join(siteDir, "index.html.br"),
+    brotliCompressSync(htmlBuf),
+  );
+}
+
+function createFakeBuilderDeps() {
+  const calls = [];
+  const runNsh = (args) => {
+    calls.push(args);
+    const outIdx = args.indexOf("--out");
+    const rawOut = args[outIdx + 1];
+    const targetIdx = args.indexOf("--target");
+    const target = args[targetIdx + 1];
+    if (target === "macos") {
+      createFakeMacosApp(path.join(rawOut, `${NSH_CONFIG.name}.app`));
+    } else if (target === "android") {
+      fs.writeFileSync(
+        path.join(rawOut, `${NSH_CONFIG.name}.apk`),
+        Buffer.from("PK\x03\x04fake-android-apk-bytes"),
+      );
+    }
+  };
+  const buildWebFn = ({ outDir }) => {
+    const siteDir = path.join(outDir, NSH_CONFIG.name);
+    createMinimalValidWebSite(siteDir);
+    return { outDir, siteDir, hostModule: "./host.0123456789.js" };
+  };
+  return { calls, runNsh, buildWebFn };
+}
+
+function createMockExecCmd({
+  plist = VALID_PLIST,
+  codesignStatus = 0,
+  codesignStderr = "",
+  aapt2Stdout = VALID_AAPT2_BADGING,
+  aapt2Status = 0,
+} = {}) {
+  return (cmd) => {
+    if (cmd === "plutil") {
+      return {
+        status: 0,
+        stdout: JSON.stringify(plist),
+        stderr: "",
+        error: null,
+      };
+    }
+    if (cmd === "codesign") {
+      return {
+        status: codesignStatus,
+        stdout: "",
+        stderr: codesignStderr,
+        error: null,
+      };
+    }
+    if (cmd.endsWith("aapt2")) {
+      return {
+        status: aapt2Status,
+        stdout: aapt2Stdout,
+        stderr: aapt2Status === 0 ? "" : "aapt2 error",
+        error: null,
+      };
+    }
+    throw new Error(`Unexpected command in mock execCmd: ${cmd}`);
+  };
+}
+
+describe("build-release.mjs CLI validation and path safety", () => {
+  it("parses valid target and out arguments with safe defaults", () => {
+    const def = parseBuildArgs([], REPO_ROOT);
+    assert.equal(def.showHelp, false);
+    assert.equal(def.target, "all");
+    assert.deepEqual(def.targets, ["macos", "android", "web"]);
+    assert.equal(def.outDir, path.join(REPO_ROOT, "dist", "release"));
+
+    const custom = parseBuildArgs(
+      ["--target", "android", "--out", "/tmp/koe-rel-custom"],
+      REPO_ROOT,
+    );
+    assert.deepEqual(custom.targets, ["android"]);
+    assert.equal(custom.outDir, path.resolve("/tmp/koe-rel-custom"));
+
+    const eqForm = parseBuildArgs(
+      ["--target=macos", "--out=/tmp/koe-rel-eq"],
+      REPO_ROOT,
+    );
+    assert.deepEqual(eqForm.targets, ["macos"]);
+    assert.equal(eqForm.outDir, path.resolve("/tmp/koe-rel-eq"));
+
+    const help = parseBuildArgs(["--help"], REPO_ROOT);
+    assert.equal(help.showHelp, true);
+  });
+
+  it("rejects flag-like values (--out=--help), empty values, unknown flags, and invalid targets", () => {
+    assert.throws(() => parseBuildArgs(["--out=--help"]), /Missing or invalid/);
+    assert.throws(() => parseBuildArgs(["--out="]), /Missing or invalid/);
+    assert.throws(() => parseBuildArgs(["--out", "-h"]), /Missing or invalid/);
+    assert.throws(() => parseBuildArgs(["--out"]), /Missing or invalid/);
+    assert.throws(() => parseBuildArgs(["--target=ios"]), /Unknown --target/);
+    assert.throws(
+      () => parseBuildArgs(["--target=-h"]),
+      /Missing or invalid/,
+    );
+    assert.throws(() => parseBuildArgs(["--bogus"]), /Unknown argument/);
+  });
+
+  it("rejects dangerous output paths: /, ., .., home dir, repo root, and repo ancestor", () => {
+    assert.throws(() => validateOutDir("", REPO_ROOT), /non-empty/);
+    assert.throws(() => validateOutDir("   ", REPO_ROOT), /non-empty/);
+    assert.throws(() => validateOutDir("-bad", REPO_ROOT), /start with '-'/);
+    assert.throws(() => validateOutDir("/", REPO_ROOT), /filesystem root/);
+    assert.throws(() => validateOutDir(".", REPO_ROOT), /dangerous/);
+    assert.throws(() => validateOutDir("..", REPO_ROOT), /dangerous/);
+    assert.throws(
+      () => validateOutDir(os.homedir(), REPO_ROOT),
+      /home directory/,
+    );
+    assert.throws(
+      () => validateOutDir(REPO_ROOT, REPO_ROOT),
+      /repository root/,
+    );
+    assert.throws(
+      () => validateOutDir(path.dirname(REPO_ROOT), REPO_ROOT),
+      /repository root or its ancestor/,
+    );
+  });
+
+  it("refuses unmanaged sentinel directories and symlink targets without deleting or modifying them", () => {
+    const sandbox = makeTempDir("koe-rel-safety-");
+    try {
+      // 1. Unmanaged root sentinel directory.
+      const unmanagedRoot = path.join(sandbox, "unmanaged-root");
+      fs.mkdirSync(unmanagedRoot, { recursive: true });
+      const sentinelFile = path.join(unmanagedRoot, "important-sentinel.txt");
+      fs.writeFileSync(sentinelFile, "DO_NOT_DELETE", "utf8");
+
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "macos",
+            outDir: unmanagedRoot,
+            runNsh,
+            buildWebFn,
+            quiet: true,
+          }),
+        /Refusing to overwrite unmanaged directory/,
+      );
+      assert.equal(fs.readFileSync(sentinelFile, "utf8"), "DO_NOT_DELETE");
+
+      // 2. Managed root but unmanaged target subdirectory sentinel.
+      const managedRoot = path.join(sandbox, "managed-root");
+      fs.mkdirSync(path.join(managedRoot, "macos"), { recursive: true });
+      fs.writeFileSync(
+        path.join(managedRoot, MANAGED_RELEASE_MARKER_FILE),
+        createManagedMarkerContent({
+          scope: "root",
+          appId: KOE_APP_ID,
+          version: NSH_CONFIG.version,
+          build: NSH_CONFIG.build,
+        }),
+        "utf8",
+      );
+      const subSentinel = path.join(managedRoot, "macos", "user-data.txt");
+      fs.writeFileSync(subSentinel, "KEEP_ME", "utf8");
+
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "macos",
+            outDir: managedRoot,
+            runNsh,
+            buildWebFn,
+            quiet: true,
+          }),
+        /Refusing to overwrite unmanaged directory/,
+      );
+      assert.equal(fs.readFileSync(subSentinel, "utf8"), "KEEP_ME");
+
+      // 3. Symlink as `<out>` target.
+      const realDir = path.join(sandbox, "real-dir");
+      fs.mkdirSync(realDir, { recursive: true });
+      const symlinkOut = path.join(sandbox, "symlink-out");
+      fs.symlinkSync(realDir, symlinkOut);
+      const symCheck = checkTargetReleaseDirSafety(symlinkOut, "root");
+      assert.equal(symCheck.safe, false);
+      assert.match(symCheck.reason, /symlink/i);
+
+      // 4. Symlinked `.koe-release-build.json` marker inside target dir.
+      const spoofDir = path.join(sandbox, "spoof-target");
+      fs.mkdirSync(spoofDir, { recursive: true });
+      const externalMarker = path.join(sandbox, "ext-marker.json");
+      fs.writeFileSync(
+        externalMarker,
+        createManagedMarkerContent({
+          scope: "android",
+          appId: KOE_APP_ID,
+          version: NSH_CONFIG.version,
+          build: NSH_CONFIG.build,
+        }),
+        "utf8",
+      );
+      fs.symlinkSync(
+        externalMarker,
+        path.join(spoofDir, MANAGED_RELEASE_MARKER_FILE),
+      );
+      const spoofCheck = checkTargetReleaseDirSafety(spoofDir, "android");
+      assert.equal(spoofCheck.safe, false);
+      assert.match(spoofCheck.reason, /symlink/i);
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back cleanly on atomic swap failure and preserves existing managed output on partial build failure", () => {
+    const sandbox = makeTempDir("koe-rel-rollback-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      // First build succeeds.
+      const initial = buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+      assert.deepEqual(initial.targets, ["macos", "android", "web"]);
+      const origApk = fs.readFileSync(path.join(outDir, "android", "koe.apk"));
+
+      // Second build fails during android -> existing release in outDir remains untouched.
+      assert.throws(
+        () =>
+          buildRelease({
+            target: "all",
+            outDir,
+            runNsh: (args) => {
+              if (args.includes("android")) {
+                throw new Error("Simulated Android packager failure");
+              }
+              return runNsh(args);
+            },
+            buildWebFn,
+            quiet: true,
+          }),
+        /Simulated Android packager failure/,
+      );
+      assert.deepEqual(
+        fs.readFileSync(path.join(outDir, "android", "koe.apk")),
+        origApk,
+      );
+
+      // Direct publishStagedTargetDir rollback test when second rename fails.
+      const stagedNew = path.join(sandbox, "staged-android-new");
+      fs.mkdirSync(stagedNew, { recursive: true });
+      fs.writeFileSync(path.join(stagedNew, "koe.apk"), "NEW_APK", "utf8");
+      fs.writeFileSync(
+        path.join(stagedNew, MANAGED_RELEASE_MARKER_FILE),
+        createManagedMarkerContent({
+          scope: "android",
+          appId: KOE_APP_ID,
+          version: NSH_CONFIG.version,
+          build: NSH_CONFIG.build,
+        }),
+        "utf8",
+      );
+
+      let renameCount = 0;
+      const failingFs = {
+        ...fs,
+        renameSync(src, dst) {
+          renameCount += 1;
+          // 1: staged -> ready, 2: target -> backup, 3: ready -> target (fail!), 4: backup -> target (rollback)
+          if (renameCount === 3) {
+            const err = new Error("Simulated EACCES during swap");
+            err.code = "EACCES";
+            throw err;
+          }
+          return fs.renameSync(src, dst);
+        },
+      };
+
+      assert.throws(
+        () =>
+          publishStagedTargetDir({
+            stagedTargetDir: stagedNew,
+            outDir,
+            targetDir: path.join(outDir, "android"),
+            target: "android",
+            fsOps: failingFs,
+          }),
+        /Simulated EACCES/,
+      );
+
+      // Original android/koe.apk must have been rolled back verbatim!
+      assert.deepEqual(
+        fs.readFileSync(path.join(outDir, "android", "koe.apk")),
+        origApk,
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("verify-release.mjs positive and negative verification suite", () => {
+  it("passes full 3-target verification on a valid staged release bundle with manifest checksums", () => {
+    const sandbox = makeTempDir("koe-rel-verify-ok-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { calls, runNsh, buildWebFn } = createFakeBuilderDeps();
+
+      const built = buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // Verify exact nsh invocation flags for macOS (--sign -) and Android (--abi arm64-v8a).
+      const macCall = calls.find((a) => a.includes("macos"));
+      assert.ok(macCall && macCall.includes("--sign") && macCall.includes("-"));
+      const androidCall = calls.find((a) => a.includes("android"));
+      assert.ok(
+        androidCall &&
+          androidCall.includes("--abi") &&
+          androidCall.includes("arm64-v8a"),
+      );
+
+      const res = verifyRelease(outDir, {
+        target: "all",
+        execCmd: createMockExecCmd(),
+        aapt2Bin: "/mock/aapt2",
+      });
+      assert.equal(res.ok, true, `Unexpected errors: ${res.errors.join("; ")}`);
+      assert.equal(res.summary.manifestVerified, true);
+      assert.equal(res.summary.macos.bundleId, KOE_APP_ID);
+      assert.equal(res.summary.macos.codesignOk, true);
+      assert.equal(res.summary.android.packageName, KOE_APP_ID);
+      assert.equal(res.summary.android.targetSdkVersion, "36");
+      assert.deepEqual(res.summary.android.nativeCodes, ["arm64-v8a"]);
+      assert.equal(res.summary.web.hostModule, "./host.0123456789.js");
+
+      // Confirm manifest metadata and managed marker fields.
+      const manifest = JSON.parse(
+        fs.readFileSync(built.manifestPath, "utf8"),
+      );
+      assert.equal(manifest.appId, KOE_APP_ID);
+      assert.equal(manifest.version, NSH_CONFIG.version);
+      assert.equal(manifest.build, NSH_CONFIG.build);
+      assert.deepEqual(manifest.targets, ["macos", "android", "web"]);
+
+      const rootMarker = JSON.parse(
+        fs.readFileSync(path.join(outDir, MANAGED_RELEASE_MARKER_FILE), "utf8"),
+      );
+      assert.equal(rootMarker.managedBy, MANAGED_RELEASE_MARKER_OWNER);
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tampered macOS Info.plist bundle ID, version, missing/non-executable binary, and failed codesign", () => {
+    const sandbox = makeTempDir("koe-rel-macos-neg-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      buildRelease({
+        target: "macos",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // Wrong bundle ID.
+      const badId = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({
+          plist: { ...VALID_PLIST, CFBundleIdentifier: "com.wrong.app" },
+        }),
+      });
+      assert.equal(badId.ok, false);
+      assert.ok(badId.errors.some((e) => e.includes("CFBundleIdentifier")));
+
+      // Wrong version.
+      const badVer = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({
+          plist: { ...VALID_PLIST, CFBundleShortVersionString: "9.9.9" },
+        }),
+      });
+      assert.equal(badVer.ok, false);
+      assert.ok(
+        badVer.errors.some((e) => e.includes("CFBundleShortVersionString")),
+      );
+
+      // Failed codesign.
+      const badSign = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd({
+          codesignStatus: 1,
+          codesignStderr: "code object is not signed at all",
+        }),
+      });
+      assert.equal(badSign.ok, false);
+      assert.ok(badSign.errors.some((e) => e.includes("codesign")));
+
+      // Non-executable binary.
+      const execPath = path.join(
+        outDir,
+        "macos",
+        "koe.app",
+        "Contents",
+        "MacOS",
+        "koe",
+      );
+      fs.chmodSync(execPath, 0o644);
+      const nonExec = verifyMacosRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        execCmd: createMockExecCmd(),
+      });
+      assert.equal(nonExec.ok, false);
+      assert.ok(nonExec.errors.some((e) => e.includes("not executable")));
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tampered aapt2 package name, targetSdk, wrong/extra native-code ABI, and missing APK", () => {
+    const sandbox = makeTempDir("koe-rel-android-neg-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      buildRelease({
+        target: "android",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      // Wrong package name.
+      const badPkg = verifyAndroidRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        aapt2Bin: "/mock/aapt2",
+        execCmd: createMockExecCmd({
+          aapt2Stdout: VALID_AAPT2_BADGING.replace(
+            `name='${NSH_CONFIG.id}'`,
+            "name='com.evil.koe'",
+          ),
+        }),
+      });
+      assert.equal(badPkg.ok, false);
+      assert.ok(badPkg.errors.some((e) => e.includes("package name")));
+
+      // Wrong targetSdkVersion.
+      const badSdk = verifyAndroidRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        aapt2Bin: "/mock/aapt2",
+        execCmd: createMockExecCmd({
+          aapt2Stdout: VALID_AAPT2_BADGING.replace(
+            "targetSdkVersion:'36'",
+            "targetSdkVersion:'34'",
+          ),
+        }),
+      });
+      assert.equal(badSdk.ok, false);
+      assert.ok(badSdk.errors.some((e) => e.includes("targetSdkVersion")));
+
+      // Extra unexpected ABI alongside arm64-v8a.
+      const extraAbi = verifyAndroidRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        aapt2Bin: "/mock/aapt2",
+        execCmd: createMockExecCmd({
+          aapt2Stdout: VALID_AAPT2_BADGING.replace(
+            "native-code: 'arm64-v8a'",
+            "native-code: 'arm64-v8a' 'armeabi-v7a'",
+          ),
+        }),
+      });
+      assert.equal(extraAbi.ok, false);
+      assert.ok(extraAbi.errors.some((e) => e.includes("unexpected ABI")));
+
+      // Wrong ABI only.
+      const wrongAbi = verifyAndroidRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        aapt2Bin: "/mock/aapt2",
+        execCmd: createMockExecCmd({
+          aapt2Stdout: VALID_AAPT2_BADGING.replace(
+            "native-code: 'arm64-v8a'",
+            "native-code: 'x86_64'",
+          ),
+        }),
+      });
+      assert.equal(wrongAbi.ok, false);
+      assert.ok(wrongAbi.errors.some((e) => e.includes("missing required ABI")));
+
+      // Missing APK.
+      fs.rmSync(path.join(outDir, "android", "koe.apk"));
+      const missingApk = verifyAndroidRelease(outDir, {
+        nshConfig: NSH_CONFIG,
+        aapt2Bin: "/mock/aapt2",
+        execCmd: createMockExecCmd(),
+      });
+      assert.equal(missingApk.ok, false);
+      assert.ok(missingApk.errors.some((e) => e.includes("Missing or invalid")));
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-discovers latest semver build-tools/*/aapt2 and respects AAPT2_BIN override", () => {
+    const sandbox = makeTempDir("koe-rel-aapt2-find-");
+    try {
+      const sdkRoot = path.join(sandbox, "sdk");
+      for (const ver of ["9.0.0", "35.0.0", "36.0.0"]) {
+        const bin = path.join(sdkRoot, "build-tools", ver, "aapt2");
+        fs.mkdirSync(path.dirname(bin), { recursive: true });
+        fs.writeFileSync(bin, "#!/bin/sh\n", "utf8");
+        fs.chmodSync(bin, 0o755);
+      }
+
+      assert.deepEqual(
+        ["9.0.0", "35.0.0", "36.0.0"].sort(compareBuildToolsVersionsDesc),
+        ["36.0.0", "35.0.0", "9.0.0"],
+      );
+
+      const foundSdk = findAapt2Binary({
+        env: { ANDROID_HOME: sdkRoot, PATH: "" },
+        homedir: sandbox,
+      });
+      assert.equal(foundSdk.error, null);
+      assert.equal(
+        foundSdk.bin,
+        path.join(sdkRoot, "build-tools", "36.0.0", "aapt2"),
+      );
+
+      // Explicit AAPT2_BIN override takes precedence.
+      const customBin = path.join(sandbox, "custom-aapt2");
+      fs.writeFileSync(customBin, "#!/bin/sh\n", "utf8");
+      fs.chmodSync(customBin, 0o755);
+      const foundOverride = findAapt2Binary({
+        env: { AAPT2_BIN: customBin, ANDROID_HOME: sdkRoot, PATH: "" },
+        homedir: sandbox,
+      });
+      assert.equal(foundOverride.bin, customBin);
+
+      // Invalid AAPT2_BIN reports explicit error.
+      const missingOverride = findAapt2Binary({
+        env: { AAPT2_BIN: path.join(sandbox, "does-not-exist"), PATH: "" },
+        homedir: sandbox,
+      });
+      assert.equal(missingOverride.bin, null);
+      assert.match(missingOverride.error, /AAPT2_BIN/);
+
+      // Badging parser unit check.
+      const parsed = parseAapt2Badging(VALID_AAPT2_BADGING);
+      assert.equal(parsed.packageName, NSH_CONFIG.id);
+      assert.equal(parsed.versionCode, String(NSH_CONFIG.build));
+      assert.equal(parsed.versionName, NSH_CONFIG.version);
+      assert.equal(parsed.targetSdkVersion, "36");
+      assert.deepEqual(parsed.nativeCodes, ["arm64-v8a"]);
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tampered release-manifest.json SHA-256, size mismatch, path traversal, and missing artifacts", () => {
+    const sandbox = makeTempDir("koe-rel-manifest-neg-");
+    try {
+      const outDir = path.join(sandbox, "release");
+      const { runNsh, buildWebFn } = createFakeBuilderDeps();
+      buildRelease({
+        target: "all",
+        outDir,
+        runNsh,
+        buildWebFn,
+        quiet: true,
+      });
+
+      const manifestPath = path.join(outDir, RELEASE_MANIFEST_FILE);
+      const original = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+
+      // 1. Tampered SHA-256 for android APK.
+      const badSha = structuredClone(original);
+      badSha.artifacts.android.sha256 = "0".repeat(64);
+      fs.writeFileSync(manifestPath, JSON.stringify(badSha, null, 2), "utf8");
+      const resSha = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resSha.ok, false);
+      assert.ok(resSha.errors.some((e) => e.includes("sha256 mismatch")));
+
+      // 2. Path traversal in manifest.
+      const badTraversal = structuredClone(original);
+      badTraversal.artifacts.android.path = "../escape.apk";
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(badTraversal, null, 2),
+        "utf8",
+      );
+      const resTrav = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resTrav.ok, false);
+      assert.ok(resTrav.errors.some((e) => e.includes("escapes release directory")));
+
+      // 3. Restore valid manifest, then tamper a file inside macos/koe.app -> detected!
+      fs.writeFileSync(manifestPath, JSON.stringify(original, null, 2), "utf8");
+      const appExec = path.join(
+        outDir,
+        "macos",
+        "koe.app",
+        "Contents",
+        "MacOS",
+        "koe",
+      );
+      fs.appendFileSync(appExec, "# tampered\n");
+      const resTamperedBundle = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resTamperedBundle.ok, false);
+      assert.ok(
+        resTamperedBundle.errors.some((e) => e.includes("sha256 mismatch")),
+      );
+
+      // 4. Delete declared artifact -> detected!
+      fs.rmSync(path.join(outDir, "android", "koe.apk"));
+      const resMissing = verifyReleaseManifest(outDir, {
+        targets: ["macos", "android", "web"],
+        nshConfig: NSH_CONFIG,
+      });
+      assert.equal(resMissing.ok, false);
+      assert.ok(resMissing.errors.some((e) => e.includes("does not exist")));
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("verify-release.mjs CLI parser rejects bad flags and returns non-zero exit code on missing directory", () => {
+    assert.throws(() => parseVerifyArgs(["--target=ios"]), /Unknown --target/);
+    assert.throws(() => parseVerifyArgs(["--unknown"]), /Unknown argument/);
+    assert.throws(
+      () => parseVerifyArgs(["/tmp/a", "/tmp/b"]),
+      /extra positional/,
+    );
+
+    const cliRes = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "scripts", "release", "verify-release.mjs"),
+        "--target",
+        "all",
+        path.join(os.tmpdir(), "koe-nonexistent-release-dir-999999"),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(cliRes.status, 0);
+    assert.match(cliRes.stderr, /does not exist/);
+
+    // Verify computeArtifactDigest is deterministic across repeated calls.
+    const tmpDir = makeTempDir("koe-rel-digest-");
+    try {
+      fs.writeFileSync(path.join(tmpDir, "b.txt"), "hello", "utf8");
+      fs.writeFileSync(path.join(tmpDir, "a.txt"), "world", "utf8");
+      const d1 = computeArtifactDigest(tmpDir);
+      const d2 = computeArtifactDigest(tmpDir);
+      assert.deepEqual(d1, d2);
+      assert.equal(d1.sizeBytes, 10);
+      assert.equal(d1.fileCount, 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
