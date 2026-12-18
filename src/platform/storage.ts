@@ -454,38 +454,101 @@ export class KoeStorage {
       }
     }
 
-    const writtenEntityIds: string[] = [];
-    const touchedBuckets: string[] = [];
     const bucketKeys = Array.from(grouped.keys()).sort((a, b) =>
       a < b ? -1 : a > b ? 1 : 0,
     );
 
-    for (let i = 0; i < bucketKeys.length; i += 1) {
-      const bucketKey = bucketKeys[i];
+    // Record exact pre-batch raw values for every affected bucket before writing
+    // so any mid-batch quota or backend failure can roll back prior buckets atomically.
+    const prepared: Array<{
+      readonly bucketKey: string;
+      readonly items: readonly EntitySnapshot[];
+      readonly originalRaw: string | null;
+      readonly nextBucket: CardBucketMap;
+    }> = [];
+
+    for (const bucketKey of bucketKeys) {
       const items = grouped.get(bucketKey)!;
-      const bucket = await this.readCardBucket(bucketKey);
+      const originalRaw = await this.backend.getItem(bucketKey);
+      const parsed = parseJsonSafe<unknown>(originalRaw);
+      const nextBucket: CardBucketMap = isPlainRecord(parsed)
+        ? { ...(parsed as CardBucketMap) }
+        : {};
       for (const item of items) {
-        bucket[item.entity_id] = item;
+        nextBucket[item.entity_id] = item;
       }
-      const result = await this.writeJsonSafe(bucketKey, bucket);
+      prepared.push({ bucketKey, items, originalRaw, nextBucket });
+    }
+
+    const committed: Array<{
+      readonly bucketKey: string;
+      readonly originalRaw: string | null;
+    }> = [];
+
+    const rollbackCommitted = async (): Promise<void> => {
+      let rollbackErr: unknown = null;
+      // Remove newly created buckets first to reclaim quota before restoring existing buckets.
+      for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+        const entry = committed[idx];
+        if (entry.originalRaw !== null) {
+          continue;
+        }
+        try {
+          await this.backend.removeItem(entry.bucketKey);
+        } catch (err) {
+          rollbackErr ??= err;
+        }
+      }
+      for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+        const entry = committed[idx];
+        if (entry.originalRaw === null) {
+          continue;
+        }
+        try {
+          await this.backend.setItem(entry.bucketKey, entry.originalRaw);
+        } catch (err) {
+          rollbackErr ??= err;
+        }
+      }
+      if (rollbackErr !== null) {
+        throw rollbackErr;
+      }
+    };
+
+    const writtenEntityIds: string[] = [];
+    const touchedBuckets: string[] = [];
+
+    for (const entry of prepared) {
+      let result: StorageWriteResult;
+      try {
+        result = await this.writeJsonSafe(entry.bucketKey, entry.nextBucket);
+      } catch (err) {
+        await rollbackCommitted();
+        throw err;
+      }
       if (!result.ok) {
+        await rollbackCommitted();
         const failedEntityIds: string[] = [];
-        for (let j = i; j < bucketKeys.length; j += 1) {
-          for (const remaining of grouped.get(bucketKeys[j])!) {
-            failedEntityIds.push(remaining.entity_id);
+        for (const itemEntry of prepared) {
+          for (const item of itemEntry.items) {
+            failedEntityIds.push(item.entity_id);
           }
         }
         return {
           ok: false,
           code: "ERR_NSH_QUOTA_EXCEEDED",
           error: result.error,
-          writtenEntityIds,
+          writtenEntityIds: [],
           failedEntityIds,
           previousPreserved: true,
         };
       }
-      touchedBuckets.push(bucketKey);
-      for (const item of items) {
+      committed.push({
+        bucketKey: entry.bucketKey,
+        originalRaw: entry.originalRaw,
+      });
+      touchedBuckets.push(entry.bucketKey);
+      for (const item of entry.items) {
         writtenEntityIds.push(item.entity_id);
       }
     }

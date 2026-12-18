@@ -328,7 +328,7 @@ export function registerCoreTestCases(
     );
   });
 
-  register("Sync contract: batch size <= 50 validation, invalid event rejection, and gapped cursor/watermark", () => {
+  register(`Sync contract: batch size <= ${MAX_SYNC_BATCH_SIZE} validation, invalid event rejection, and gapped cursor/watermark`, () => {
     const ulid = createMonotonicUlidFactory({ randomBytes: fixedBytes(0x11) });
     const makeEvents = (count: number): ReviewEvent[] =>
       Array.from({ length: count }, (_, idx) => ({
@@ -348,14 +348,14 @@ export function registerCoreTestCases(
       cursor: 0,
       events: makeEvents(MAX_SYNC_BATCH_SIZE),
     });
-    assertEqual(okBatch.ok, true, "50-event batch must pass");
+    assertEqual(okBatch.ok, true, `${MAX_SYNC_BATCH_SIZE}-event batch must pass`);
 
     const oversized = validateSyncRequest({
       device_id: "mac-1",
       cursor: 0,
       events: makeEvents(MAX_SYNC_BATCH_SIZE + 1),
     });
-    assertEqual(oversized.ok, false, "51-event batch must fail");
+    assertEqual(oversized.ok, false, `${MAX_SYNC_BATCH_SIZE + 1}-event batch must fail`);
     if (!oversized.ok) {
       assertEqual(oversized.code, "BATCH_TOO_LARGE", "oversized error code");
     }

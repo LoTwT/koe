@@ -109,6 +109,7 @@ function validateSeekSeconds(seconds: number): number {
  */
 export class VoicePlayer {
   private readonly createPlayer: AudioPlayerFactory;
+  private readonly defaultRate: number;
   private activePlayer: AudioPlayerLike | null = null;
   private activePlayerDisposed = false;
   private activeUnsubs: Array<() => void> = [];
@@ -147,7 +148,8 @@ export class VoicePlayer {
     this.createPlayer =
       options.createPlayer ??
       ((src, playerOptions) => new AudioPlayer(src, playerOptions));
-    this.playbackRate = validateRate(options.defaultRate ?? 1.0);
+    this.defaultRate = validateRate(options.defaultRate ?? 1.0);
+    this.playbackRate = this.defaultRate;
     this.playbackVolume = validateVolume(options.defaultVolume ?? 1.0);
   }
 
@@ -223,10 +225,13 @@ export class VoicePlayer {
       throw new RangeError("VoicePlayer.play requires a non-empty source");
     }
 
+    const isSourceSwitch = this.currentSrc !== src;
     const nextRate =
       options.rate !== undefined
         ? validateRate(options.rate)
-        : this.playbackRate;
+        : isSourceSwitch
+          ? this.defaultRate
+          : this.playbackRate;
     const nextVolume =
       options.volume !== undefined
         ? validateVolume(options.volume)

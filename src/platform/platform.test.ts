@@ -165,6 +165,103 @@ test("Storage: catches ERR_NSH_QUOTA_EXCEEDED structurally and preserves existin
   expect(await storage.getSnapshot("ja:a")).toEqual(initialSnap);
 });
 
+test("Storage: putSnapshots rolls back earlier buckets atomically on 2nd-bucket quota failure (new and existing buckets)", async () => {
+  // Pick two entities guaranteed to hash into distinct sorted cards:xx buckets.
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const distinctByBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const bucketKey = cardBucketKey(id);
+    if (!distinctByBucket.has(bucketKey)) {
+      distinctByBucket.set(bucketKey, id);
+    }
+  }
+  const sortedEntries = Array.from(distinctByBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  expect(sortedEntries.length).toBeGreaterThanOrEqual(2);
+  const [firstBucketKey, firstId] = sortedEntries[0];
+  const [secondBucketKey, secondId] = sortedEntries[1];
+
+  // Case 1: 1st bucket is brand-new, 2nd bucket hits ERR_NSH_QUOTA_EXCEEDED -> 1st bucket must be removed.
+  {
+    const base = createMemoryBackend();
+    const failSecondBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey) {
+          const err = new Error("quota exceeded on 2nd bucket") as Error & {
+            code: string;
+          };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+    const storage = createKoeStorage({ backend: failSecondBackend });
+    const res = await storage.putSnapshots([
+      makeJaSnapshot(firstId, 5),
+      makeJaSnapshot(secondId, 6),
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ERR_NSH_QUOTA_EXCEEDED");
+      expect(res.previousPreserved).toBe(true);
+      expect(res.writtenEntityIds).toEqual([]);
+      expect(res.failedEntityIds).toEqual([firstId, secondId]);
+    }
+    expect(await base.getItem(firstBucketKey)).toBeNull();
+    expect(await base.getItem(secondBucketKey)).toBeNull();
+    expect(await storage.getSnapshot(firstId)).toBeNull();
+    expect(await storage.getSnapshot(secondId)).toBeNull();
+  }
+
+  // Case 2: 1st bucket already exists, 2nd bucket hits ERR_NSH_QUOTA_EXCEEDED -> 1st bucket restored verbatim.
+  {
+    const base = createMemoryBackend();
+    const originalFirst = makeJaSnapshot(firstId, 1);
+    const seedStorage = createKoeStorage({ backend: base });
+    const seeded = await seedStorage.putSnapshot(originalFirst);
+    expect(seeded.ok).toBe(true);
+    const originalFirstRaw = await base.getItem(firstBucketKey);
+    expect(originalFirstRaw).not.toBeNull();
+
+    const failSecondBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey) {
+          const err = new Error("quota exceeded on 2nd bucket") as Error & {
+            code: string;
+          };
+          err.code = "ERR_NSH_QUOTA_EXCEEDED";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+    const storage = createKoeStorage({ backend: failSecondBackend });
+    const res = await storage.putSnapshots([
+      makeJaSnapshot(firstId, 9),
+      makeJaSnapshot(secondId, 10),
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ERR_NSH_QUOTA_EXCEEDED");
+      expect(res.writtenEntityIds).toEqual([]);
+      expect(res.failedEntityIds).toEqual([firstId, secondId]);
+    }
+    expect(await base.getItem(firstBucketKey)).toBe(originalFirstRaw);
+    expect(await storage.getSnapshot(firstId)).toEqual(originalFirst);
+    expect(await storage.getSnapshot(secondId)).toBeNull();
+  }
+});
+
 interface FakeAudioTrace {
   readonly op: string;
   readonly src: string;
@@ -356,7 +453,7 @@ test("VoicePlayer: mutual-exclusion dispose() on source switch, plus rate/seek/p
   created[0].emitProgress(9.9);
 
   expect(player.src).toBe("https://koe-cdn.eruoo.dev/en/clip-01.m4a");
-  expect(player.rate).toBe(0.85);
+  expect(player.rate).toBe(1.0);
   expect(player.currentTime).toBe(3.0);
 
   const disposeIdx = trace.findIndex(
@@ -404,6 +501,56 @@ test("VoicePlayer: mutual-exclusion dispose() on source switch, plus rate/seek/p
 
   unsub();
   player.dispose();
+});
+
+test("Regression PR-7 R4.2: VoicePlayer resets default rate when switching sources without explicit rate, while preserving same-source rate", async () => {
+  const trace: FakeAudioTrace[] = [];
+  const created: FakeAudioPlayer[] = [];
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (src, opts) => {
+      const inst = new FakeAudioPlayer(src, opts, trace);
+      created.push(inst);
+      return inst;
+    },
+  });
+
+  const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+  const jaSrc = "asset:/ja/a.m4a";
+
+  // 1) EN playing at 0.85x -> JA directly takes over without `rate` -> resets to 1.0x.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  expect(created[0].rate).toBe(0.85);
+
+  await voicePlayer.play(jaSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(voicePlayer.rate).toBe(1.0);
+  expect(created[1].rate).toBe(1.0);
+
+  // 2) EN playing at 0.85x -> stop() -> JA plays without `rate` -> also resets to 1.0x.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  voicePlayer.stop();
+
+  await voicePlayer.play(jaSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(created[3].rate).toBe(1.0);
+
+  // 3) Same source paused at 0.85x -> resumed without `rate` preserves 0.85x; explicit { rate: 0.9 } overrides.
+  await voicePlayer.play(enSrc, { rate: 0.85 });
+  const enPlayer = created[4];
+  voicePlayer.pause();
+  expect(voicePlayer.state).toBe("paused");
+
+  await voicePlayer.play(enSrc);
+  expect(voicePlayer.getSnapshot().rate).toBe(0.85);
+  expect(enPlayer.rate).toBe(0.85);
+
+  await voicePlayer.play(enSrc, { rate: 0.9 });
+  expect(voicePlayer.getSnapshot().rate).toBe(0.9);
+  expect(enPlayer.rate).toBe(0.9);
+
+  voicePlayer.dispose();
 });
 
 test("VoicePlayer: real NSH AudioPlayer trace verifies close-before-open, rate/seek, and endAudio", async () => {

@@ -229,12 +229,47 @@ test("scripts/audio-ja/verify-assets.mjs accepts <5s 44.1kHz mono .m4a and rejec
     assert.equal(stereoRes.ok, false);
     assert.ok(stereoRes.errors.some((e) => e.includes("expected channels 1")));
 
-    // 4. Directory scan reports failures accurately and --require-manifest catches missing files
+    // 4. Non-M4A/MP4 container disguised with .m4a extension (raw ADTS AAC stream with valid codec/rate/channels/duration) is rejected
+    const adtsDisguisedFile = join(workDir, "adts-disguised.m4a");
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=0.6",
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        "-c:a",
+        "aac_at",
+        "-b:a",
+        "64k",
+        "-f",
+        "adts",
+        adtsDisguisedFile,
+      ],
+      { stdio: "pipe" },
+    );
+    const adtsRes = verifyAudioFile(adtsDisguisedFile);
+    assert.equal(adtsRes.ok, false);
+    assert.equal(adtsRes.probe?.codecName, "aac");
+    assert.ok(
+      adtsRes.errors.some((e) => e.includes("expected M4A/MP4 container")),
+      `expected container format error, got: ${adtsRes.errors.join("; ")}`,
+    );
+
+    // 5. Directory scan reports failures accurately and --require-manifest catches missing files
     const dirRes = verifyAudioDirectory(workDir);
     assert.equal(dirRes.ok, false);
-    assert.equal(dirRes.checkedCount, 3);
+    assert.equal(dirRes.checkedCount, 4);
     assert.equal(dirRes.passedCount, 1);
-    assert.equal(dirRes.failedCount, 2);
+    assert.equal(dirRes.failedCount, 3);
 
     const manifestRes = verifyAudioDirectory(workDir, {
       requireManifest: true,
