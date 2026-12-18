@@ -121,6 +121,8 @@ export class VoicePlayer {
   private activeInstancePlayOpSeq = 0;
   /** Non-null while `activePlayer.play()` is still pending; blocks overlapping reuse (M2). */
   private inFlightPlayOpSeq: number | null = null;
+  /** Non-null during synchronous new-player initialization (`createPlayer`/listeners/initial `seek`). */
+  private initializingOpSeq: number | null = null;
   /** Last `playOpSeq` for which failure handling and `onError` already ran (deduplicates dual paths). */
   private reportedErrorOpSeq = -1;
 
@@ -287,6 +289,7 @@ export class VoicePlayer {
     this.activeInstancePlayOpSeq = opSeq;
 
     let player: AudioPlayerLike;
+    this.initializingOpSeq = opSeq;
     try {
       player = this.createPlayer(src, {
         rate: nextRate,
@@ -308,15 +311,25 @@ export class VoicePlayer {
         player.seek(startAt);
       }
     } catch (err) {
-      if (this.playOpSeq === opSeq && this.instanceGeneration === instanceGen) {
-        this.handleInitializationFailure(
-          src,
-          instanceGen,
-          opSeq,
-          toAudioErrorInfo(err),
-        );
-      }
+      this.handleInitializationFailure(
+        src,
+        instanceGen,
+        opSeq,
+        toAudioErrorInfo(err),
+      );
       throw err;
+    } finally {
+      if (this.initializingOpSeq === opSeq) {
+        this.initializingOpSeq = null;
+      }
+    }
+
+    if (
+      this.playOpSeq !== opSeq ||
+      this.instanceGeneration !== instanceGen ||
+      this.activePlayer !== player
+    ) {
+      return;
     }
 
     this.emitState();
@@ -432,6 +445,9 @@ export class VoicePlayer {
       return false;
     }
     this.reportedErrorOpSeq = opSeq;
+    if (this.initializingOpSeq === opSeq) {
+      this.initializingOpSeq = null;
+    }
 
     this.instanceGeneration += 1;
     this.disposeActivePlayer();
@@ -515,7 +531,11 @@ export class VoicePlayer {
     src: string,
     instanceGen: number,
   ): void {
+    // Bind `this.activeUnsubs` BEFORE registering the first listener so that if any
+    // mid-registration `player.on(...)` throws, `disposeActivePlayer()` unsubscribes
+    // every previously registered listener cleanly.
     const unsubs: Array<() => void> = [];
+    this.activeUnsubs = unsubs;
 
     unsubs.push(
       player.on("load", (load) => {
@@ -572,17 +592,14 @@ export class VoicePlayer {
 
     unsubs.push(
       player.on("error", (error) => {
-        this.handlePlaybackFailure(
-          player,
-          src,
-          instanceGen,
-          this.activeInstancePlayOpSeq,
-          error,
-        );
+        const opSeq = this.activeInstancePlayOpSeq;
+        if (this.initializingOpSeq === opSeq) {
+          this.handleInitializationFailure(src, instanceGen, opSeq, error);
+        } else {
+          this.handlePlaybackFailure(player, src, instanceGen, opSeq, error);
+        }
       }),
     );
-
-    this.activeUnsubs = unsubs;
   }
 
   private disposeActivePlayer(): void {

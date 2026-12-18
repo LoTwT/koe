@@ -740,6 +740,187 @@ test("Regression R4: synchronous createPlayer() or init throw disposes old playe
   voicePlayer.dispose();
 });
 
+test("Regression Fix R4.1: dual error+throw during initial seek resets full init state so retry uses defaultRate (1.0 and custom)", async () => {
+  const runCase = async (defaultRate?: number) => {
+    const expectedDefaultRate = defaultRate ?? 1.0;
+    let createCount = 0;
+    const openedRates: number[] = [];
+    const disposedFlags: boolean[] = [];
+
+    const voicePlayer = createVoicePlayer({
+      ...(defaultRate !== undefined ? { defaultRate } : {}),
+      createPlayer: (_src, opts) => {
+        const idx = createCount++;
+        openedRates.push(opts?.rate ?? 1.0);
+        disposedFlags.push(false);
+        const errorListeners = new Set<(err: AudioErrorInfo) => void>();
+        return {
+          on(event: string, listener: (...args: any[]) => void) {
+            if (event === "error") {
+              errorListeners.add(listener);
+              return () => {
+                errorListeners.delete(listener);
+              };
+            }
+            return () => {};
+          },
+          async play() {},
+          preload() {},
+          pause() {},
+          seek(_seconds: number) {
+            if (idx === 0) {
+              // Emit synchronous error event FIRST, then throw (dual error path during init).
+              for (const fn of errorListeners) {
+                fn({ code: "seek-error", message: "Seek failed during init" });
+              }
+              const err = new Error("Seek threw during init") as Error & {
+                code: string;
+              };
+              err.code = "seek-error";
+              throw err;
+            }
+          },
+          volume: opts?.volume ?? 1,
+          rate: opts?.rate ?? 1,
+          loop: opts?.loop ?? false,
+          currentTime: 0,
+          duration: 10,
+          state: "idle",
+          dispose() {
+            disposedFlags[idx] = true;
+          },
+        };
+      },
+    });
+
+    const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+    voicePlayer.onError((err, src) => {
+      emittedErrors.push({ code: err.code, message: err.message, src });
+    });
+
+    const enSrc = "https://koe-cdn.eruoo.dev/en/clip-01.m4a";
+    let caught: unknown;
+    try {
+      await voicePlayer.play(enSrc, { rate: 0.85, startAt: 2 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught instanceof Error).toBe(true);
+    expect(disposedFlags[0]).toBe(true);
+    expect(emittedErrors).toEqual([
+      { code: "seek-error", message: "Seek failed during init", src: enSrc },
+    ]);
+
+    // Full init reset: src=null, state=idle, currentTime=0, duration=NaN, rate=defaultRate.
+    const snapAfterFail = voicePlayer.getSnapshot();
+    expect(snapAfterFail.src).toBeNull();
+    expect(snapAfterFail.state).toBe("idle");
+    expect(snapAfterFail.currentTime).toBe(0);
+    expect(Number.isNaN(snapAfterFail.duration)).toBe(true);
+    expect(snapAfterFail.buffering).toBe(false);
+    expect(snapAfterFail.rate).toBe(expectedDefaultRate);
+    expect(snapAfterFail.lastError).toEqual({
+      code: "seek-error",
+      message: "Seek failed during init",
+    });
+
+    // Retry without explicit rate MUST use defaultRate (never polluted 0.85).
+    await voicePlayer.play(enSrc);
+    expect(openedRates).toEqual([0.85, expectedDefaultRate]);
+    expect(voicePlayer.getSnapshot().src).toBe(enSrc);
+    expect(voicePlayer.getSnapshot().state).toBe("playing");
+    expect(voicePlayer.getSnapshot().rate).toBe(expectedDefaultRate);
+    expect(emittedErrors).toHaveLength(1);
+
+    voicePlayer.dispose();
+  };
+
+  await runCase(undefined);
+  await runCase(1.15);
+});
+
+test("Regression Fix R4.2: mid-registration listener throw unsubscribes prior listeners, disposes player, emits onError once, and allows clean recovery", async () => {
+  const loadListeners = new Set<(load: AudioLoad) => void>();
+  let firstDisposed = false;
+  let createCount = 0;
+
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (_src, opts) => {
+      const idx = createCount++;
+      if (idx === 0) {
+        return {
+          on(event: string, listener: (...args: any[]) => void) {
+            if (event === "load") {
+              loadListeners.add(listener);
+              return () => {
+                loadListeners.delete(listener);
+              };
+            }
+            if (event === "progress") {
+              const err = new Error("Failed to register progress listener") as Error & {
+                code: string;
+              };
+              err.code = "listener-failed";
+              throw err;
+            }
+            return () => {};
+          },
+          async play() {},
+          preload() {},
+          pause() {},
+          seek() {},
+          volume: opts?.volume ?? 1,
+          rate: opts?.rate ?? 1,
+          loop: opts?.loop ?? false,
+          currentTime: 0,
+          duration: 5,
+          state: "idle",
+          dispose() {
+            firstDisposed = true;
+          },
+        };
+      }
+      return new FakeAudioPlayer(_src, opts, []);
+    },
+  });
+
+  const emittedErrors: Array<{ code: string; message: string; src: string | null }> = [];
+  voicePlayer.onError((err, src) => {
+    emittedErrors.push({ code: err.code, message: err.message, src });
+  });
+
+  const src = "asset:/ja/a.m4a";
+  let caught: unknown;
+  try {
+    await voicePlayer.play(src, { rate: 0.85 });
+  } catch (err) {
+    caught = err;
+  }
+
+  expect(caught instanceof Error).toBe(true);
+  expect(firstDisposed).toBe(true);
+  expect(loadListeners.size).toBe(0);
+  expect(emittedErrors).toEqual([
+    {
+      code: "listener-failed",
+      message: "Failed to register progress listener",
+      src,
+    },
+  ]);
+  expect(voicePlayer.getSnapshot().src).toBeNull();
+  expect(voicePlayer.getSnapshot().state).toBe("idle");
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+
+  // Subsequent play recovers cleanly on a fresh player at default rate 1.0.
+  await voicePlayer.play(src);
+  expect(voicePlayer.getSnapshot().src).toBe(src);
+  expect(voicePlayer.getSnapshot().state).toBe("playing");
+  expect(voicePlayer.getSnapshot().rate).toBe(1.0);
+  expect(emittedErrors).toHaveLength(1);
+
+  voicePlayer.dispose();
+});
+
 test("VoicePlayer: real NSH AudioPlayer trace verifies close-before-open, rate/seek, and endAudio", async () => {
   const app = await open("./audio.harness.tsx");
 
