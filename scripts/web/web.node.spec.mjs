@@ -650,6 +650,133 @@ describe("web/media-session.js bridge (R3, R4, R5)", () => {
     bridge.dispose();
   });
 
+  it("R3/R4 Round 3 regression: shared Audio stop state survives B stop -> delayed pause -> B.dispose() and B stop -> B.dispose() -> delayed pause", () => {
+    // Sequence 1: B stop -> delayed pause -> B.dispose() -> A takes over in "none" -> real replay restores "playing".
+    {
+      const mediaSession = createFakeMediaSession();
+      let deliverDelayedPause = null;
+      let delayPause = true;
+      const sharedAudio = createFakeAudio(
+        "https://koe-cdn.eruoo.dev/en/shared-1.m4a",
+        24,
+        {
+          onPause(el) {
+            if (delayPause) {
+              deliverDelayedPause = () => el.dispatch("pause");
+              return;
+            }
+            el.dispatch("pause");
+          },
+        },
+      );
+      const fakePlayer = {
+        audio: {
+          players: new Map([[1, { el: sharedAudio, src: sharedAudio.src }]]),
+        },
+        playerElement(entry) {
+          entry.el = sharedAudio;
+          return sharedAudio;
+        },
+      };
+
+      const hostA = createHost(fakePlayer, {
+        navigator: { mediaSession },
+        document: undefined,
+        MediaMetadata: FakeMediaMetadata,
+      });
+      sharedAudio.play();
+      assert.equal(mediaSession.playbackState, "playing");
+
+      const hostB = createHost(fakePlayer, {
+        navigator: { mediaSession },
+        document: undefined,
+        MediaMetadata: FakeMediaMetadata,
+      });
+      assert.equal(mediaSession.playbackState, "playing");
+
+      // B stops -> delayed pause fires -> B disposes -> A regains ownership.
+      mediaSession.trigger("stop");
+      assert.equal(mediaSession.playbackState, "none");
+      assert.ok(deliverDelayedPause);
+      deliverDelayedPause();
+      assert.equal(mediaSession.playbackState, "none");
+
+      hostB.dispose();
+      assert.equal(mediaSession.playbackState, "none");
+
+      // A can resume real playback and then pause normally.
+      delayPause = false;
+      mediaSession.trigger("play");
+      assert.equal(mediaSession.playbackState, "playing");
+      mediaSession.trigger("pause");
+      assert.equal(mediaSession.playbackState, "paused");
+
+      hostA.dispose();
+    }
+
+    // Sequence 2: B stop -> B.dispose() -> delayed pause -> playbackState stays "none" -> real replay restores "playing".
+    {
+      const mediaSession = createFakeMediaSession();
+      let deliverDelayedPause = null;
+      let delayPause = true;
+      const sharedAudio = createFakeAudio(
+        "https://koe-cdn.eruoo.dev/en/shared-2.m4a",
+        24,
+        {
+          onPause(el) {
+            if (delayPause) {
+              deliverDelayedPause = () => el.dispatch("pause");
+              return;
+            }
+            el.dispatch("pause");
+          },
+        },
+      );
+      const fakePlayer = {
+        audio: {
+          players: new Map([[1, { el: sharedAudio, src: sharedAudio.src }]]),
+        },
+        playerElement(entry) {
+          entry.el = sharedAudio;
+          return sharedAudio;
+        },
+      };
+
+      const hostA = createHost(fakePlayer, {
+        navigator: { mediaSession },
+        document: undefined,
+        MediaMetadata: FakeMediaMetadata,
+      });
+      sharedAudio.play();
+      assert.equal(mediaSession.playbackState, "playing");
+
+      const hostB = createHost(fakePlayer, {
+        navigator: { mediaSession },
+        document: undefined,
+        MediaMetadata: FakeMediaMetadata,
+      });
+
+      // B stops -> B disposes BEFORE delayed pause arrives -> delayed pause arrives on A.
+      mediaSession.trigger("stop");
+      assert.equal(mediaSession.playbackState, "none");
+      hostB.dispose();
+      assert.equal(mediaSession.playbackState, "none");
+
+      assert.ok(deliverDelayedPause);
+      deliverDelayedPause();
+      assert.equal(mediaSession.playbackState, "none");
+
+      // Real replay after A takeover transitions cleanly back to "playing" and "paused".
+      delayPause = false;
+      sharedAudio.play();
+      assert.equal(mediaSession.playbackState, "playing");
+      sharedAudio.pause();
+      assert.equal(mediaSession.playbackState, "paused");
+
+      hostA.dispose();
+    }
+  });
+
   it("R5 regression: emptied/closed Audio is unbound immediately and getActiveAudio() becomes null", () => {
     const mediaSession = createFakeMediaSession();
     const audio1 = createFakeAudio("asset:/audio/ja/kana/a.m4a", 1.2);
@@ -905,6 +1032,104 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       );
       assert.equal(fs.existsSync(path.join(exdevSite, "partial.bin")), false);
       assert.deepEqual(fs.readdirSync(exdevOut), ["koe"]);
+
+      // 5. R1-c (case A): target absent initially -> external actor creates unmanaged outDir/koe/keep during EXDEV copy.
+      const raceNewOut = path.join(tmpBase, "race-new-out");
+      const raceNewSite = path.join(raceNewOut, "koe");
+      const raceNewStaged = path.join(tmpBase, "race-new-staged");
+      fs.mkdirSync(raceNewStaged, { recursive: true });
+      fs.writeFileSync(path.join(raceNewStaged, "index.html"), existingHtml, "utf8");
+
+      const raceNewFsOps = {
+        ...fs,
+        renameSync(src, dest) {
+          if (src === raceNewStaged) {
+            const err = new Error("EXDEV: cross-device link not permitted");
+            err.code = "EXDEV";
+            throw err;
+          }
+          return fs.renameSync(src, dest);
+        },
+        cpSync(src, dest, opts) {
+          fs.cpSync(src, dest, opts);
+          // External actor creates an unmanaged directory at outDir/koe mid-copy!
+          fs.mkdirSync(raceNewSite, { recursive: true });
+          fs.writeFileSync(path.join(raceNewSite, "keep"), "external-data", "utf8");
+        },
+      };
+
+      assert.throws(
+        () =>
+          publishStagedSite({
+            stagedSiteDir: raceNewStaged,
+            outDir: raceNewOut,
+            siteDir: raceNewSite,
+            fsOps: raceNewFsOps,
+          }),
+        /unmanaged directory/i,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(raceNewSite, "keep"), "utf8"),
+        "external-data",
+      );
+      assert.deepEqual(fs.readdirSync(raceNewOut), ["koe"]);
+
+      // 6. R1-c (case B): managed target initially -> external actor replaces it with unmanaged dir during EXDEV copy.
+      const raceSwapOut = path.join(tmpBase, "race-swap-out");
+      const raceSwapSite = path.join(raceSwapOut, "koe");
+      const raceSwapStaged = path.join(tmpBase, "race-swap-staged");
+      fs.mkdirSync(raceSwapSite, { recursive: true });
+      fs.mkdirSync(raceSwapStaged, { recursive: true });
+      fs.writeFileSync(path.join(raceSwapSite, "index.html"), existingHtml, "utf8");
+      fs.writeFileSync(
+        path.join(raceSwapSite, MANAGED_BUILD_MARKER_FILE),
+        JSON.stringify({
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(path.join(raceSwapStaged, "index.html"), existingHtml, "utf8");
+
+      const raceSwapFsOps = {
+        ...fs,
+        renameSync(src, dest) {
+          if (src === raceSwapStaged) {
+            const err = new Error("EXDEV: cross-device link not permitted");
+            err.code = "EXDEV";
+            throw err;
+          }
+          return fs.renameSync(src, dest);
+        },
+        cpSync(src, dest, opts) {
+          fs.cpSync(src, dest, opts);
+          // External actor swaps outDir/koe to an unmanaged directory mid-copy!
+          fs.rmSync(raceSwapSite, { recursive: true, force: true });
+          fs.mkdirSync(raceSwapSite, { recursive: true });
+          fs.writeFileSync(
+            path.join(raceSwapSite, "user-replaced.txt"),
+            "do-not-delete",
+            "utf8",
+          );
+        },
+      };
+
+      assert.throws(
+        () =>
+          publishStagedSite({
+            stagedSiteDir: raceSwapStaged,
+            outDir: raceSwapOut,
+            siteDir: raceSwapSite,
+            fsOps: raceSwapFsOps,
+          }),
+        /unmanaged directory/i,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(raceSwapSite, "user-replaced.txt"), "utf8"),
+        "do-not-delete",
+      );
+      assert.deepEqual(fs.readdirSync(raceSwapOut), ["koe"]);
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }

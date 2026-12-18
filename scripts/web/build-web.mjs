@@ -409,13 +409,30 @@ function syncCompressedVariants(filePath, contentBuffer) {
   }
 }
 
+function readDirIdentity(targetPath, fsOps = fs) {
+  let stat;
+  try {
+    stat = fsOps.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { exists: false, dev: null, ino: null };
+    }
+    throw err;
+  }
+  return {
+    exists: true,
+    dev: stat.dev,
+    ino: stat.ino,
+  };
+}
+
 /**
  * Safely publish a completed `stagedSiteDir` into `siteDir` (inside `outDir`).
  *
  * Always prepares a complete sibling directory (`readyDir`) on the target
- * filesystem BEFORE touching `siteDir`. If cross-device copying fails mid-way
- * (e.g. `EXDEV` followed by `ENOSPC`), only `readyDir` is cleaned up and the
- * existing `siteDir` remains completely intact.
+ * filesystem BEFORE touching `siteDir`. Re-verifies target safety and directory
+ * identity (`dev`/`ino`) after `readyDir` is complete, and verifies `backupDir`
+ * is a managed directory before deleting it.
  *
  * @param {{ stagedSiteDir: string; outDir: string; siteDir: string; fsOps?: typeof fs }} params
  */
@@ -429,12 +446,21 @@ export function publishStagedSite({
   if (!safety.safe) {
     throw new Error(safety.reason);
   }
+  const initialIdentity = readDirIdentity(siteDir, fsOps);
 
   fsOps.mkdirSync(outDir, { recursive: true });
 
   const nonce = crypto.randomBytes(6).toString("hex");
   const readyDir = path.join(outDir, `.koe-web-ready-${nonce}`);
   const backupDir = path.join(outDir, `.koe-web-backup-${nonce}`);
+
+  const cleanupReady = () => {
+    try {
+      fsOps.rmSync(readyDir, { recursive: true, force: true });
+    } catch {
+      // Preserve primary error.
+    }
+  };
 
   // Phase 1: materialize the full new site inside `outDir` (target filesystem)
   // without touching `siteDir` yet.
@@ -454,25 +480,43 @@ export function publishStagedSite({
       }
     }
   } catch (prepErr) {
-    try {
-      fsOps.rmSync(readyDir, { recursive: true, force: true });
-    } catch {
-      // Preserve primary preparation error.
-    }
+    cleanupReady();
     throw prepErr;
   }
 
+  // Re-verify target directory safety and identity immediately before swap so
+  // any unmanaged directory created or swapped in during Phase 1 is never touched.
+  const preSwapSafety = checkTargetSiteDirSafety(siteDir, fsOps);
+  if (!preSwapSafety.safe) {
+    cleanupReady();
+    throw new Error(preSwapSafety.reason);
+  }
+  const preSwapIdentity = readDirIdentity(siteDir, fsOps);
+  if (!initialIdentity.exists && preSwapIdentity.exists) {
+    cleanupReady();
+    throw new Error(
+      `Refusing to overwrite target site directory that appeared during publish preparation: ${siteDir}`,
+    );
+  }
+  if (
+    initialIdentity.exists &&
+    preSwapIdentity.exists &&
+    (initialIdentity.dev !== preSwapIdentity.dev ||
+      initialIdentity.ino !== preSwapIdentity.ino)
+  ) {
+    cleanupReady();
+    throw new Error(
+      `Refusing to overwrite target site directory whose identity changed during publish preparation: ${siteDir}`,
+    );
+  }
+
   // Phase 2: same-filesystem atomic swap (`siteDir -> backupDir`, `readyDir -> siteDir`).
-  const hadExisting = fsOps.existsSync(siteDir);
+  const hadExisting = preSwapIdentity.exists;
   if (hadExisting) {
     try {
       fsOps.renameSync(siteDir, backupDir);
     } catch (backupErr) {
-      try {
-        fsOps.rmSync(readyDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup errors.
-      }
+      cleanupReady();
       throw backupErr;
     }
   }
@@ -480,22 +524,29 @@ export function publishStagedSite({
   try {
     fsOps.renameSync(readyDir, siteDir);
   } catch (swapErr) {
-    if (hadExisting && fsOps.existsSync(backupDir) && !fsOps.existsSync(siteDir)) {
+    if (
+      hadExisting &&
+      fsOps.existsSync(backupDir) &&
+      !fsOps.existsSync(siteDir)
+    ) {
       try {
         fsOps.renameSync(backupDir, siteDir);
       } catch {
         // Preserve original swap error.
       }
     }
-    try {
-      fsOps.rmSync(readyDir, { recursive: true, force: true });
-    } catch {
-      // Preserve original swap error.
-    }
+    cleanupReady();
     throw swapErr;
   }
 
+  // Re-verify backupDir is a verified managed (or empty) directory before deleting it.
   if (hadExisting && fsOps.existsSync(backupDir)) {
+    const backupSafety = checkTargetSiteDirSafety(backupDir, fsOps);
+    if (!backupSafety.safe) {
+      throw new Error(
+        `Preserved unverified backup directory ${backupDir}: ${backupSafety.reason}`,
+      );
+    }
     fsOps.rmSync(backupDir, { recursive: true, force: true });
   }
 }

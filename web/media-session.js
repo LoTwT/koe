@@ -34,8 +34,9 @@ const SUPPORTED_ACTIONS = [
   "stop",
 ];
 
-// Per-MediaSession owner stack and ref-counted hook registries (GC-safe).
+// Per-MediaSession owner stack, shared stopped-audio set, and ref-counted hook registries (GC-safe).
 const mediaSessionOwnerStacks = new WeakMap();
+const mediaSessionStoppedAudios = new WeakMap();
 const playerElementHooks = new WeakMap();
 const playerCloseHooks = new WeakMap();
 const audioProtoPlayHooks = new WeakMap();
@@ -380,7 +381,47 @@ export function installMediaSessionBridge(options = {}) {
   let metadataOverride = null;
   let lastKnownPlaybackState = "none";
   let playOpSeq = 0;
-  let stoppedAudio = null;
+  let localStoppedAudio = null;
+
+  function getSharedStoppedSet(create = false) {
+    if (!supported) {
+      return null;
+    }
+    let set = mediaSessionStoppedAudios.get(mediaSession);
+    if (!set && create) {
+      set = new WeakSet();
+      mediaSessionStoppedAudios.set(mediaSession, set);
+    }
+    return set ?? null;
+  }
+
+  function isAudioStopped(audio) {
+    if (!audio) {
+      return false;
+    }
+    if (localStoppedAudio === audio) {
+      return true;
+    }
+    return Boolean(getSharedStoppedSet(false)?.has(audio));
+  }
+
+  function markAudioStopped(audio) {
+    if (!audio) {
+      return;
+    }
+    localStoppedAudio = audio;
+    getSharedStoppedSet(true)?.add(audio);
+  }
+
+  function clearAudioStopped(audio) {
+    if (!audio) {
+      return;
+    }
+    if (localStoppedAudio === audio) {
+      localStoppedAudio = null;
+    }
+    getSharedStoppedSet(false)?.delete(audio);
+  }
 
   // Map<Audio, { cleanup: () => void, sourceHint: string }> so emptied/disposed
   // elements are completely released without retaining strong references.
@@ -440,7 +481,7 @@ export function installMediaSessionBridge(options = {}) {
         ? sourceHint
         : boundAudioCleanups.get(audio)?.sourceHint ?? "";
     if (playbackState === "playing") {
-      stoppedAudio = null;
+      clearAudioStopped(audio);
     }
     syncMetadata(audio, activeSourceHint);
     if (playbackState) {
@@ -459,9 +500,7 @@ export function installMediaSessionBridge(options = {}) {
         // Ignore teardown errors on already-released media elements.
       }
     }
-    if (stoppedAudio === audio) {
-      stoppedAudio = null;
-    }
+    clearAudioStopped(audio);
     if (activeAudio === audio) {
       playOpSeq += 1;
       activeAudio = null;
@@ -502,10 +541,10 @@ export function installMediaSessionBridge(options = {}) {
       if (audio.paused !== false || audio.ended) {
         return;
       }
-      // Do not allow a queued pre-stop `play` event to clear `stoppedAudio`;
-      // genuine post-stop resumption clears `stoppedAudio` on `playing` or
+      // Do not allow a queued pre-stop `play` event to clear stopped state;
+      // genuine post-stop resumption clears stopped state on `playing` or
       // resolved `handlePlay()`.
-      if (stoppedAudio === audio) {
+      if (isAudioStopped(audio)) {
         return;
       }
       activeAudio = audio;
@@ -523,15 +562,17 @@ export function installMediaSessionBridge(options = {}) {
         return;
       }
       playOpSeq += 1;
-      stoppedAudio = null;
+      clearAudioStopped(audio);
       activateAudio(audio, record.sourceHint, "playing");
     };
     const onPause = () => {
       if (disposed || activeAudio !== audio) {
         return;
       }
-      // Ignore asynchronous `pause` emitted immediately after explicit `stop`.
-      if (stoppedAudio === audio) {
+      // Ignore asynchronous `pause` emitted immediately after explicit `stop`
+      // by any owner sharing this `mediaSession`.
+      if (isAudioStopped(audio)) {
+        lastKnownPlaybackState = "none";
         return;
       }
       playOpSeq += 1;
@@ -543,7 +584,7 @@ export function installMediaSessionBridge(options = {}) {
         return;
       }
       playOpSeq += 1;
-      stoppedAudio = null;
+      clearAudioStopped(audio);
       setPlaybackState("none");
     };
     const onMetaOrSeek = () => {
@@ -634,7 +675,7 @@ export function installMediaSessionBridge(options = {}) {
     } catch {
       if (activeAudio === targetAudio && playOpSeq === opSeq) {
         const fallbackState =
-          stoppedAudio === targetAudio ||
+          isAudioStopped(targetAudio) ||
           prevState === "none" ||
           targetAudio.ended ||
           !getAudioSource(targetAudio, activeSourceHint)
@@ -657,9 +698,7 @@ export function installMediaSessionBridge(options = {}) {
             return;
           }
           if (targetAudio.paused === false && !targetAudio.ended) {
-            if (stoppedAudio === targetAudio) {
-              stoppedAudio = null;
-            }
+            clearAudioStopped(targetAudio);
             setPlaybackState("playing");
             syncPosition(targetAudio);
           }
@@ -674,7 +713,7 @@ export function installMediaSessionBridge(options = {}) {
             return;
           }
           const fallbackState =
-            stoppedAudio === targetAudio ||
+            isAudioStopped(targetAudio) ||
             prevState === "none" ||
             targetAudio.ended ||
             !getAudioSource(targetAudio, activeSourceHint)
@@ -690,9 +729,7 @@ export function installMediaSessionBridge(options = {}) {
       targetAudio.paused === false &&
       !targetAudio.ended
     ) {
-      if (stoppedAudio === targetAudio) {
-        stoppedAudio = null;
-      }
+      clearAudioStopped(targetAudio);
       setPlaybackState("playing");
       syncPosition(targetAudio);
     }
@@ -709,7 +746,7 @@ export function installMediaSessionBridge(options = {}) {
     } catch {
       // Ignore pause errors.
     }
-    if (activeAudio === targetAudio && stoppedAudio !== targetAudio) {
+    if (activeAudio === targetAudio && !isAudioStopped(targetAudio)) {
       setPlaybackState(targetAudio.ended ? "none" : "paused");
       syncPosition(targetAudio);
     }
@@ -766,14 +803,14 @@ export function installMediaSessionBridge(options = {}) {
     }
     playOpSeq += 1;
     if (!activeAudio) {
-      stoppedAudio = null;
+      localStoppedAudio = null;
       setPlaybackState("none");
       return;
     }
     const targetAudio = activeAudio;
-    // Mark stopped BEFORE calling pause() so synchronous or delayed `pause`
-    // events from this stop cannot overwrite `playbackState = "none"`.
-    stoppedAudio = targetAudio;
+    // Mark stopped on shared MediaSession BEFORE calling pause() so synchronous
+    // or delayed `pause` events across all hosts cannot overwrite `"none"`.
+    markAudioStopped(targetAudio);
     setPlaybackState("none");
     try {
       targetAudio.pause();
@@ -811,7 +848,7 @@ export function installMediaSessionBridge(options = {}) {
       if (activeAudio) {
         syncMetadata(activeAudio, activeSourceHint);
         const derivedState =
-          stoppedAudio === activeAudio || activeAudio.ended
+          isAudioStopped(activeAudio) || activeAudio.ended
             ? "none"
             : activeAudio.paused === false
               ? "playing"
@@ -953,8 +990,11 @@ export function installMediaSessionBridge(options = {}) {
         return;
       }
       playOpSeq += 1;
+      if (activeAudio) {
+        clearAudioStopped(activeAudio);
+      }
       activeAudio = null;
-      stoppedAudio = null;
+      localStoppedAudio = null;
       activeSourceHint = "";
       metadataOverride = null;
       setPlaybackState("none");
@@ -1009,8 +1049,10 @@ export function installMediaSessionBridge(options = {}) {
         }
       }
 
+      // Note: intentionally do NOT clear shared stopped state for activeAudio on
+      // host dispose so surviving owners sharing `mediaSession` keep stop guards.
       activeAudio = null;
-      stoppedAudio = null;
+      localStoppedAudio = null;
       activeSourceHint = "";
       metadataOverride = null;
     },
