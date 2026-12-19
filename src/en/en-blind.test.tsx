@@ -3346,3 +3346,138 @@ test("PR-C4 Fix R6: after audio playback naturally ends (ended), explicit store.
   store.dispose();
   player.dispose();
 });
+
+test("PR-C4 Fix R7: explicit hydrate applying v3 clears superseded local pending v2 while preserving newer concurrent remote pending", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(2, {
+    version: "1.0.0",
+    hashPrefix: "r7v1",
+  });
+  const manifestV2 = buildValidManifest(2, {
+    version: "2.0.0",
+    hashPrefix: "r7v2",
+  });
+  const manifestV3 = buildValidManifest(2, {
+    version: "3.0.0",
+    hashPrefix: "r7v3",
+  });
+  const manifestRemoteV4 = buildValidManifest(2, {
+    version: "4.0.0",
+    hashPrefix: "r7remotev4",
+  });
+
+  // --- Part A: Exact 5-step R7 reproduction ---
+  const backendA = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storageA = createKoeStorage({ backend: backendA });
+  const mockAudioA = createMockAudioFactory();
+  const playerA = createVoicePlayer({ createPlayer: mockAudioA.factory });
+  const storeA = createEnStore({
+    storage: storageA,
+    voicePlayer: playerA,
+  });
+
+  // 1. Hydrate v1 -> enter blind and start playing
+  await storeA.hydrate();
+  expect(storeA.getState().manifestVersion).toBe("1.0.0");
+  storeA.selectSegment(seg0.id, { enterBlind: true });
+  await storeA.togglePlayPause();
+  expect(storeA.getState().playbackState).toBe("playing");
+
+  // 2. Write v2 to cache and call hydrate() -> playback protected, v2 staged in local pending
+  backendA.data.set(EN_SEED_STORAGE_KEYS.MANIFEST, JSON.stringify(manifestV2));
+  await storeA.hydrate();
+  expect(storeA.getState().playbackState).toBe("playing");
+  expect(storeA.getState().manifestVersion).toBe("1.0.0");
+
+  // 3. Natural playback end -> playbackState becomes "ended"
+  mockAudioA.records[0].emitEnd();
+  expect(storeA.getState().playbackState).toBe("ended");
+
+  // 4. Write v3 to cache and call hydrate() -> directly applies v3 & clears superseded local pending v2
+  backendA.data.set(EN_SEED_STORAGE_KEYS.MANIFEST, JSON.stringify(manifestV3));
+  await storeA.hydrate();
+  expect(storeA.getState().manifestVersion).toBe("3.0.0");
+
+  // 5. returnToHome() MUST stay strictly on v3 (never roll back to stale local pending v2!)
+  storeA.returnToHome();
+  expect(storeA.getState().manifestVersion).toBe("3.0.0");
+  expect(storeA.getState().segments[0].audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/r7v301/audio.m4a",
+  );
+  expect(
+    JSON.parse(backendA.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("3.0.0");
+  storeA.dispose();
+  playerA.dispose();
+
+  // --- Part B: Positive assertion — newer concurrent remote pending v4 survives overlapping local hydrate ---
+  const gateHydrateRead = createDeferred<void>();
+  const hydrateReadEntered = createDeferred<void>();
+  let manifestReads = 0;
+  const backendB = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  backendB.beforeGet = async (key) => {
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST) {
+      manifestReads += 1;
+      // Stall only on the 2nd local hydrate() read (after initial hydrate #1)
+      if (manifestReads === 2) {
+        hydrateReadEntered.resolve();
+        await gateHydrateRead.promise;
+      }
+    }
+  };
+  const storageB = createKoeStorage({ backend: backendB });
+  const mockAudioB = createMockAudioFactory();
+  const playerB = createVoicePlayer({ createPlayer: mockAudioB.factory });
+  const netB = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestRemoteV4), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const storeB = createEnStore({
+    storage: storageB,
+    voicePlayer: playerB,
+    networkClient: netB,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await storeB.hydrate();
+  expect(storeB.getState().manifestVersion).toBe("1.0.0");
+
+  // Play v1 in blind stage, then start a local hydrate() that stalls on reading cache
+  storeB.selectSegment(seg0.id, { enterBlind: true });
+  await storeB.togglePlayPause();
+  expect(storeB.getState().playbackState).toBe("playing");
+
+  const staleLocalHydrate = storeB.hydrate();
+  await hydrateReadEntered.promise;
+
+  // Concurrent remote background sync commits v4 (commitSeq > startRemoteCatalogSeq) and defers it
+  expect(await storeB.ensureRemoteSeedPackSynced()).toBe(true);
+  expect(storeB.getState().manifestVersion).toBe("1.0.0");
+  expect(storeB.getState().playbackState).toBe("playing");
+
+  // Audio ends naturally, then stalled local hydrate finishes -> MUST preserve newer remote pending v4!
+  mockAudioB.records[0].emitEnd();
+  gateHydrateRead.resolve();
+  await staleLocalHydrate;
+  expect(storeB.getState().manifestVersion).toBe("1.0.0");
+
+  // Leaving active session consumes the preserved remote pending v4 cleanly
+  storeB.returnToHome();
+  expect(storeB.getState().manifestVersion).toBe("4.0.0");
+  expect(storeB.getState().segments[0].audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/r7remotev401/audio.m4a",
+  );
+  expect(
+    JSON.parse(backendB.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("4.0.0");
+  storeB.dispose();
+  playerB.dispose();
+});

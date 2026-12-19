@@ -638,6 +638,7 @@ export class EnStore {
    * never rolls back a remote catalog applied while it was in flight.
    */
   private appliedRemoteCatalogSeq = 0;
+  private catalogApplyGen = 0;
   private pendingCatalogOps = 0;
   private remoteManifestSyncPromise: Promise<boolean> | null = null;
   private remoteManifestSynced = false;
@@ -648,6 +649,8 @@ export class EnStore {
   private pendingBackgroundCatalog: {
     readonly commitSeq: number;
     readonly catalog: EnLoadedCatalog;
+    readonly isRemote: boolean;
+    readonly appliedAtGen: number;
   } | null = null;
   private nextTogglePlayToken = 0;
   private activeTogglePlayToken = 0;
@@ -1223,11 +1226,13 @@ export class EnStore {
           ? { ...progress.records, ...this.state.progressRecords }
           : progress.records;
 
-      // R9 / R9.1 / PR-C4 R1: Never let local hydration roll back a newer remote
-      // catalog (already applied OR deferred in `pendingBackgroundCatalog`) or
-      // interrupt active playback / vault playback preparation. Preserve any
-      // newer `pendingBackgroundCatalog` and finish non-catalog hydration fields.
-      const pendingRemoteSeq = this.pendingBackgroundCatalog?.commitSeq ?? 0;
+      // R9 / R9.1 / PR-C4 R1 / R7: Never let local hydration roll back a newer
+      // remote catalog (already applied OR deferred in `pendingBackgroundCatalog`)
+      // or interrupt active playback / vault playback preparation. Preserve any
+      // newer remote `pendingBackgroundCatalog` and finish non-catalog fields.
+      const pendingRemoteSeq = this.pendingBackgroundCatalog?.isRemote
+        ? this.pendingBackgroundCatalog.commitSeq
+        : 0;
       const hasNewerRemoteCatalog =
         this.appliedRemoteCatalogSeq > startRemoteCatalogSeq ||
         pendingRemoteSeq > startRemoteCatalogSeq;
@@ -1237,7 +1242,11 @@ export class EnStore {
 
       if (hasNewerRemoteCatalog || wouldDisruptPlayback) {
         if (wouldDisruptPlayback) {
-          this.stagePendingBackgroundCatalog(startRemoteCatalogSeq, catalog);
+          this.stagePendingBackgroundCatalog(
+            startRemoteCatalogSeq,
+            catalog,
+            false,
+          );
         }
         this.setState({
           ...(vocabLoadedOk ? { hydrated: true } : {}),
@@ -1251,6 +1260,17 @@ export class EnStore {
             : {}),
         });
         return;
+      }
+
+      // R7: Direct local hydration supersedes any older local pending catalog
+      // at or below `startRemoteCatalogSeq`, while never dropping a newer
+      // remote pending catalog (`commitSeq > startRemoteCatalogSeq`).
+      if (
+        this.pendingBackgroundCatalog !== null &&
+        !this.pendingBackgroundCatalog.isRemote &&
+        this.pendingBackgroundCatalog.commitSeq <= startRemoteCatalogSeq
+      ) {
+        this.pendingBackgroundCatalog = null;
       }
 
       this.applyCatalog(catalog, {
@@ -1297,6 +1317,8 @@ export class EnStore {
     if (this.disposed) {
       return;
     }
+
+    this.catalogApplyGen += 1;
 
     const nextRecords = options.progressRecords ?? this.state.progressRecords;
     const prevSegment = this.getSelectedSegment();
@@ -2599,16 +2621,31 @@ export class EnStore {
   private stagePendingBackgroundCatalog(
     commitSeq: number,
     catalog: EnLoadedCatalog,
+    isRemote: boolean,
   ): void {
     if (commitSeq < this.getCatalogHighWatermark()) {
       return;
     }
-    this.pendingBackgroundCatalog = { commitSeq, catalog };
+    if (
+      !isRemote &&
+      this.pendingBackgroundCatalog !== null &&
+      this.pendingBackgroundCatalog.isRemote &&
+      commitSeq <= this.pendingBackgroundCatalog.commitSeq
+    ) {
+      return;
+    }
+    this.pendingBackgroundCatalog = {
+      commitSeq,
+      catalog,
+      isRemote,
+      appliedAtGen: this.catalogApplyGen,
+    };
   }
 
   /**
    * Consumes a deferred background/hydration catalog at a safe session boundary
-   * under the unified monotonic watermark (`appliedRemoteCatalogSeq`).
+   * under the unified monotonic watermark (`appliedRemoteCatalogSeq`) and
+   * local-apply generation guard (`catalogApplyGen`).
    */
   private consumePendingBackgroundCatalog(
     options: {
@@ -2622,6 +2659,9 @@ export class EnStore {
     const pending = this.pendingBackgroundCatalog;
     this.pendingBackgroundCatalog = null;
     if (pending.commitSeq < this.appliedRemoteCatalogSeq) {
+      return false;
+    }
+    if (!pending.isRemote && pending.appliedAtGen < this.catalogApplyGen) {
       return false;
     }
     this.appliedRemoteCatalogSeq = Math.max(
@@ -2786,7 +2826,7 @@ export class EnStore {
       this.remoteManifestSynced = true;
 
       if (this.wouldCatalogDisruptActiveSession(catalog)) {
-        this.stagePendingBackgroundCatalog(result.commitSeq, catalog);
+        this.stagePendingBackgroundCatalog(result.commitSeq, catalog, true);
         return true;
       }
 
