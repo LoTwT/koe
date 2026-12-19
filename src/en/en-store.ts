@@ -2658,9 +2658,14 @@ export class EnStore {
     if (isSameAssetIdentity(prevIdentity, nextIdentity)) {
       return false;
     }
+    if (this.hasActiveSharedPlayerOwnership()) {
+      return true;
+    }
     return (
-      this.hasActiveSharedPlayerOwnership() ||
-      this.activeOwnedPlayToken !== null
+      this.activeOwnedPlayToken !== null &&
+      (this.state.playbackState === "loading" ||
+        this.state.playbackState === "playing" ||
+        this.state.playbackState === "paused")
     );
   }
 

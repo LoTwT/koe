@@ -1097,11 +1097,15 @@ export class EnSeedLoader {
         };
       }
 
+      // Storage write has already committed: advance committedSeq first inside
+      // the lock so an earlier delayed request can never roll back the persisted
+      // manifest even if this caller was aborted while writeJsonSafe() ran (R5).
+      syncState.committedSeq = Math.max(syncState.committedSeq, requestSeq);
+
       if (options?.signal?.aborted) {
         return { aborted: true as const };
       }
 
-      syncState.committedSeq = requestSeq;
       return {
         superseded: false as const,
         cacheWrite: {

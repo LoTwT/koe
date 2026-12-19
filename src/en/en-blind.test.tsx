@@ -235,6 +235,7 @@ interface MockAudioPlayerRecord {
   pauseCalls: number;
   disposed: boolean;
   emitProgress(currentTime: number, duration?: number): void;
+  emitEnd(): void;
   emitError(message: string): void;
   readonly player: AudioPlayerLike;
 }
@@ -375,6 +376,12 @@ function createMockAudioFactory(options: {
         duration = d;
         for (const fn of progressListeners) {
           fn({ currentTime: t, duration: d });
+        }
+      },
+      emitEnd() {
+        state = "ended";
+        for (const fn of endListeners) {
+          fn();
         }
       },
       emitError(message: string) {
@@ -3198,5 +3205,144 @@ test("PR-C4 Fix R4: dispose during storage budget read inside withEnStorageLock 
   expect(
     JSON.parse(backend.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
   ).toBe("2.0.0");
+  player.dispose();
+});
+
+test("PR-C4 Fix R5: aborting during writeJsonSafe still advances committedSeq so an earlier delayed v1 response cannot overwrite persisted v2", async () => {
+  const manifestV1 = buildValidManifest(1, {
+    version: "1.0.0",
+    hashPrefix: "r5oldv1",
+  });
+  const manifestV2 = buildValidManifest(1, {
+    version: "2.0.0",
+    hashPrefix: "r5newv2",
+  });
+
+  const v1FetchStarted = createDeferred<void>();
+  const v1FetchGate = createDeferred<void>();
+  const v2SetStarted = createDeferred<void>();
+  const v2SetGate = createDeferred<void>();
+  let heldFirstManifestWrite = false;
+
+  const backend = createMemoryBackend();
+  backend.beforeSet = async (key) => {
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST && !heldFirstManifestWrite) {
+      heldFirstManifestWrite = true;
+      v2SetStarted.resolve();
+      await v2SetGate.promise;
+    }
+  };
+  const storage = createKoeStorage({ backend });
+
+  // 1. Earlier v1 request on the same KoeStorage acquires lower requestSeq and stalls on network
+  const netV1 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      v1FetchStarted.resolve();
+      await v1FetchGate.promise;
+      return new Response(JSON.stringify(manifestV1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const loaderV1 = createEnSeedLoader({
+    storage,
+    networkClient: netV1,
+    manifestPath: "en/packs/1.0.0/r5/manifest.json",
+  });
+  const delayedV1Promise = loaderV1.fetchAndCacheManifest();
+  await v1FetchStarted.promise;
+
+  // 2. Newer background v2 sync enters writeJsonSafe() and blocks in setItem()
+  const netV2 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const player = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: netV2,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store.ensureHydrated();
+  const bgV2Promise = store.ensureRemoteSeedPackSynced();
+  await v2SetStarted.promise;
+
+  // 3. Dispose store while v2's writeJsonSafe() is already in flight -> abort signal fires
+  store.dispose();
+
+  // 4. Let v2's already-started setItem() finish committing v2 to storage -> committedSeq MUST advance!
+  v2SetGate.resolve();
+  expect(await bgV2Promise).toBe(false);
+  expect(
+    JSON.parse(backend.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+
+  // 5. Release earlier delayed v1 response -> MUST be rejected as superseded and NEVER roll back v2 to v1!
+  v1FetchGate.resolve();
+  const v1Result = await delayedV1Promise;
+  expect(v1Result.ok).toBe(false);
+  if (!v1Result.ok) {
+    expect(v1Result.reason).toBe("superseded");
+  }
+  expect(
+    JSON.parse(backend.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+  player.dispose();
+});
+
+test("PR-C4 Fix R6: after audio playback naturally ends (ended), explicit store.hydrate() hot-reloads updated cached manifest immediately", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(2, {
+    version: "1.0.0",
+    hashPrefix: "r6v1",
+  });
+  const manifestV3 = buildValidManifest(2, {
+    version: "3.0.0",
+    hashPrefix: "r6v3",
+  });
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storage = createKoeStorage({ backend });
+  const mockAudio = createMockAudioFactory();
+  const player = createVoicePlayer({ createPlayer: mockAudio.factory });
+  const store = createEnStore({
+    storage,
+    voicePlayer: player,
+  });
+
+  // 1. Hydrate v1 and play seg0 in blind stage
+  await store.hydrate();
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+
+  store.selectSegment(seg0.id, { enterBlind: true });
+  await store.togglePlayPause();
+  expect(store.getState().playbackState).toBe("playing");
+  expect(mockAudio.records).toHaveLength(1);
+
+  // 2. Natural audio end transitions playbackState to "ended"
+  mockAudio.records[0].emitEnd();
+  expect(store.getState().playbackState).toBe("ended");
+
+  // 3. External storage update writes v3, then explicit hydrate() must hot-reload immediately
+  backend.data.set(EN_SEED_STORAGE_KEYS.MANIFEST, JSON.stringify(manifestV3));
+  await store.hydrate();
+
+  expect(store.getState().manifestVersion).toBe("3.0.0");
+  expect(store.getSelectedSegment()?.audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/r6v301/audio.m4a",
+  );
+  store.dispose();
   player.dispose();
 });
