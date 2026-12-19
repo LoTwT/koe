@@ -346,7 +346,10 @@ export class JaStore {
   private rowProgressHydrated = false;
   private rowProgressReadUncertain = true;
   private hasConfirmedPersistedRowProgress = false;
+  private rowProgressBaselineDirty = false;
   private hasLocalQuizActivity = false;
+  private clearedRowsDirty = false;
+  private clearedRowsMutationSeq = 0;
   private preferredModeDirty = false;
   private preferredModeMutationSeq = 0;
   private selectedReviewRowDirty = false;
@@ -588,6 +591,53 @@ export class JaStore {
     }
   }
 
+  private hasPendingRowProgressWrite(): boolean {
+    return (
+      this.preferredModeDirty ||
+      this.selectedReviewRowDirty ||
+      this.clearedRowsDirty ||
+      (this.rowProgressBaselineDirty && !this.hasConfirmedPersistedRowProgress)
+    );
+  }
+
+  private async reconcileUncertainRowProgressSafe(): Promise<boolean> {
+    if (!this.rowProgressReadUncertain) {
+      return true;
+    }
+    const retryRead = await this.readPersistedRowProgressSafe();
+    if (this.disposed) {
+      return false;
+    }
+    if (retryRead.status === "io_error") {
+      return false;
+    }
+    this.rowProgressReadUncertain = false;
+    if (retryRead.status === "found") {
+      this.hasConfirmedPersistedRowProgress = true;
+      this.rowProgressBaselineDirty = false;
+      const merged = new Set<JaKanaGroup>(this.persistedClearedRows());
+      for (const group of retryRead.value.clearedRows) {
+        merged.add(group);
+      }
+      batch(() => {
+        this.persistedClearedRows.set(merged);
+        if (
+          !this.preferredModeDirty &&
+          retryRead.value.preferredMode !== null
+        ) {
+          this.preferredQuizMode.set(retryRead.value.preferredMode);
+        }
+        if (
+          !this.selectedReviewRowDirty &&
+          retryRead.value.selectedRowGroup !== null
+        ) {
+          this.selectedReviewRow.set(retryRead.value.selectedRowGroup);
+        }
+      });
+    }
+    return true;
+  }
+
   private async writeRowProgressSafe(): Promise<void> {
     if (this.disposed) {
       return;
@@ -595,41 +645,14 @@ export class JaStore {
 
     // R2: If historical row progress has not been safely read yet (e.g. initial EIO),
     // re-read and merge before writing; abort if read still fails to prevent clobbering disk history.
-    if (this.rowProgressReadUncertain) {
-      const retryRead = await this.readPersistedRowProgressSafe();
-      if (this.disposed) {
-        return;
-      }
-      if (retryRead.status === "io_error") {
-        return;
-      }
-      this.rowProgressReadUncertain = false;
-      if (retryRead.status === "found") {
-        this.hasConfirmedPersistedRowProgress = true;
-        const merged = new Set<JaKanaGroup>(this.persistedClearedRows());
-        for (const group of retryRead.value.clearedRows) {
-          merged.add(group);
-        }
-        batch(() => {
-          this.persistedClearedRows.set(merged);
-          if (
-            !this.preferredModeDirty &&
-            retryRead.value.preferredMode !== null
-          ) {
-            this.preferredQuizMode.set(retryRead.value.preferredMode);
-          }
-          if (
-            !this.selectedReviewRowDirty &&
-            retryRead.value.selectedRowGroup !== null
-          ) {
-            this.selectedReviewRow.set(retryRead.value.selectedRowGroup);
-          }
-        });
-      }
+    const safeToWrite = await this.reconcileUncertainRowProgressSafe();
+    if (!safeToWrite || this.disposed) {
+      return;
     }
 
     const modeSeqAtWrite = this.preferredModeMutationSeq;
     const rowSeqAtWrite = this.selectedReviewRowMutationSeq;
+    const clearedSeqAtWrite = this.clearedRowsMutationSeq;
     const clearedList = JA_KANA_GROUPS.filter((group) =>
       this.clearedRows().has(group),
     );
@@ -648,16 +671,21 @@ export class JaStore {
       );
       if (writeRes.ok) {
         this.hasConfirmedPersistedRowProgress = true;
+        this.rowProgressBaselineDirty = false;
         if (this.preferredModeMutationSeq === modeSeqAtWrite) {
           this.preferredModeDirty = false;
         }
         if (this.selectedReviewRowMutationSeq === rowSeqAtWrite) {
           this.selectedReviewRowDirty = false;
         }
+        if (this.clearedRowsMutationSeq === clearedSeqAtWrite) {
+          this.clearedRowsDirty = false;
+        }
       }
     } catch {
       // Never crash JA quiz or chart flow on row-progress storage I/O failure;
-      // dirty flags stay true so reload/sync never rolls back in-memory choices (R4).
+      // dirty flags stay true so reload/sync never rolls back in-memory choices (R4)
+      // and future settlement/reload can retry safely (N3).
     }
   }
 
@@ -710,6 +738,7 @@ export class JaStore {
     } else if (rowProgressRead.status === "found") {
       this.rowProgressReadUncertain = false;
       this.hasConfirmedPersistedRowProgress = true;
+      this.rowProgressBaselineDirty = false;
       for (const group of rowProgressRead.value.clearedRows) {
         mergedPersisted.add(group);
       }
@@ -766,6 +795,16 @@ export class JaStore {
         }
       }
     });
+
+    // N3: If a previous row-progress write failed (e.g. transient EIO/quota) and
+    // storage reads are now healthy, perform a single controlled non-recursive flush.
+    if (
+      !this.disposed &&
+      rowProgressRead.status !== "io_error" &&
+      this.hasPendingRowProgressWrite()
+    ) {
+      await this.writeRowProgressSafe();
+    }
   }
 
   reloadFromStorage(): Promise<void> {
@@ -919,9 +958,25 @@ export class JaStore {
     const opSeq = this.beginExclusiveAudioOp();
     const res = await this.audio.playWord(wordIdOrKana);
     if (this.disposed || this.audioOpSeq !== opSeq) {
-      return res;
+      if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
+      // N1: Mark baseline row progress on the very first valid local quiz answer so
+      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
+      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
+      this.rowProgressBaselineDirty = true;
+      await this.persistRowProgressQueued();
+    }
+
+    return res;
     }
     this.applyAudioResult(res, true);
+    if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
+      // N1: Mark baseline row progress on the very first valid local quiz answer so
+      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
+      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
+      this.rowProgressBaselineDirty = true;
+      await this.persistRowProgressQueued();
+    }
+
     return res;
   }
 
@@ -1158,6 +1213,14 @@ export class JaStore {
       }
     }
 
+    if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
+      // N1: Mark baseline row progress on the very first valid local quiz answer so
+      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
+      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
+      this.rowProgressBaselineDirty = true;
+      await this.persistRowProgressQueued();
+    }
+
     return res;
   }
 
@@ -1186,6 +1249,15 @@ export class JaStore {
       this.activeSettlingEpoch = expectedNavEpoch;
       try {
         await this.flushPendingWrites();
+        // N2: If historical row progress was uncertain (e.g. initial EIO), re-read and merge
+        // BEFORE computing `summary` so `nextRowGroup` and `allRowsClearedAfter` match disk history.
+        if (
+          !this.disposed &&
+          this.navigationEpoch === expectedNavEpoch &&
+          this.rowProgressReadUncertain
+        ) {
+          await this.reconcileUncertainRowProgressSafe();
+        }
       } finally {
         if (this.activeSettlingEpoch === expectedNavEpoch) {
           this.activeSettlingEpoch = null;
@@ -1216,14 +1288,6 @@ export class JaStore {
       const shouldRecordRowClear = Boolean(
         summary && summary.rowNewlyCleared && summary.rowGroup !== null,
       );
-      const shouldPersistRowProgress =
-        shouldRecordRowClear ||
-        Boolean(
-          summary &&
-            summary.mode === "row" &&
-            !summary.perfectRound &&
-            !this.hasConfirmedPersistedRowProgress,
-        );
 
       this.hintUsedForCurrentQuestion = this.hintMode();
       batch(() => {
@@ -1231,6 +1295,8 @@ export class JaStore {
           const nextPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
           nextPersisted.add(summary.rowGroup);
           this.persistedClearedRows.set(nextPersisted);
+          this.clearedRowsMutationSeq += 1;
+          this.clearedRowsDirty = true;
           if (summary.allRowsClearedAfter) {
             this.preferredModeMutationSeq += 1;
             this.preferredModeDirty = true;
@@ -1242,7 +1308,9 @@ export class JaStore {
       });
       this.stopAudio();
 
-      if (shouldPersistRowProgress) {
+      // N3: Flush newly cleared rows OR any previously deferred dirty preferences/baseline
+      // (even on a review round of an already-cleared row) once storage is writable.
+      if (shouldRecordRowClear || this.hasPendingRowProgressWrite()) {
         await this.persistRowProgressQueued();
       }
       return;
@@ -1357,9 +1425,25 @@ export class JaStore {
     const opSeq = this.beginExclusiveAudioOp();
     const res = await this.audio.playKana(kanaId);
     if (this.disposed || this.audioOpSeq !== opSeq) {
-      return res;
+      if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
+      // N1: Mark baseline row progress on the very first valid local quiz answer so
+      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
+      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
+      this.rowProgressBaselineDirty = true;
+      await this.persistRowProgressQueued();
+    }
+
+    return res;
     }
     this.applyAudioResult(res, false);
+    if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
+      // N1: Mark baseline row progress on the very first valid local quiz answer so
+      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
+      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
+      this.rowProgressBaselineDirty = true;
+      await this.persistRowProgressQueued();
+    }
+
     return res;
   }
 
