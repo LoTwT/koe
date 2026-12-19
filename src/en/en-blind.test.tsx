@@ -25,6 +25,7 @@ import {
   createEnStore,
   EN_BLIND_PROGRESS_STORAGE_KEY,
   EN_HOT_DATA_BUDGET_BYTES,
+  EN_PRODUCTION_MANIFEST_PATH,
   EN_SEED_PACK_SCHEMA_VERSION,
   EN_SEED_SCRIPTS,
   EN_SEED_STORAGE_KEYS,
@@ -2463,4 +2464,408 @@ test("Regression R11.1: catalog replacement via applyCatalog() clears previous s
   expect(store.getState().quotaNotice).toBeNull();
   store.dispose();
   player.dispose();
+});
+
+test("PR-C4: EN_PRODUCTION_MANIFEST_PATH is exported and createEnSeedLoader keeps manifestPath optional by default", async () => {
+  expect(EN_PRODUCTION_MANIFEST_PATH).toBe(
+    "en/packs/1.0.0/4f576ddff5086f946a5df5ca8083c0cd/manifest.json",
+  );
+
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  let fetchCalls = 0;
+  const networkClient = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify(buildValidManifest(1)), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const loaderWithoutPath = createEnSeedLoader({ storage, networkClient });
+  expect(loaderWithoutPath.hasConfiguredManifestPath()).toBe(false);
+  const res = await loaderWithoutPath.fetchAndCacheManifest();
+  expect(res.ok).toBe(false);
+  if (!res.ok) {
+    expect(res.reason).toBe("unconfigured");
+  }
+  expect(fetchCalls).toBe(0);
+});
+
+test("PR-C4 UI: EnWorkspace auto-syncs configured manifestPath once across mobile <-> desktop resizes and ignores late response after EN -> JA unmount", async () => {
+  const harnessUrl =
+    "https://koe-cdn.eruoo.dev/en/packs/1.0.0/harness-auto-sync/manifest.json";
+  const remoteManifest = buildValidManifest(2, {
+    version: "1.0.0",
+    hashPrefix: "autosync",
+  });
+
+  // --- Part A: Auto-sync upgrades builtin -> manifest and mobile <-> desktop resizes issue strictly 1 request ---
+  let manifestFetchCount = 0;
+  const app = await open("./__fixtures__/EnAutoSyncHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: {
+      settings: JSON.stringify({
+        activeChannel: "en",
+        themePreference: "light",
+        syncApiUrl: "https://koe-api.eruoo.dev",
+        syncToken: "",
+        whisperPauseEnabled: true,
+      }),
+    },
+    network: {
+      [`GET ${harnessUrl}`]: (req) => {
+        manifestFetchCount += 1;
+        const headerKeys = Object.keys(req.headers).map((k) => k.toLowerCase());
+        expect(headerKeys.includes("authorization")).toBe(false);
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: remoteManifest,
+        };
+      },
+    },
+  });
+
+  await app.waitFor("id:en-home-view");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("音频就绪 · 0.85x / 1.0x 原调")),
+  );
+  expect(manifestFetchCount).toBe(1);
+  expect(app.storage()[EN_SEED_STORAGE_KEYS.MANIFEST]).toBeDefined();
+
+  // Resize mobile -> desktop -> mobile sharing the same EnStore -> MUST NOT re-fetch manifest!
+  await app.setViewport(1024, 768);
+  expect(app.shows("id:en-home-view")).toBe(true);
+  expect(app.shows("id:en-sidebar-extra")).toBe(true);
+  await app.setViewport(390, 844);
+  expect(app.shows("id:en-home-view")).toBe(true);
+  await app.wait(30);
+  expect(manifestFetchCount).toBe(1);
+
+  const manifestRequests = app
+    .requests()
+    .filter((r) => r.url === harnessUrl && r.method === "GET");
+  expect(manifestRequests).toHaveLength(1);
+
+  // --- Part B: Channel switch EN -> JA disposes offline store; switching back JA -> EN creates fresh store and syncs ---
+  let secondAppOnline = false;
+  let secondAppFetches = 0;
+  const appChannelCycle = await open("./__fixtures__/EnAutoSyncHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    network: {
+      [`GET ${harnessUrl}`]: () => {
+        secondAppFetches += 1;
+        if (!secondAppOnline) {
+          return { status: 503, body: { error: "offline" } };
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: remoteManifest,
+        };
+      },
+    },
+  });
+
+  // First entry to EN while offline -> degrades smoothly to builtin 36 scripts
+  await appChannelCycle.press("id:channel-tab-en");
+  await appChannelCycle.waitFor("id:en-home-view");
+  expect(secondAppFetches).toBe(1);
+  expect(appChannelCycle.texts().join(" ")).toContain("内置种子包 · 静音可练");
+
+  // Switch EN -> JA -> unmounts ENWorkspace & disposes the failed EnStore
+  await appChannelCycle.press("id:channel-tab-ja");
+  await appChannelCycle.waitFor("id:ja-workspace");
+  expect(appChannelCycle.shows("id:en-workspace")).toBe(false);
+
+  // Network recovers -> switch JA -> EN creates a fresh EnStore and auto-syncs cleanly
+  secondAppOnline = true;
+  await appChannelCycle.press("id:channel-tab-en");
+  await appChannelCycle.waitFor("id:en-home-view");
+  await appChannelCycle.waitUntil(() =>
+    appChannelCycle
+      .texts()
+      .some((t) => t.includes("音频就绪 · 0.85x / 1.0x 原调")),
+  );
+  expect(secondAppFetches).toBe(2);
+});
+
+test("PR-C4 store: offline failure degrades silently, allows 1-time retry without storms, preserves active playback, and respects monotonic watermark with manual sync", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(2, {
+    version: "1.0.0",
+    hashPrefix: "bgv1",
+  });
+  const manifestV2 = buildValidManifest(2, {
+    version: "2.0.0",
+    hashPrefix: "manv2",
+  });
+
+  // --- Case 1: Initial offline/network failure -> silent fallback, loadingSeedPack=false, 1-time retry without storm ---
+  let online = false;
+  let fetchAttempts = 0;
+  const netRetry = createNetworkClient({
+    isOnline: () => online,
+    fetchFn: async () => {
+      fetchAttempts += 1;
+      return new Response(JSON.stringify(manifestV1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backend1 = createMemoryBackend();
+  const storage1 = createKoeStorage({ backend: backend1 });
+  const mockAudio1 = createMockAudioFactory();
+  const player1 = createVoicePlayer({ createPlayer: mockAudio1.factory });
+  const store1 = createEnStore({
+    storage: storage1,
+    voicePlayer: player1,
+    networkClient: netRetry,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store1.ensureHydrated();
+  const firstSync = await store1.ensureRemoteSeedPackSynced();
+  expect(firstSync).toBe(false);
+  expect(store1.getState().loadingSeedPack).toBe(false);
+  expect(store1.getState().seedSource).toBe("builtin");
+  expect(store1.getState().segments).toHaveLength(36);
+  expect(store1.getState().quotaNotice).toBeNull();
+  expect(store1.getState().audioNotice).toBeNull();
+
+  // Remount-style repeat call (without retryIfBuiltin) must NOT retry
+  online = true;
+  expect(await store1.ensureRemoteSeedPackSynced()).toBe(false);
+  expect(fetchAttempts).toBe(0);
+
+  // Entering blind while still builtin & network back triggers the 1-time retry and upgrades to manifest
+  store1.selectSegment(seg0.id, { enterBlind: true });
+  await new Promise((r) => setTimeout(r, 15));
+  expect(fetchAttempts).toBe(1);
+  expect(store1.getState().seedSource).toBe("manifest");
+  expect(store1.getState().segments[0].hasRemoteAudio).toBe(true);
+  expect(store1.getState().loadingSeedPack).toBe(false);
+
+  // Further calls after success never re-fetch
+  expect(await store1.ensureRemoteSeedPackSynced({ retryIfBuiltin: true })).toBe(
+    true,
+  );
+  expect(fetchAttempts).toBe(1);
+  store1.dispose();
+  player1.dispose();
+
+  // --- Case 2: Persistent HTTP 500 -> initial attempt + 1 retry max, zero request storm on repeated Play clicks ---
+  let stormAttempts = 0;
+  const net500 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      stormAttempts += 1;
+      return new Response("upstream failure", { status: 503 });
+    },
+  });
+  const storage2 = createKoeStorage({ backend: createMemoryBackend() });
+  const player2 = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store2 = createEnStore({
+    storage: storage2,
+    voicePlayer: player2,
+    networkClient: net500,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store2.ensureHydrated();
+  expect(await store2.ensureRemoteSeedPackSynced()).toBe(false);
+  expect(stormAttempts).toBe(1);
+  expect(store2.getState().loadingSeedPack).toBe(false);
+
+  store2.selectSegment(seg0.id, { enterBlind: true });
+  await new Promise((r) => setTimeout(r, 15));
+  expect(stormAttempts).toBe(2);
+
+  // Repeated togglePlayPause() while still failing must NOT trigger any further requests
+  await store2.togglePlayPause();
+  await store2.togglePlayPause();
+  await store2.togglePlayPause();
+  expect(stormAttempts).toBe(2);
+  expect(store2.getState().loadingSeedPack).toBe(false);
+  expect(store2.getState().seedSource).toBe("builtin");
+  store2.dispose();
+  player2.dispose();
+
+  // --- Case 3: Concurrency with manual syncSeedPackFromCdn() obeys monotonic manifestSyncSeq ---
+  const gateBgV1 = createDeferred<void>();
+  const bgV1Started = createDeferred<void>();
+  const netRace = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.includes(EN_PRODUCTION_MANIFEST_PATH)) {
+        bgV1Started.resolve();
+        await gateBgV1.promise;
+        return new Response(JSON.stringify(manifestV1), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backend3 = createMemoryBackend();
+  const storage3 = createKoeStorage({ backend: backend3 });
+  const player3 = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store3 = createEnStore({
+    storage: storage3,
+    voicePlayer: player3,
+    networkClient: netRace,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store3.ensureHydrated();
+  const bgSyncPromise = store3.ensureRemoteSeedPackSynced();
+  await bgV1Started.promise;
+
+  // Manual sync finishes FIRST with v2.0.0
+  const manualRes = await store3.syncSeedPackFromCdn(
+    "en/packs/2.0.0/manual/manifest.json",
+  );
+  expect(manualRes.ok).toBe(true);
+  expect(store3.getState().manifestVersion).toBe("2.0.0");
+
+  // Delayed background v1 resolves -> MUST be superseded and NEVER overwrite v2 in Storage or Store!
+  gateBgV1.resolve();
+  const bgOutcome = await bgSyncPromise;
+  expect(bgOutcome).toBe(false);
+  expect(store3.getState().manifestVersion).toBe("2.0.0");
+  expect(store3.getState().loadingSeedPack).toBe(false);
+  expect(
+    JSON.parse(backend3.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+  store3.dispose();
+  player3.dispose();
+
+  // --- Case 4: Background sync with rotated manifest NEVER interrupts active EN audio playback ---
+  const gateBgUpgrade = createDeferred<void>();
+  const bgUpgradeStarted = createDeferred<void>();
+  const netUpgrade = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      bgUpgradeStarted.resolve();
+      await gateBgUpgrade.promise;
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backend4 = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storage4 = createKoeStorage({ backend: backend4 });
+  const mockAudio4 = createMockAudioFactory();
+  const player4 = createVoicePlayer({ createPlayer: mockAudio4.factory });
+  const store4 = createEnStore({
+    storage: storage4,
+    voicePlayer: player4,
+    networkClient: netUpgrade,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store4.ensureHydrated();
+  expect(store4.getState().manifestVersion).toBe("1.0.0");
+
+  const bgUpgradePromise = store4.ensureRemoteSeedPackSynced();
+  await bgUpgradeStarted.promise;
+
+  // User starts playing v1 audio while background sync is in flight
+  store4.selectSegment(seg0.id, { enterBlind: true });
+  await store4.togglePlayPause();
+  expect(store4.getState().playbackState).toBe("playing");
+  expect(mockAudio4.records).toHaveLength(1);
+  expect(mockAudio4.records[0].disposed).toBe(false);
+
+  // Background v2 arrives -> persisted to storage, but active v1 playback MUST NOT be interrupted!
+  gateBgUpgrade.resolve();
+  expect(await bgUpgradePromise).toBe(true);
+  expect(store4.getState().playbackState).toBe("playing");
+  expect(mockAudio4.records[0].disposed).toBe(false);
+  expect(
+    JSON.parse(backend4.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+
+  // Once user safely returns to home, deferred v2 catalog applies cleanly
+  store4.returnToHome();
+  expect(store4.getState().manifestVersion).toBe("2.0.0");
+  expect(store4.getState().segments[0].audioUrl).toContain("/en/manv201/audio.m4a");
+  store4.dispose();
+  player4.dispose();
+
+  // --- Case 5: Disposing store while background manifest fetch is in flight aborts and ignores late response ---
+  const gateDisposeLate = createDeferred<void>();
+  const disposeFetchStarted = createDeferred<void>();
+  let observedAbort = false;
+  const netDispose = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (_input, init) => {
+      init?.signal?.addEventListener("abort", () => {
+        observedAbort = true;
+      });
+      disposeFetchStarted.resolve();
+      // Intentionally resolve late even after signal aborts to verify post-dispose guards
+      await gateDisposeLate.promise;
+      return new Response(JSON.stringify(manifestV1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backend5 = createMemoryBackend();
+  const storage5 = createKoeStorage({ backend: backend5 });
+  const player5 = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const store5 = createEnStore({
+    storage: storage5,
+    voicePlayer: player5,
+    networkClient: netDispose,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store5.ensureHydrated();
+  let stateEmissionsAfterDispose = 0;
+  let isDisposed = false;
+  store5.subscribe(() => {
+    if (isDisposed) {
+      stateEmissionsAfterDispose += 1;
+    }
+  });
+
+  const inFlightBeforeDispose = store5.ensureRemoteSeedPackSynced();
+  await disposeFetchStarted.promise;
+
+  // Unmount / switch to JA -> disposes store while fetch is pending
+  isDisposed = true;
+  store5.dispose();
+  expect(observedAbort).toBe(true);
+
+  // Release delayed response -> MUST be completely ignored without polluting Storage or Store state
+  gateDisposeLate.resolve();
+  expect(await inFlightBeforeDispose).toBe(false);
+  expect(stateEmissionsAfterDispose).toBe(0);
+  expect(store5.getState().seedSource).toBe("builtin");
+  expect(backend5.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(false);
+  player5.dispose();
 });

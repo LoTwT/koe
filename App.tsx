@@ -1,5 +1,6 @@
 import { cleanup, mount } from "nsh";
 import { createEnShellSlots } from "./src/en/EnWorkspace.tsx";
+import { EN_PRODUCTION_MANIFEST_PATH } from "./src/en/index.ts";
 import {
   createJaAppShellSlots,
   JA_BUNDLED_AUDIO_ASSETS,
@@ -33,6 +34,7 @@ export function App(props: AppProps = {}) {
   const enSlots = createEnShellSlots({
     drawerOpen: store.drawerOpen,
     whisperPauseEnabled: store.whisperPauseEnabled,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
   });
 
   return (
