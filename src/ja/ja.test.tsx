@@ -457,7 +457,7 @@ test("JA_BUNDLED_AUDIO_ASSETS: covers all 46 seion kana + 60 beginner words with
   }
 });
 
-test("JaAudioService with JA_BUNDLED_AUDIO_ASSETS plays representative kana (あ/は/へ/を) and words (あい/せんせい) cleanly", async () => {
+test("JaAudioService with JA_BUNDLED_AUDIO_ASSETS plays representative human-recorded kana (あ/は/へ/を) and words (あい/あお/ここ/せんせい) cleanly", async () => {
   const app = await open("./__fixtures__/JaBundledAudioHarness.tsx");
 
   const cases: readonly {
@@ -489,6 +489,16 @@ test("JaAudioService with JA_BUNDLED_AUDIO_ASSETS plays representative kana (あ
       testID: "bundled-word-ai",
       expectedItemId: "ja:word:ai",
       expectedPath: "ja/words/ai.m4a",
+    },
+    {
+      testID: "bundled-word-ao",
+      expectedItemId: "ja:word:ao",
+      expectedPath: "ja/words/ao.m4a",
+    },
+    {
+      testID: "bundled-word-koko",
+      expectedItemId: "ja:word:koko",
+      expectedPath: "ja/words/koko.m4a",
     },
     {
       testID: "bundled-word-sensei",

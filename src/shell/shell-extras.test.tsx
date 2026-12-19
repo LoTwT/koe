@@ -196,7 +196,7 @@ test("IosA2hsBanner: tolerates storage quota failure on dismissal without crashi
   expect(app.shows("id:koe-app-root")).toBe(true);
 });
 
-test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s toggle, and formal VOICEVOX/Kokoro attribution", async () => {
+test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s toggle, and formal human JA / Kokoro EN attribution", async () => {
   const seededStorage: Record<string, string> = {
     "cards:0a": JSON.stringify({
       "en:vocab:slices": {
@@ -264,10 +264,16 @@ test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s to
   expect(drawerText).toContain("1.50 MB");
   expect(drawerText).toContain("3.50 MiB");
   expect(drawerText).toContain("5.00 MiB");
-  expect(drawerText).toContain("VOICEVOX:ずんだもん（ノーマル）");
+  expect(drawerText).toContain("FUN Japanese Learning");
+  expect(drawerText).toContain("arsalan-anwari/kana-sounds");
+  expect(drawerText).toContain("CC BY 4.0");
+  expect(drawerText).toContain("Tofugu & WaniKani");
+  expect(drawerText).toContain("CC BY-SA 4.0");
+  expect(drawerText).toContain("Lingua Libre / Fukujinzuke");
   expect(drawerText).toContain("attribution.json");
   expect(drawerText).toContain("Kokoro-82M");
   expect(drawerText).toContain("Apache-2.0");
+  expect(drawerText).not.toContain("VOICEVOX");
 
   for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
     expect(drawerText).not.toContain(forbidden);

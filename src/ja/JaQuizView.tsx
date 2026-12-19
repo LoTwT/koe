@@ -2,13 +2,15 @@ import { Scroll, Text, View, type Accessor } from "nsh";
 import type { JaKanaStatus } from "../core/sync-types.ts";
 import type { ResolvedTheme } from "../theme/index.ts";
 import {
+  JA_GROUP_LABELS,
+  JA_TOTAL_ROW_COUNT,
   getRelatedWordsForKana,
   type JaQuizAnswerRecord,
   type JaQuizQuestion,
   type JaQuizSessionState,
 } from "./ja-quiz.ts";
 import type { JaPlaybackState, JaStore } from "./ja-store.ts";
-import { JA_SEION_COUNT } from "./kana-manifest.ts";
+import { JA_KANA_GROUPS, JA_SEION_COUNT } from "./kana-manifest.ts";
 
 const STATUS_LABELS: Readonly<Record<JaKanaStatus, string>> = {
   lit: "已点亮",
@@ -106,6 +108,208 @@ export function JaQuizView(props: JaQuizViewProps) {
   const { store, theme } = props;
   const isEmbedded = Boolean(props.embedded);
 
+  const renderModeAndRowControls = (session: JaQuizSessionState) => {
+    const activeRow = session.rowGroup ?? store.activeRowGroup();
+    return (
+      <View
+        testID="ja-quiz-mode-header"
+        style={{
+          gap: 6,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: theme().spacing[2],
+          }}
+        >
+          <Text
+            testID="ja-quiz-row-progress"
+            style={{
+              fontSize: 12,
+              fontWeight: 600,
+              color: theme().channels.ja.accent,
+            }}
+          >
+            {store.allRowsCleared()
+              ? session.mode === "random"
+                ? `随机练习 · ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
+                : `按行复习 ${JA_GROUP_LABELS[activeRow]} · ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
+              : `${JA_GROUP_LABELS[activeRow]} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
+          </Text>
+
+          <If when={store.allRowsCleared()}>
+            <View
+              testID="ja-mode-switch"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <View
+                testID="ja-mode-random"
+                role="button"
+                accessibilityLabel="切换到随机练习模式"
+                accessibilityState={{ selected: store.quizMode() === "random" }}
+                onPress={() => {
+                  store.setQuizMode("random", {
+                    startRound: true,
+                    navigate: false,
+                    autoPlay: !isEmbedded,
+                  });
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  height: 26,
+                  borderRadius: theme().radius.full,
+                  borderWidth: 1,
+                  borderColor:
+                    store.quizMode() === "random"
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                  backgroundColor:
+                    store.quizMode() === "random"
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: store.quizMode() === "random" ? 600 : 500,
+                    color:
+                      store.quizMode() === "random"
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                  }}
+                >
+                  随机练习
+                </Text>
+              </View>
+              <View
+                testID="ja-mode-row"
+                role="button"
+                accessibilityLabel="切换到按行复习模式"
+                accessibilityState={{ selected: store.quizMode() === "row" }}
+                onPress={() => {
+                  store.setQuizMode("row", {
+                    startRound: true,
+                    navigate: false,
+                    autoPlay: !isEmbedded,
+                  });
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  height: 26,
+                  borderRadius: theme().radius.full,
+                  borderWidth: 1,
+                  borderColor:
+                    store.quizMode() === "row"
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                  backgroundColor:
+                    store.quizMode() === "row"
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: store.quizMode() === "row" ? 600 : 500,
+                    color:
+                      store.quizMode() === "row"
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                  }}
+                >
+                  按行复习
+                </Text>
+              </View>
+            </View>
+          </If>
+        </View>
+
+        <If when={!store.allRowsCleared()}>
+          <Text
+            style={{
+              fontSize: 11,
+              lineHeight: 16,
+              color: theme().surface.textMuted,
+            }}
+          >
+            每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习
+          </Text>
+        </If>
+
+        <If when={store.allRowsCleared() && store.quizMode() === "row"}>
+          <Scroll
+            testID="ja-row-selector"
+            horizontal={true}
+            scrollbar={false}
+            contentStyle={{
+              flexDirection: "row",
+              gap: 6,
+              paddingVertical: 2,
+            }}
+          >
+            {JA_KANA_GROUPS.map((group) => {
+              const selected = () => activeRow === group;
+              return (
+                <View
+                  testID={`ja-row-pick-${group}`}
+                  role="button"
+                  accessibilityLabel={`按行复习 ${JA_GROUP_LABELS[group]}`}
+                  accessibilityState={{ selected: selected() }}
+                  onPress={() => {
+                    store.selectRowForDrill(group, {
+                      startRound: true,
+                      navigate: false,
+                      autoPlay: !isEmbedded,
+                    });
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    height: 26,
+                    borderRadius: theme().radius.sm,
+                    borderWidth: 1,
+                    borderColor: selected()
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                    backgroundColor: selected()
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: selected() ? 600 : 500,
+                      color: selected()
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                    }}
+                  >
+                    {JA_GROUP_LABELS[group]}
+                  </Text>
+                </View>
+              );
+            })}
+          </Scroll>
+        </If>
+      </View>
+    );
+  };
+
   const renderCompleteView = (session: JaQuizSessionState) => {
     const summary = session.summary;
     if (!summary) {
@@ -113,10 +317,52 @@ export function JaQuizView(props: JaQuizViewProps) {
     }
 
     const newlyLitSet = new Set(summary.newlyLitKana.map((k) => k.id));
-    const heading =
+    const rowLabel =
+      summary.rowGroup !== null
+        ? JA_GROUP_LABELS[summary.rowGroup]
+        : session.focusGroupLabel;
+    const nextRowLabel =
+      summary.nextRowGroup !== null
+        ? JA_GROUP_LABELS[summary.nextRowGroup]
+        : null;
+    const newlyLitNote =
       summary.newlyLitKana.length > 0
-        ? `又点亮 ${summary.newlyLitKana.length} 个平假名`
-        : `完成了本局 ${summary.answeredCount} 次清音听辨`;
+        ? `又点亮 ${summary.newlyLitKana.length} 个平假名。`
+        : "";
+
+    let badgeLabel: string;
+    let heading: string;
+    let subtext: string;
+    let primaryCtaLabel: string;
+
+    if (summary.mode === "random") {
+      badgeLabel = "随机练习完成";
+      heading = "完成本局 5 音随机练习";
+      subtext = `${newlyLitNote}平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。节奏刚刚好，现在收工也算完整一局。`;
+      primaryCtaLabel = "再来 5 音随机";
+    } else if (!summary.perfectRound) {
+      const missedCount = Math.max(1, summary.missedKanaCount);
+      badgeLabel = `${rowLabel} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`;
+      heading =
+        summary.newlyLitKana.length > 0
+          ? `又点亮 ${summary.newlyLitKana.length} 个平假名`
+          : `${rowLabel} 听辨完成`;
+      subtext = `本局有 ${missedCount} 音待巩固，全对刷完一次即可进入下一行。平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。`;
+      primaryCtaLabel = `再刷 ${rowLabel}`;
+    } else if (summary.allRowsClearedAfter) {
+      badgeLabel = `${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行全通关`;
+      heading = summary.rowNewlyCleared
+        ? "全部 10 行清音已通关！已解锁随机练习"
+        : `${rowLabel} 全对通关`;
+      subtext = `${newlyLitNote}现在可以在「随机练习」与「按行复习」之间自由切换。`;
+      primaryCtaLabel = "开始随机 5 音";
+    } else {
+      badgeLabel = `${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`;
+      heading = `${rowLabel} 全对通关`;
+      subtext = `${newlyLitNote}平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。节奏刚刚好，现在收工也算完整一局。`;
+      primaryCtaLabel =
+        nextRowLabel !== null ? `进入 ${nextRowLabel}` : "再来一局";
+    }
 
     return (
       <View
@@ -125,6 +371,10 @@ export function JaQuizView(props: JaQuizViewProps) {
           gap: theme().spacing[3],
         }}
       >
+        <If when={store.allRowsCleared()}>
+          {renderModeAndRowControls(session)}
+        </If>
+
         {/* Storage failure banner (R3): clearly surface unsaved progress */}
         <If when={store.storageNotice() !== null}>
           <View
@@ -172,17 +422,24 @@ export function JaQuizView(props: JaQuizViewProps) {
                 paddingHorizontal: 10,
                 paddingVertical: 4,
                 borderRadius: theme().radius.sm,
-                backgroundColor: theme().channels.ja.accentSoft,
+                backgroundColor:
+                  summary.mode === "row" && !summary.perfectRound
+                    ? theme().semantic.learningSoft
+                    : theme().channels.ja.accentSoft,
               }}
             >
               <Text
+                testID="ja-complete-badge"
                 style={{
                   fontSize: 12,
                   fontWeight: 600,
-                  color: theme().channels.ja.accent,
+                  color:
+                    summary.mode === "row" && !summary.perfectRound
+                      ? theme().semantic.learning
+                      : theme().channels.ja.accent,
                 }}
               >
-                本局 5 音完成
+                {badgeLabel}
               </Text>
             </View>
             <Text
@@ -208,13 +465,14 @@ export function JaQuizView(props: JaQuizViewProps) {
               {heading}
             </Text>
             <Text
+              testID="ja-complete-body"
               style={{
                 fontSize: 13,
                 lineHeight: 20,
                 color: theme().surface.textSecondary,
               }}
             >
-              {`平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。节奏刚刚好，现在收工也算完整一局。`}
+              {subtext}
             </Text>
           </View>
 
@@ -442,9 +700,9 @@ export function JaQuizView(props: JaQuizViewProps) {
           <View
             testID="ja-complete-again-btn"
             role="button"
-            accessibilityLabel="再来一局"
+            accessibilityLabel={primaryCtaLabel}
             onPress={() => {
-              store.startQuizRound({
+              store.startNextRecommendedRound({
                 navigate: !isEmbedded,
                 autoPlay: true,
               });
@@ -466,7 +724,7 @@ export function JaQuizView(props: JaQuizViewProps) {
                 color: theme().channels.ja.accentOn,
               }}
             >
-              再来一局
+              {primaryCtaLabel}
             </Text>
             <If when={isEmbedded}>
               <Text
@@ -791,6 +1049,9 @@ export function JaQuizView(props: JaQuizViewProps) {
             </Text>
           </View>
         </View>
+
+        {/* Row Progress & Unlocked Mode Switcher */}
+        {renderModeAndRowControls(session)}
 
         {/* Step Progress Dots */}
         <View

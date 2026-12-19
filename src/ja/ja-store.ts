@@ -36,21 +36,30 @@ import {
   type JaClipPlayer,
 } from "./ja-audio.ts";
 import {
+  JA_GROUP_LABELS,
   advanceQuizSession,
   collectLitKanaIds,
   createQuizRound,
-  describeFocusGroup,
-  selectQuizTargets,
+  deriveClearedRowsFromState,
+  getFirstUnclearedRow,
+  isAllRowsCleared,
+  isJaKanaGroup,
   submitQuizAnswer,
+  type JaQuizMode,
   type JaQuizSessionState,
 } from "./ja-quiz.ts";
 import {
   JA_KANA_BY_ID,
+  JA_KANA_GROUPS,
   JA_SEION_KANA,
   getUnlockedWords,
   type JaBeginnerWord,
   type JaKanaEntry,
+  type JaKanaGroup,
 } from "./kana-manifest.ts";
+
+export const JA_ROW_PROGRESS_STORAGE_KEY = "ja:row_progress" as const;
+export const JA_ROW_PROGRESS_SCHEMA_VERSION = 1 as const;
 
 export type JaMobileView = "chart" | "quiz" | "complete";
 
@@ -60,6 +69,13 @@ export type JaPlaybackState =
   | "muted"
   | "missing_asset"
   | "error";
+
+export interface PersistedJaRowProgress {
+  readonly schemaVersion: 1;
+  readonly clearedRows: readonly JaKanaGroup[];
+  readonly preferredMode: JaQuizMode;
+  readonly selectedRowGroup?: JaKanaGroup;
+}
 
 export interface JaStoreOptions {
   readonly storage: KoeStorage;
@@ -74,15 +90,78 @@ export interface JaStoreOptions {
 }
 
 export interface StartQuizRoundOptions {
+  readonly mode?: JaQuizMode;
+  readonly rowGroup?: JaKanaGroup;
   readonly navigate?: boolean;
   readonly autoPlay?: boolean;
   readonly targets?: readonly JaKanaEntry[];
+}
+
+export interface SetQuizModeOptions {
+  readonly startRound?: boolean;
+  readonly navigate?: boolean;
+  readonly autoPlay?: boolean;
 }
 
 export interface RecordJaEventResult {
   readonly ok: boolean;
   readonly event?: JaKanaEvent;
   readonly errorCode?: string;
+}
+
+interface ParsedRowProgress {
+  readonly clearedRows: readonly JaKanaGroup[];
+  readonly preferredMode: JaQuizMode | null;
+  readonly selectedRowGroup: JaKanaGroup | null;
+}
+
+function parsePersistedRowProgress(raw: string | null): ParsedRowProgress | null {
+  if (raw === null || raw.trim().length === 0) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    rec.schemaVersion !== undefined &&
+    rec.schemaVersion !== JA_ROW_PROGRESS_SCHEMA_VERSION
+  ) {
+    return null;
+  }
+
+  const seen = new Set<JaKanaGroup>();
+  if (Array.isArray(rec.clearedRows)) {
+    for (const item of rec.clearedRows) {
+      if (isJaKanaGroup(item)) {
+        seen.add(item);
+      }
+    }
+  }
+  const clearedRows = JA_KANA_GROUPS.filter((group) => seen.has(group));
+
+  const preferredMode: JaQuizMode | null =
+    rec.preferredMode === "random" || rec.preferredMode === "row"
+      ? rec.preferredMode
+      : null;
+
+  const selectedRowGroup: JaKanaGroup | null = isJaKanaGroup(
+    rec.selectedRowGroup,
+  )
+    ? rec.selectedRowGroup
+    : null;
+
+  return {
+    clearedRows,
+    preferredMode,
+    selectedRowGroup,
+  };
 }
 
 /**
@@ -198,6 +277,9 @@ export class JaStore {
     ReadonlyMap<string, JaKanaSnapshot>
   >;
   readonly pendingOutboxEvents: Signal<readonly JaKanaEvent[]>;
+  readonly persistedClearedRows: Signal<ReadonlySet<JaKanaGroup>>;
+  readonly preferredQuizMode: Signal<JaQuizMode>;
+  readonly selectedReviewRow: Signal<JaKanaGroup | null>;
   readonly selectedKanaId: Signal<string>;
   readonly selectedWordId: Signal<string | null>;
   readonly hintMode: Signal<boolean>;
@@ -223,6 +305,12 @@ export class JaStore {
   readonly unlockedWords: Accessor<readonly JaBeginnerWord[]>;
   readonly selectedKana: Accessor<JaKanaEntry>;
   readonly selectedKanaState: Accessor<JaKanaState>;
+  readonly clearedRows: Accessor<ReadonlySet<JaKanaGroup>>;
+  readonly clearedRowCount: Accessor<number>;
+  readonly allRowsCleared: Accessor<boolean>;
+  readonly nextUnclearedRow: Accessor<JaKanaGroup | null>;
+  readonly quizMode: Accessor<JaQuizMode>;
+  readonly activeRowGroup: Accessor<JaKanaGroup>;
   readonly focusGroupLabel: Accessor<string>;
 
   private readonly nowFn: () => number;
@@ -243,6 +331,7 @@ export class JaStore {
   private activeSettlingEpoch: number | null = null;
   private hintUsedForCurrentQuestion = false;
   private sawSyncing = false;
+  private rowProgressHydrated = false;
   private lastObservedSyncKey: string;
   private disposed = false;
 
@@ -262,6 +351,9 @@ export class JaStore {
       ReadonlyMap<string, JaKanaSnapshot>
     >(new Map());
     this.pendingOutboxEvents = signal<readonly JaKanaEvent[]>([]);
+    this.persistedClearedRows = signal<ReadonlySet<JaKanaGroup>>(new Set());
+    this.preferredQuizMode = signal<JaQuizMode>("row");
+    this.selectedReviewRow = signal<JaKanaGroup | null>(null);
     this.selectedKanaId = signal<string>(JA_SEION_KANA[0].id);
     this.selectedWordId = signal<string | null>(null);
     this.hintMode = signal<boolean>(false);
@@ -345,13 +437,54 @@ export class JaStore {
       return this.kanaStateById().get(entry.id) ?? createInitialJaKanaState();
     });
 
+    this.clearedRows = computed<ReadonlySet<JaKanaGroup>>(() => {
+      const merged = new Set<JaKanaGroup>(this.persistedClearedRows());
+      for (const group of deriveClearedRowsFromState(this.kanaStateById())) {
+        merged.add(group);
+      }
+      return merged;
+    });
+
+    this.clearedRowCount = computed(() => this.clearedRows().size);
+
+    this.allRowsCleared = computed(() => isAllRowsCleared(this.clearedRows()));
+
+    this.nextUnclearedRow = computed(() =>
+      getFirstUnclearedRow(this.clearedRows()),
+    );
+
+    this.quizMode = computed<JaQuizMode>(() =>
+      this.allRowsCleared() ? this.preferredQuizMode() : "row",
+    );
+
+    this.activeRowGroup = computed<JaKanaGroup>(() => {
+      const session = this.quizSession();
+      if (session && session.mode === "row" && session.rowGroup !== null) {
+        if (
+          session.phase === "question" ||
+          (session.phase === "complete" &&
+            session.summary !== null &&
+            !session.summary.perfectRound &&
+            !this.clearedRows().has(session.rowGroup))
+        ) {
+          return session.rowGroup;
+        }
+      }
+      if (this.allRowsCleared()) {
+        return this.selectedReviewRow() ?? JA_KANA_GROUPS[0];
+      }
+      return this.nextUnclearedRow() ?? JA_KANA_GROUPS[0];
+    });
+
     this.focusGroupLabel = computed(() => {
       const session = this.quizSession();
       if (session && session.phase === "question") {
         return session.focusGroupLabel;
       }
-      const nextTargets = selectQuizTargets(this.kanaStateById());
-      return describeFocusGroup(nextTargets);
+      if (this.quizMode() === "random" && this.allRowsCleared()) {
+        return "全表随机";
+      }
+      return JA_GROUP_LABELS[this.activeRowGroup()];
     });
 
     const initialSync = this.syncClient.getState();
@@ -428,6 +561,49 @@ export class JaStore {
     }
   }
 
+  private async readPersistedRowProgressSafe(): Promise<ParsedRowProgress | null> {
+    try {
+      const raw = await this.storage.getRaw(JA_ROW_PROGRESS_STORAGE_KEY);
+      return parsePersistedRowProgress(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeRowProgressSafe(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const clearedList = JA_KANA_GROUPS.filter((group) =>
+      this.clearedRows().has(group),
+    );
+    const payload: PersistedJaRowProgress = {
+      schemaVersion: JA_ROW_PROGRESS_SCHEMA_VERSION,
+      clearedRows: clearedList,
+      preferredMode: this.preferredQuizMode(),
+      ...(this.selectedReviewRow() !== null
+        ? { selectedRowGroup: this.selectedReviewRow()! }
+        : {}),
+    };
+    try {
+      await this.storage.writeJsonSafe(JA_ROW_PROGRESS_STORAGE_KEY, payload);
+    } catch {
+      // Never crash JA quiz or chart flow on row-progress storage I/O failure.
+    }
+  }
+
+  private persistRowProgressQueued(): Promise<void> {
+    if (this.disposed) {
+      return Promise.resolve();
+    }
+    const task = this.writeQueueTail.then(() => this.writeRowProgressSafe());
+    this.writeQueueTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   private async readPersistedProjectionDirectly(): Promise<void> {
     if (this.disposed) {
       return;
@@ -442,6 +618,7 @@ export class JaStore {
         return { snapshots: jaSnapshots, outbox: rawOutbox };
       },
     );
+    const parsedRowProgress = await this.readPersistedRowProgressSafe();
     if (this.disposed) {
       return;
     }
@@ -454,9 +631,40 @@ export class JaStore {
     }
     const nextPending = filterJaOutboxEvents(outbox);
 
+    const projected = projectJaKanaStates(nextSnaps, nextPending);
+    const derivedFromState = deriveClearedRowsFromState(projected);
+    const mergedPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
+    if (parsedRowProgress) {
+      for (const group of parsedRowProgress.clearedRows) {
+        mergedPersisted.add(group);
+      }
+    }
+    const effectiveClearedAfterMerge = new Set<JaKanaGroup>(mergedPersisted);
+    for (const group of derivedFromState) {
+      effectiveClearedAfterMerge.add(group);
+    }
+    const allClearedAfterMerge = isAllRowsCleared(effectiveClearedAfterMerge);
+
     batch(() => {
       this.authoritativeSnapshotsById.set(nextSnaps);
       this.pendingOutboxEvents.set(nextPending);
+      this.persistedClearedRows.set(mergedPersisted);
+      if (!this.rowProgressHydrated) {
+        this.rowProgressHydrated = true;
+        if (parsedRowProgress?.selectedRowGroup) {
+          this.selectedReviewRow.set(parsedRowProgress.selectedRowGroup);
+        }
+        if (parsedRowProgress?.preferredMode) {
+          this.preferredQuizMode.set(parsedRowProgress.preferredMode);
+        } else if (allClearedAfterMerge) {
+          this.preferredQuizMode.set("random");
+        }
+      } else if (
+        allClearedAfterMerge &&
+        parsedRowProgress?.preferredMode === "random"
+      ) {
+        this.preferredQuizMode.set("random");
+      }
     });
   }
 
@@ -476,6 +684,10 @@ export class JaStore {
 
   getKanaState(entityId: string): JaKanaState {
     return this.kanaStateById().get(entityId) ?? createInitialJaKanaState();
+  }
+
+  isRowCleared(group: JaKanaGroup): boolean {
+    return this.clearedRows().has(group);
   }
 
   flushPendingWrites(): Promise<void> {
@@ -504,6 +716,50 @@ export class JaStore {
 
   toggleHintMode(): void {
     this.setHintMode(!this.hintMode());
+  }
+
+  setQuizMode(mode: JaQuizMode, options: SetQuizModeOptions = {}): boolean {
+    if (mode === "random" && !this.allRowsCleared()) {
+      return false;
+    }
+    this.preferredQuizMode.set(mode);
+    void this.persistRowProgressQueued();
+
+    if (options.startRound) {
+      this.startQuizRound({
+        mode,
+        ...(mode === "row"
+          ? { rowGroup: this.selectedReviewRow() ?? JA_KANA_GROUPS[0] }
+          : {}),
+        navigate: options.navigate ?? false,
+        autoPlay: options.autoPlay ?? false,
+      });
+    }
+    return true;
+  }
+
+  selectRowForDrill(
+    rowGroup: JaKanaGroup,
+    options: {
+      readonly startRound?: boolean;
+      readonly navigate?: boolean;
+      readonly autoPlay?: boolean;
+    } = {},
+  ): void {
+    this.selectedReviewRow.set(rowGroup);
+    if (this.allRowsCleared()) {
+      this.preferredQuizMode.set("row");
+    }
+    void this.persistRowProgressQueued();
+
+    if (options.startRound) {
+      this.startQuizRound({
+        mode: "row",
+        rowGroup,
+        navigate: options.navigate ?? false,
+        autoPlay: options.autoPlay ?? false,
+      });
+    }
   }
 
   async selectAndPlayKana(
@@ -567,16 +823,71 @@ export class JaStore {
   }
 
   startQuizRound(options: StartQuizRoundOptions = {}): JaQuizSessionState {
+    const prevSession = this.quizSession();
     const roundId = ++this.roundCounter;
     this.navigationEpoch += 1;
     this.activeSettlingEpoch = null;
+
+    const unlockedRandom = this.allRowsCleared();
+    const requestedMode: JaQuizMode =
+      options.mode ??
+      (options.rowGroup !== undefined ? "row" : this.quizMode());
+    const effectiveMode: JaQuizMode =
+      requestedMode === "random" && unlockedRandom ? "random" : "row";
+
+    let effectiveRowGroup: JaKanaGroup | null = null;
+    if (effectiveMode === "row") {
+      if (options.rowGroup !== undefined) {
+        effectiveRowGroup = options.rowGroup;
+      } else if (
+        !unlockedRandom &&
+        prevSession?.phase === "complete" &&
+        prevSession.summary !== null &&
+        prevSession.summary.mode === "row" &&
+        !prevSession.summary.perfectRound &&
+        prevSession.summary.rowGroup !== null &&
+        !this.clearedRows().has(prevSession.summary.rowGroup)
+      ) {
+        effectiveRowGroup = prevSession.summary.rowGroup;
+      } else if (unlockedRandom) {
+        effectiveRowGroup = this.selectedReviewRow() ?? JA_KANA_GROUPS[0];
+      } else {
+        effectiveRowGroup = this.nextUnclearedRow() ?? JA_KANA_GROUPS[0];
+      }
+    }
+
+    let modePreferenceChanged = false;
     batch(() => {
       this.failedAnswerKeys.set(new Set());
       this.roundSaveFailureCount.set(0);
       this.roundLastSaveErrorCode.set(null);
+      if (options.mode !== undefined && unlockedRandom) {
+        if (this.preferredQuizMode() !== effectiveMode) {
+          this.preferredQuizMode.set(effectiveMode);
+          modePreferenceChanged = true;
+        }
+      }
+      if (
+        effectiveMode === "row" &&
+        effectiveRowGroup !== null &&
+        options.rowGroup !== undefined
+      ) {
+        if (this.selectedReviewRow() !== effectiveRowGroup) {
+          this.selectedReviewRow.set(effectiveRowGroup);
+          modePreferenceChanged = true;
+        }
+      }
     });
+
+    if (modePreferenceChanged) {
+      void this.persistRowProgressQueued();
+    }
+
     const session = createQuizRound(this.kanaStateById(), {
       roundId,
+      mode: effectiveMode,
+      rowGroup: effectiveRowGroup,
+      clearedRows: this.clearedRows(),
       rng: this.rngFn,
       targets: options.targets,
     });
@@ -594,6 +905,57 @@ export class JaStore {
     }
 
     return session;
+  }
+
+  /**
+   * Starts the contextually recommended next round from a completed summary
+   * (retry missed row, advance to next uncleared row, enter newly unlocked random mode,
+   * or continue random 5-sound practice).
+   */
+  startNextRecommendedRound(
+    options: { readonly navigate?: boolean; readonly autoPlay?: boolean } = {},
+  ): JaQuizSessionState {
+    const session = this.quizSession();
+    const summary = session?.phase === "complete" ? session.summary : null;
+    if (summary) {
+      if (summary.mode === "row") {
+        if (!summary.perfectRound && summary.rowGroup !== null) {
+          return this.startQuizRound({
+            mode: "row",
+            rowGroup: summary.rowGroup,
+            navigate: options.navigate,
+            autoPlay: options.autoPlay,
+          });
+        }
+        if (summary.allRowsClearedAfter) {
+          return this.startQuizRound({
+            mode: "random",
+            navigate: options.navigate,
+            autoPlay: options.autoPlay,
+          });
+        }
+        if (summary.nextRowGroup !== null) {
+          return this.startQuizRound({
+            mode: "row",
+            rowGroup: summary.nextRowGroup,
+            navigate: options.navigate,
+            autoPlay: options.autoPlay,
+          });
+        }
+      }
+      if (summary.mode === "random" && this.allRowsCleared()) {
+        return this.startQuizRound({
+          mode: "random",
+          navigate: options.navigate,
+          autoPlay: options.autoPlay,
+        });
+      }
+    }
+
+    return this.startQuizRound({
+      navigate: options.navigate,
+      autoPlay: options.autoPlay,
+    });
   }
 
   ensureDesktopQuizReady(): void {
@@ -722,14 +1084,36 @@ export class JaStore {
         return;
       }
 
+      const clearedBefore = this.clearedRows();
       const completedSession = advanceQuizSession(
         latestSession,
         this.kanaStateById(),
+        { clearedRowsBefore: clearedBefore },
       );
+
+      const summary = completedSession.summary;
+      const shouldPersistRowProgress = Boolean(
+        summary && summary.rowNewlyCleared && summary.rowGroup !== null,
+      );
+
       this.hintUsedForCurrentQuestion = this.hintMode();
-      this.quizSession.set(completedSession);
+      batch(() => {
+        if (shouldPersistRowProgress && summary && summary.rowGroup !== null) {
+          const nextPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
+          nextPersisted.add(summary.rowGroup);
+          this.persistedClearedRows.set(nextPersisted);
+          if (summary.allRowsClearedAfter) {
+            this.preferredQuizMode.set("random");
+          }
+        }
+        this.quizSession.set(completedSession);
+        this.mobileView.set("complete");
+      });
       this.stopAudio();
-      this.mobileView.set("complete");
+
+      if (shouldPersistRowProgress) {
+        await this.persistRowProgressQueued();
+      }
       return;
     }
 

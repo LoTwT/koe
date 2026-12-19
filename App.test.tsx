@@ -210,11 +210,15 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and JA/EN slots 
     },
   });
 
-  // PR-5 JA slot is now wired: 5x10 chart, positive lit count, and 5-sound quick quiz CTA render live.
+  // PR-5 JA slot is now wired: 5x10 chart, positive lit count, row progression, and 5-sound quick quiz CTA render live.
   expect(app.shows("id:ja-kana-grid")).toBe(true);
   expect(app.shows("id:ja-start-quiz-btn")).toBe(true);
+  expect(app.shows("id:ja-row-progress-card")).toBe(true);
+  expect(app.shows("id:ja-mode-random")).toBe(false);
   const jaText = app.texts().join(" ");
   expect(jaText).toContain("46 平假名清音图鉴");
+  expect(jaText).toContain("あ行 · 0/10 行已通关");
+  expect(jaText).toContain("每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习");
   expect(jaText).toContain("开始 1 分钟 5 音快刷");
   expect(jaText).not.toContain("待接入");
 

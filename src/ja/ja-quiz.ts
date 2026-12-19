@@ -2,6 +2,7 @@ import { createInitialJaKanaState } from "../core/ja-leitner.ts";
 import type { JaKanaState } from "../core/sync-types.ts";
 import {
   JA_BEGINNER_WORDS,
+  JA_KANA_GROUPS,
   JA_SEION_KANA,
   getUnlockedWords,
   type JaBeginnerWord,
@@ -11,6 +12,9 @@ import {
 
 export const JA_QUIZ_ROUND_SIZE = 5 as const;
 export const JA_QUIZ_OPTION_COUNT = 4 as const;
+export const JA_TOTAL_ROW_COUNT = JA_KANA_GROUPS.length;
+
+export type JaQuizMode = "row" | "random";
 
 export const JA_GROUP_LABELS: Readonly<Record<JaKanaGroup, string>> = {
   a: "あ行",
@@ -24,6 +28,18 @@ export const JA_GROUP_LABELS: Readonly<Record<JaKanaGroup, string>> = {
   ra: "ら行",
   wa: "わ行",
 };
+
+const JA_KANA_BY_GROUP_MAP: ReadonlyMap<JaKanaGroup, readonly JaKanaEntry[]> =
+  (() => {
+    const grouped = new Map<JaKanaGroup, JaKanaEntry[]>();
+    for (const group of JA_KANA_GROUPS) {
+      grouped.set(group, []);
+    }
+    for (const entry of JA_SEION_KANA) {
+      grouped.get(entry.group)?.push(entry);
+    }
+    return grouped;
+  })();
 
 export interface JaQuizQuestion {
   readonly id: string;
@@ -42,7 +58,15 @@ export interface JaQuizAnswerRecord {
 }
 
 export interface JaQuizRoundSummary {
+  readonly mode: JaQuizMode;
+  readonly rowGroup: JaKanaGroup | null;
   readonly answeredCount: number;
+  readonly wrongCountInRound: number;
+  readonly missedKanaCount: number;
+  readonly perfectRound: boolean;
+  readonly rowNewlyCleared: boolean;
+  readonly nextRowGroup: JaKanaGroup | null;
+  readonly allRowsClearedAfter: boolean;
   readonly targets: readonly JaKanaEntry[];
   readonly newlyLitKana: readonly JaKanaEntry[];
   readonly newlyUnlockedWords: readonly JaBeginnerWord[];
@@ -52,6 +76,8 @@ export interface JaQuizRoundSummary {
 
 export interface JaQuizSessionState {
   readonly roundId: number;
+  readonly mode: JaQuizMode;
+  readonly rowGroup: JaKanaGroup | null;
   readonly phase: "question" | "complete";
   readonly targets: readonly JaKanaEntry[];
   readonly focusGroupLabel: string;
@@ -60,6 +86,7 @@ export interface JaQuizSessionState {
   readonly currentAnswer: JaQuizAnswerRecord | null;
   readonly retriedEntityIds: readonly string[];
   readonly answeredCount: number;
+  readonly wrongCountInRound: number;
   readonly litIdsBefore: readonly string[];
   readonly unlockedWordIdsBefore: readonly string[];
   readonly summary: JaQuizRoundSummary | null;
@@ -67,9 +94,20 @@ export interface JaQuizSessionState {
 
 export interface CreateQuizRoundOptions {
   readonly roundId?: number;
+  readonly mode?: JaQuizMode;
+  readonly rowGroup?: JaKanaGroup | null;
+  readonly clearedRows?:
+    | ReadonlySet<JaKanaGroup>
+    | readonly JaKanaGroup[];
   readonly count?: number;
   readonly rng?: () => number;
   readonly targets?: readonly JaKanaEntry[];
+}
+
+export interface AdvanceQuizSessionOptions {
+  readonly clearedRowsBefore?:
+    | ReadonlySet<JaKanaGroup>
+    | readonly JaKanaGroup[];
 }
 
 export interface SubmitQuizAnswerResult {
@@ -92,6 +130,244 @@ function statusTier(status: JaKanaState["status"]): number {
     return 1;
   }
   return 2;
+}
+
+function clampUnitRandom(raw: number): number {
+  return Number.isFinite(raw) ? Math.min(0.999999999, Math.max(0, raw)) : 0;
+}
+
+function shuffleWithRng<T>(items: readonly T[], rng: () => number): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(clampUnitRandom(rng()) * (i + 1));
+    const tmp = result[i];
+    result[i] = result[j];
+    result[j] = tmp;
+  }
+  return result;
+}
+
+/**
+ * Type guard verifying a string is one of the 10 canonical gojuon row groups.
+ */
+export function isJaKanaGroup(value: unknown): value is JaKanaGroup {
+  return (
+    typeof value === "string" &&
+    (JA_KANA_GROUPS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Returns all seion kana belonging to the specified row in canonical column order
+ * (3 entries for `ya` and `wa`, 5 entries for all other rows).
+ */
+export function getKanaEntriesForGroup(group: JaKanaGroup): JaKanaEntry[] {
+  return [...(JA_KANA_BY_GROUP_MAP.get(group) ?? [])];
+}
+
+/**
+ * Returns true if every kana in the given row has reached `"lit"` status.
+ */
+export function isGroupAllLit(
+  group: JaKanaGroup,
+  stateById: ReadonlyMap<string, JaKanaState>,
+): boolean {
+  const entries = JA_KANA_BY_GROUP_MAP.get(group);
+  if (!entries || entries.length === 0) {
+    return false;
+  }
+  for (const entry of entries) {
+    if (stateById.get(entry.id)?.status !== "lit") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Derives the set of rows whose constituent kana are all `"lit"` in `stateById`.
+ */
+export function deriveClearedRowsFromState(
+  stateById: ReadonlyMap<string, JaKanaState>,
+): Set<JaKanaGroup> {
+  const cleared = new Set<JaKanaGroup>();
+  for (const group of JA_KANA_GROUPS) {
+    if (isGroupAllLit(group, stateById)) {
+      cleared.add(group);
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Derives cleared rows from a list/set of lit entity IDs.
+ */
+export function deriveClearedRowsFromLitIds(
+  litIds: Iterable<string>,
+): Set<JaKanaGroup> {
+  const litSet = new Set(litIds);
+  const cleared = new Set<JaKanaGroup>();
+  for (const group of JA_KANA_GROUPS) {
+    const entries = JA_KANA_BY_GROUP_MAP.get(group) ?? [];
+    if (entries.length > 0 && entries.every((entry) => litSet.has(entry.id))) {
+      cleared.add(group);
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Normalizes any iterable of cleared row groups into a canonical Set.
+ */
+export function normalizeClearedRows(
+  rows?: ReadonlySet<JaKanaGroup> | readonly JaKanaGroup[] | null,
+): Set<JaKanaGroup> {
+  const result = new Set<JaKanaGroup>();
+  if (!rows) {
+    return result;
+  }
+  for (const group of rows) {
+    if (isJaKanaGroup(group)) {
+      result.add(group);
+    }
+  }
+  return result;
+}
+
+/**
+ * Returns true when all 10 gojuon rows have been cleared.
+ */
+export function isAllRowsCleared(
+  clearedRows: ReadonlySet<JaKanaGroup>,
+): boolean {
+  for (const group of JA_KANA_GROUPS) {
+    if (!clearedRows.has(group)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns the first uncleared row in canonical gojuon order (`a` -> `wa`),
+ * or `null` once all 10 rows are cleared.
+ */
+export function getFirstUnclearedRow(
+  clearedRows: ReadonlySet<JaKanaGroup>,
+): JaKanaGroup | null {
+  for (const group of JA_KANA_GROUPS) {
+    if (!clearedRows.has(group)) {
+      return group;
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects all kana in `rowGroup` (5 or 3 entries) shuffled by `rng`.
+ */
+export function selectRowQuizTargets(
+  rowGroup: JaKanaGroup,
+  rng: () => number = Math.random,
+): JaKanaEntry[] {
+  return shuffleWithRng(getKanaEntriesForGroup(rowGroup), rng);
+}
+
+/**
+ * Randomly selects `count` unique kana across all 46 seion for unlocked random drill.
+ * Lightly prioritizes lower-box and less-recently-reviewed kana while guaranteeing
+ * multi-row diversity so a round never collapses into a single row.
+ */
+export function selectRandomQuizTargets(
+  stateById: ReadonlyMap<string, JaKanaState>,
+  count: number = JA_QUIZ_ROUND_SIZE,
+  rng: () => number = Math.random,
+): JaKanaEntry[] {
+  const safeCount = Math.max(1, Math.min(count, JA_SEION_KANA.length));
+
+  // Rank kana by recency (oldest / never reviewed first) to compute a gentle weight.
+  const recencyOrder = JA_SEION_KANA.map((entry, manifestIndex) => ({
+    id: entry.id,
+    manifestIndex,
+    lastReviewedAt: getKanaState(stateById, entry.id).last_reviewed_at ?? -1,
+  })).sort((a, b) => {
+    if (a.lastReviewedAt !== b.lastReviewedAt) {
+      return a.lastReviewedAt - b.lastReviewedAt;
+    }
+    return a.manifestIndex - b.manifestIndex;
+  });
+
+  const recencyRankById = new Map<string, number>();
+  recencyOrder.forEach((item, rank) => {
+    recencyRankById.set(item.id, rank);
+  });
+
+  const maxRank = Math.max(1, JA_SEION_KANA.length - 1);
+  const remaining = JA_SEION_KANA.map((entry) => {
+    const state = getKanaState(stateById, entry.id);
+    const rank = recencyRankById.get(entry.id) ?? maxRank;
+    const recencyWeight = 1 + (1 - rank / maxRank) * 0.8;
+    const boxWeight = 1 + Math.max(0, 4 - state.box) * 0.35;
+    return {
+      entry,
+      baseWeight: recencyWeight * boxWeight,
+    };
+  });
+
+  const minDistinctGroups = Math.min(
+    safeCount,
+    JA_KANA_GROUPS.length,
+    safeCount >= 3 ? 3 : safeCount,
+  );
+  const selected: JaKanaEntry[] = [];
+  const selectedGroups = new Set<JaKanaGroup>();
+
+  while (selected.length < safeCount && remaining.length > 0) {
+    const picksLeft = safeCount - selected.length;
+    const groupsNeeded = minDistinctGroups - selectedGroups.size;
+    const mustPickNewGroup = groupsNeeded >= picksLeft;
+
+    let candidateIndices: number[] = [];
+    if (mustPickNewGroup) {
+      for (let i = 0; i < remaining.length; i += 1) {
+        if (!selectedGroups.has(remaining[i].entry.group)) {
+          candidateIndices.push(i);
+        }
+      }
+    }
+    if (candidateIndices.length === 0) {
+      candidateIndices = remaining.map((_, idx) => idx);
+    }
+
+    let totalWeight = 0;
+    const weights: number[] = [];
+    for (const idx of candidateIndices) {
+      const candidate = remaining[idx];
+      const diversityFactor = selectedGroups.has(candidate.entry.group)
+        ? 0.25
+        : 1;
+      const w = candidate.baseWeight * diversityFactor;
+      weights.push(w);
+      totalWeight += w;
+    }
+
+    let threshold = clampUnitRandom(rng()) * totalWeight;
+    let chosenSlot = candidateIndices.length - 1;
+    for (let i = 0; i < weights.length; i += 1) {
+      threshold -= weights[i];
+      if (threshold < 0) {
+        chosenSlot = i;
+        break;
+      }
+    }
+
+    const chosenRemainingIdx = candidateIndices[chosenSlot];
+    const [picked] = remaining.splice(chosenRemainingIdx, 1);
+    selected.push(picked.entry);
+    selectedGroups.add(picked.entry.group);
+  }
+
+  return selected;
 }
 
 /**
@@ -171,21 +447,6 @@ export function describeFocusGroup(targets: readonly JaKanaEntry[]): string {
   return JA_GROUP_LABELS[bestGroup];
 }
 
-function shuffleWithRng<T>(items: readonly T[], rng: () => number): T[] {
-  const result = [...items];
-  for (let i = result.length - 1; i > 0; i -= 1) {
-    const raw = rng();
-    const clamped = Number.isFinite(raw)
-      ? Math.min(0.999999999, Math.max(0, raw))
-      : 0;
-    const j = Math.floor(clamped * (i + 1));
-    const tmp = result[i];
-    result[i] = result[j];
-    result[j] = tmp;
-  }
-  return result;
-}
-
 /**
  * Builds 4 unique hiragana options containing `target`.
  * Draws from nearby rows/columns first for realistic discrimination while ensuring coverage.
@@ -253,7 +514,8 @@ export function collectLitKanaIds(
 }
 
 /**
- * Creates a fresh 5-sound quick drill session snapshotting pre-round mastery.
+ * Creates a fresh row-drill or unlocked random 5-sound quick drill session
+ * snapshotting pre-round mastery.
  */
 export function createQuizRound(
   stateById: ReadonlyMap<string, JaKanaState>,
@@ -261,10 +523,40 @@ export function createQuizRound(
 ): JaQuizSessionState {
   const roundId = options.roundId ?? 1;
   const rng = options.rng ?? Math.random;
-  const targets =
-    options.targets && options.targets.length > 0
-      ? [...options.targets]
-      : selectQuizTargets(stateById, options.count ?? JA_QUIZ_ROUND_SIZE);
+  const mode: JaQuizMode = options.mode ?? "row";
+
+  let rowGroup: JaKanaGroup | null = null;
+  let targets: JaKanaEntry[];
+
+  if (options.targets && options.targets.length > 0) {
+    targets = [...options.targets];
+    rowGroup =
+      mode === "row"
+        ? (options.rowGroup ?? options.targets[0].group)
+        : null;
+  } else if (mode === "random") {
+    rowGroup = null;
+    targets = selectRandomQuizTargets(
+      stateById,
+      options.count ?? JA_QUIZ_ROUND_SIZE,
+      rng,
+    );
+  } else {
+    const clearedSet =
+      options.clearedRows !== undefined
+        ? normalizeClearedRows(options.clearedRows)
+        : deriveClearedRowsFromState(stateById);
+    rowGroup =
+      options.rowGroup ?? getFirstUnclearedRow(clearedSet) ?? JA_KANA_GROUPS[0];
+    targets = selectRowQuizTargets(rowGroup, rng);
+  }
+
+  const focusGroupLabel =
+    mode === "random"
+      ? "全表随机"
+      : rowGroup !== null
+        ? JA_GROUP_LABELS[rowGroup]
+        : describeFocusGroup(targets);
 
   const questions: JaQuizQuestion[] = targets.map((target, index) => ({
     id: `r${roundId}-q${index}-${target.romaji}`,
@@ -280,14 +572,17 @@ export function createQuizRound(
 
   return {
     roundId,
+    mode,
+    rowGroup,
     phase: "question",
     targets,
-    focusGroupLabel: describeFocusGroup(targets),
+    focusGroupLabel,
     questions,
     currentIndex: 0,
     currentAnswer: null,
     retriedEntityIds: [],
     answeredCount: 0,
+    wrongCountInRound: 0,
     litIdsBefore,
     unlockedWordIdsBefore,
     summary: null,
@@ -358,6 +653,9 @@ export function submitQuizAnswer(
       currentAnswer: outcome,
       retriedEntityIds: nextRetried,
       answeredCount: session.answeredCount + 1,
+      wrongCountInRound: correct
+        ? session.wrongCountInRound
+        : session.wrongCountInRound + 1,
     },
     outcome,
   };
@@ -369,6 +667,7 @@ export function submitQuizAnswer(
 export function advanceQuizSession(
   session: JaQuizSessionState,
   currentStateById: ReadonlyMap<string, JaKanaState>,
+  options: AdvanceQuizSessionOptions = {},
 ): JaQuizSessionState {
   if (session.phase !== "question" || session.currentAnswer === null) {
     return session;
@@ -397,12 +696,52 @@ export function advanceQuizSession(
     (word) => !unlockedBeforeSet.has(word.id),
   );
 
+  const clearedBefore =
+    options.clearedRowsBefore !== undefined
+      ? normalizeClearedRows(options.clearedRowsBefore)
+      : deriveClearedRowsFromLitIds(session.litIdsBefore);
+
+  const perfectRound = session.wrongCountInRound === 0;
+  const coversFullRow =
+    session.rowGroup !== null &&
+    getKanaEntriesForGroup(session.rowGroup).every((entry) =>
+      session.targets.some((target) => target.id === entry.id),
+    );
+
+  const clearedAfter = new Set<JaKanaGroup>(clearedBefore);
+  if (
+    session.mode === "row" &&
+    session.rowGroup !== null &&
+    perfectRound &&
+    coversFullRow
+  ) {
+    clearedAfter.add(session.rowGroup);
+  }
+
+  const rowNewlyCleared =
+    session.mode === "row" &&
+    session.rowGroup !== null &&
+    !clearedBefore.has(session.rowGroup) &&
+    clearedAfter.has(session.rowGroup);
+  const allRowsClearedAfter = isAllRowsCleared(clearedAfter);
+  const nextRowGroup = allRowsClearedAfter
+    ? null
+    : getFirstUnclearedRow(clearedAfter);
+
   return {
     ...session,
     phase: "complete",
     currentAnswer: null,
     summary: {
+      mode: session.mode,
+      rowGroup: session.rowGroup,
       answeredCount: session.answeredCount,
+      wrongCountInRound: session.wrongCountInRound,
+      missedKanaCount: session.retriedEntityIds.length,
+      perfectRound,
+      rowNewlyCleared,
+      nextRowGroup,
+      allRowsClearedAfter,
       targets: session.targets,
       newlyLitKana,
       newlyUnlockedWords,

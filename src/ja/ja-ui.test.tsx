@@ -18,14 +18,20 @@ import { createSyncClient } from "../sync/index.ts";
 import {
   JA_KANA_BY_ID,
   JA_KANA_EMPTY_SLOTS,
+  JA_KANA_GROUPS,
   JA_SEION_KANA,
+  type JaKanaGroup,
 } from "./kana-manifest.ts";
 import {
   advanceQuizSession,
   createQuizRound,
+  selectRandomQuizTargets,
   submitQuizAnswer,
 } from "./ja-quiz.ts";
-import { createJaStore } from "./ja-store.ts";
+import {
+  JA_ROW_PROGRESS_STORAGE_KEY,
+  createJaStore,
+} from "./ja-store.ts";
 import { JaSidebarExtra, JaWorkspace } from "./JaWorkspace.tsx";
 import type { ChannelSlotContext } from "../shell/ChannelWorkspaces.tsx";
 import { resolveTheme } from "../theme/index.ts";
@@ -337,9 +343,9 @@ test("Mobile JA-2 & JA-3 + R7: 5-sound quiz full loop with Q5 Amber wrong feedba
   expect(app.shows("id:ja-quiz-view")).toBe(true);
   expect(app.texts()).toContain("第 1 / 5 题");
 
-  // Q1 (target: あ): intentionally select WRONG option -> Q5 Scheme A Amber feedback + requeue 1x
+  // Q1 (target in あ行): intentionally select WRONG option -> Q5 Scheme A Amber feedback + requeue 1x
   const q1 = expectedRound.questions[0];
-  expect(q1.target.id).toBe("ja:kana:a");
+  expect(q1.target.group).toBe("a");
   const wrongIdxQ1 = q1.options.findIndex((o) => o.id !== q1.target.id);
   const rightIdxQ1 = q1.options.findIndex((o) => o.id === q1.target.id);
 
@@ -363,53 +369,49 @@ test("Mobile JA-2 & JA-3 + R7: 5-sound quiz full loop with Q5 Amber wrong feedba
   expectedRound = advanceQuizSession(expectedRound, mirroredState);
   await app.press("id:ja-quiz-next-btn");
 
-  // Q2 (target: い): answer CORRECT -> transitions box 2 -> box 3 (lit!)
-  const q2 = expectedRound.questions[1];
-  expect(q2.target.id).toBe("ja:kana:i");
-  const rightIdxQ2 = q2.options.findIndex((o) => o.id === q2.target.id);
-  await app.press(`id:ja-quiz-option-${rightIdxQ2}`);
-  await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
-  expectedRound = submitQuizAnswer(expectedRound, rightIdxQ2, false, rng).session;
-  expectedRound = advanceQuizSession(expectedRound, mirroredState);
-  await app.press("id:ja-quiz-next-btn");
-
-  // Q3 (target: う): turn ON Silent / Hint toggle -> verify hint box & hint_used: true
-  const openCountBeforeMute = app.audio().filter((c) => c.command === "open").length;
-  await app.press("id:ja-quiz-hint-toggle");
-  expect(app.shows("id:ja-quiz-hint-box")).toBe(true);
-  expect(app.texts().join(" ")).toContain("读音提示：u");
-  await app.press("id:ja-quiz-replay-btn");
-  expect(app.audio().filter((c) => c.command === "open").length).toBe(
-    openCountBeforeMute,
+  // Q2..Q5: turn ON Silent / Hint toggle on a non-seeded kana so hint_used: true is verified
+  // while the non-missed box-2 seeded kana answers cleanly without hint and lights up (box 2 -> 3).
+  const seededIds = new Set(seededSnapshots.map((snap) => snap.entity_id));
+  const hintStep = expectedRound.questions.findIndex(
+    (q, idx) => idx >= 1 && idx <= 4 && !seededIds.has(q.target.id),
   );
+  expect(hintStep).toBeGreaterThanOrEqual(1);
 
-  const q3 = expectedRound.questions[2];
-  const rightIdxQ3 = q3.options.findIndex((o) => o.id === q3.target.id);
-  await app.press(`id:ja-quiz-option-${rightIdxQ3}`);
-  await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
-  expectedRound = submitQuizAnswer(expectedRound, rightIdxQ3, true, rng).session;
-  expectedRound = advanceQuizSession(expectedRound, mirroredState);
-  await app.press("id:ja-quiz-hint-toggle");
-  await app.press("id:ja-quiz-next-btn");
-
-  // Q4 & Q5: answer correctly
-  for (let step = 3; step <= 4; step += 1) {
+  for (let step = 1; step <= 4; step += 1) {
     const q = expectedRound.questions[step];
+    expect(q.target.group).toBe("a");
+    const useHint = step === hintStep;
+    if (useHint) {
+      const openCountBeforeMute = app
+        .audio()
+        .filter((c) => c.command === "open").length;
+      await app.press("id:ja-quiz-hint-toggle");
+      expect(app.shows("id:ja-quiz-hint-box")).toBe(true);
+      expect(app.texts().join(" ")).toContain(`读音提示：${q.target.romaji}`);
+      await app.press("id:ja-quiz-replay-btn");
+      expect(app.audio().filter((c) => c.command === "open").length).toBe(
+        openCountBeforeMute,
+      );
+    }
+
     const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
     await app.press(`id:ja-quiz-option-${rightIdx}`);
     await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
-    expectedRound = submitQuizAnswer(expectedRound, rightIdx, false, rng).session;
+    expectedRound = submitQuizAnswer(expectedRound, rightIdx, useHint, rng).session;
     expectedRound = advanceQuizSession(expectedRound, mirroredState);
+    if (useHint) {
+      await app.press("id:ja-quiz-hint-toggle");
+    }
     await app.press("id:ja-quiz-next-btn");
   }
 
-  // Q6 (requeued retry of あ!): miss again -> verify max-1 retry cap AND R7 pill says '轻提示 · 已复现' (NOT '稍后复现')
+  // Q6 (requeued retry of q1.target!): miss again -> verify max-1 retry cap AND R7 pill says '轻提示 · 已复现' (NOT '稍后复现')
   expect(app.shows("id:ja-quiz-retry-badge")).toBe(true);
   expect(app.texts()).toContain("第 6 / 6 题");
 
   const q6 = expectedRound.questions[5];
   expect(q6.isRetry).toBe(true);
-  expect(q6.target.id).toBe("ja:kana:a");
+  expect(q6.target.id).toBe(q1.target.id);
   const wrongIdxQ6 = q6.options.findIndex((o) => o.id !== q6.target.id);
   await app.press(`id:ja-quiz-option-${wrongIdxQ6}`);
   await app.waitUntil(() => app.shows("id:ja-quiz-next-btn"));
@@ -429,11 +431,18 @@ test("Mobile JA-2 & JA-3 + R7: 5-sound quiz full loop with Q5 Amber wrong feedba
   expect(outbox.every((ev) => ev.kind === "ja_kana_quiz")).toBe(true);
   expect(outbox[0].kind === "ja_kana_quiz" && outbox[0].payload.correct).toBe(false);
   expect(outbox[0].kind === "ja_kana_quiz" && outbox[0].payload.hint_used).toBe(false);
-  expect(outbox[2].kind === "ja_kana_quiz" && outbox[2].payload.hint_used).toBe(true);
+  expect(
+    outbox[hintStep].kind === "ja_kana_quiz" && outbox[hintStep].payload.hint_used,
+  ).toBe(true);
 
+  const expectedNewlyLit = seededSnapshots.filter(
+    (snap) => snap.entity_id !== q1.target.id,
+  ).length;
   const completeText = app.texts().join(" ");
   expect(completeText).toContain("本局练习 6 题");
-  expect(completeText).toContain("又点亮 1 个平假名");
+  expect(completeText).toContain(`又点亮 ${expectedNewlyLit} 个平假名`);
+  expect(completeText).toContain("本局有 1 音待巩固，全对刷完一次即可进入下一行");
+  expect(completeText).toContain("再刷 あ行");
   expect(app.shows("id:ja-complete-again-btn")).toBe(true);
   expect(app.shows("id:ja-complete-home-btn")).toBe(true);
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
@@ -549,13 +558,12 @@ test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-
   expect(app.shows("id:settings-drawer")).toBe(false);
 
   const q1 = expectedRound.questions[0];
-  expect(q1.target.id).toBe("ja:kana:u");
+  expect(q1.target.group).toBe("a");
   const rightKeyQ1 = String(
     q1.options.findIndex((o) => o.id === q1.target.id) + 1,
   );
   await app.keyboard.press(rightKeyQ1);
   await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
-  await app.waitUntil(() => app.texts().includes("3 / 46"));
   await app.waitUntil(() => readPersistedOutbox(app.storage()).length === 1);
   expectedRound = submitQuizAnswer(
     expectedRound,
@@ -565,23 +573,27 @@ test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-
   ).session;
   expectedRound = advanceQuizSession(expectedRound, mirroredState);
 
-  // Enter advances to Q2 ('え', mapped to sample-a.m4a)
+  // Enter advances to Q2
   await app.keyboard.press("enter");
   await app.waitUntil(() => !app.shows("id:ja-quiz-feedback"));
   expect(app.texts()).toContain("第 2 / 5 题");
 
-  // Space replays current prompt audio via VoicePlayer
-  const openCountBeforeSpace = app.audio().filter((c) => c.command === "open").length;
-  await app.keyboard.press("space");
-  await app.waitUntil(
-    () =>
-      app.audio().filter((c) => c.command === "open").length >
-      openCountBeforeSpace,
-  );
-
-  // Complete Q2..Q5 via keyboard -> in-place JA-3 beside the 5x10 chart
+  // Complete Q2..Q5 via keyboard (and press Space on an asset-backed question to verify replay)
+  let verifiedSpaceReplay = false;
   for (let step = 1; step < 5; step += 1) {
     const q = expectedRound.questions[step];
+    if (!verifiedSpaceReplay && q.target.id !== "ja:kana:u") {
+      const openCountBeforeSpace = app
+        .audio()
+        .filter((c) => c.command === "open").length;
+      await app.keyboard.press("space");
+      await app.waitUntil(
+        () =>
+          app.audio().filter((c) => c.command === "open").length >
+          openCountBeforeSpace,
+      );
+      verifiedSpaceReplay = true;
+    }
     const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
     await app.keyboard.press(String(rightIdx + 1));
     await app.waitUntil(() => app.shows("id:ja-quiz-feedback"));
@@ -589,13 +601,18 @@ test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-
     expectedRound = advanceQuizSession(expectedRound, mirroredState);
     await app.keyboard.press("enter");
   }
+  expect(verifiedSpaceReplay).toBe(true);
   await app.waitUntil(() => app.shows("id:ja-complete-view"));
+  await app.waitUntil(() => app.texts().includes("3 / 46"));
   expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.texts().join(" ")).toContain("あ行 全对通关");
+  expect(app.texts().join(" ")).toContain("进入 か行");
 
-  // Pressing Enter on JA-3 starts a fresh round
+  // Pressing Enter on JA-3 advances to the next row (か行)
   await app.keyboard.press("enter");
   await app.waitUntil(() => app.shows("id:ja-quiz-view"));
   expect(app.texts()).toContain("第 1 / 5 题");
+  expect(app.texts().join(" ")).toContain("か行 · 1/10 行已通关");
 
   // Sidebar quick-start button also starts a fresh round cleanly in-place
   await app.press("id:ja-sidebar-quick-quiz-btn");
@@ -1415,5 +1432,407 @@ test("PR-5 F1 regression: desktop JaWorkspace + JaSidebarExtra simultaneous moun
 
   unmount();
   store.dispose();
+  vp.dispose();
+});
+
+test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then advances to ka-row", async () => {
+  const emptyState = new Map<string, JaKanaState>();
+  const rng = makeHarnessRng();
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  await app.waitUntil(() => app.shows("id:ja-start-quiz-btn"));
+  expect(app.shows("id:ja-mode-random")).toBe(false);
+  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+
+  // Round 1: あ行 with 1 miss -> must NOT clear あ行
+  let round1 = createQuizRound(emptyState, {
+    roundId: 1,
+    mode: "row",
+    rowGroup: "a",
+    rng,
+  });
+  await app.press("id:ja-start-quiz-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+
+  // Miss Q1 -> requeued as Q6
+  const wrongQ1 = round1.questions[0].options.findIndex(
+    (o) => o.id !== round1.questions[0].target.id,
+  );
+  await app.press(`id:ja-quiz-option-${wrongQ1}`);
+  await app.waitFor("id:ja-quiz-next-btn");
+  round1 = submitQuizAnswer(round1, wrongQ1, false, rng).session;
+  round1 = advanceQuizSession(round1, emptyState);
+  await app.press("id:ja-quiz-next-btn");
+
+  // Answer Q2..Q6 (including retry) correctly -> still NOT perfect because wrongCountInRound === 1
+  for (let i = 1; i < round1.questions.length; i += 1) {
+    const q = round1.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await app.press(`id:ja-quiz-option-${rightIdx}`);
+    await app.waitFor("id:ja-quiz-next-btn");
+    round1 = submitQuizAnswer(round1, rightIdx, false, rng).session;
+    round1 = advanceQuizSession(round1, emptyState);
+    await app.press("id:ja-quiz-next-btn");
+  }
+
+  await app.waitFor("id:ja-complete-view");
+  const r1Complete = app.texts().join(" ");
+  expect(r1Complete).toContain("本局有 1 音待巩固，全对刷完一次即可进入下一行");
+  expect(r1Complete).toContain("再刷 あ行");
+  expect(r1Complete).not.toContain("あ行 全对通关");
+  expect(app.storage()[JA_ROW_PROGRESS_STORAGE_KEY]).toBeUndefined();
+
+  // Round 2: pressing 再刷 あ行 stays on あ行; answering all 5 right clears あ行!
+  let round2 = createQuizRound(emptyState, {
+    roundId: 2,
+    mode: "row",
+    rowGroup: "a",
+    rng,
+  });
+  await app.press("id:ja-complete-again-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+
+  for (let i = 0; i < 5; i += 1) {
+    const q = round2.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await app.press(`id:ja-quiz-option-${rightIdx}`);
+    await app.waitFor("id:ja-quiz-next-btn");
+    round2 = submitQuizAnswer(round2, rightIdx, false, rng).session;
+    round2 = advanceQuizSession(round2, emptyState);
+    await app.press("id:ja-quiz-next-btn");
+  }
+
+  await app.waitFor("id:ja-complete-view");
+  const r2Complete = app.texts().join(" ");
+  expect(r2Complete).toContain("あ行 全对通关");
+  expect(r2Complete).toContain("进入 か行");
+  for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
+    expect(r2Complete).not.toContain(forbidden);
+  }
+
+  await app.waitUntil(
+    () => app.storage()[JA_ROW_PROGRESS_STORAGE_KEY] !== undefined,
+  );
+  expect(
+    JSON.parse(app.storage()[JA_ROW_PROGRESS_STORAGE_KEY]).clearedRows,
+  ).toEqual(["a"]);
+
+  // Round 3: pressing 进入 か行 advances cleanly to か行
+  await app.press("id:ja-complete-again-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts().join(" ")).toContain("か行 · 1/10 行已通关");
+  expect(app.texts()).toContain("第 1 / 5 题");
+});
+
+test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> free random/row switching & multi-row draw", async () => {
+  const emptyState = new Map<string, JaKanaState>();
+
+  // 1. Pure checks: ya & wa produce strictly 3 questions; selectRandomQuizTargets spans multiple rows even on degenerate RNG
+  const yaRound = createQuizRound(emptyState, {
+    mode: "row",
+    rowGroup: "ya",
+    rng: makeHarnessRng(),
+  });
+  expect(yaRound.questions.length).toBe(3);
+  expect(new Set(yaRound.targets.map((t) => t.kana))).toEqual(
+    new Set(["や", "ゆ", "よ"]),
+  );
+
+  const waRound = createQuizRound(emptyState, {
+    mode: "row",
+    rowGroup: "wa",
+    rng: makeHarnessRng(),
+  });
+  expect(waRound.questions.length).toBe(3);
+  expect(new Set(waRound.targets.map((t) => t.kana))).toEqual(
+    new Set(["わ", "ん", "を"]),
+  );
+
+  const randomFromZero = selectRandomQuizTargets(emptyState, 5, () => 0);
+  expect(randomFromZero.length).toBe(5);
+  expect(new Set(randomFromZero.map((k) => k.id)).size).toBe(5);
+  expect(new Set(randomFromZero.map((k) => k.group)).size).toBeGreaterThanOrEqual(
+    3,
+  );
+
+  const randomFromRng = selectRandomQuizTargets(
+    emptyState,
+    5,
+    makeHarnessRng(),
+  );
+  expect(randomFromRng.length).toBe(5);
+  expect(new Set(randomFromRng.map((k) => k.id)).size).toBe(5);
+  expect(new Set(randomFromRng.map((k) => k.group)).size).toBeGreaterThanOrEqual(
+    3,
+  );
+
+  // 2. Store lock check before all 10 rows cleared: random requests safely fall back to "row"
+  const lockBackend = createMemoryBackend();
+  const lockStorage = createKoeStorage({ backend: lockBackend });
+  const lockSync = createSyncClient({ storage: lockStorage });
+  const lockVp = createVoicePlayer();
+  const lockStore = createJaStore({
+    storage: lockStorage,
+    syncClient: lockSync,
+    voicePlayer: lockVp,
+    rng: makeHarnessRng(),
+  });
+  await lockStore.hydrate();
+  expect(lockStore.allRowsCleared()).toBe(false);
+  expect(lockStore.setQuizMode("random")).toBe(false);
+  expect(lockStore.quizMode()).toBe("row");
+  const fallbackRound = lockStore.startQuizRound({
+    mode: "random",
+    autoPlay: false,
+  });
+  expect(fallbackRound.mode).toBe("row");
+  expect(fallbackRound.rowGroup).toBe("a");
+  lockStore.dispose();
+  lockVp.dispose();
+
+  // 3. UI E2E: pre-seed 9/10 rows cleared (a..ra), clear final 3-sound わ行 -> unlocks random mode -> switch random <-> row
+  const firstNineRows: readonly JaKanaGroup[] = JA_KANA_GROUPS.slice(0, 9);
+  const seededStorage: Record<string, string> = {
+    [JA_ROW_PROGRESS_STORAGE_KEY]: JSON.stringify({
+      schemaVersion: 1,
+      clearedRows: firstNineRows,
+      preferredMode: "row",
+    }),
+  };
+
+  const rng = makeHarnessRng();
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: seededStorage,
+  });
+
+  await app.waitUntil(() => app.texts().join(" ").includes("わ行 · 9/10 行已通关"));
+  // Random mode toggle MUST stay locked/hidden while only 9/10 rows are cleared
+  expect(app.shows("id:ja-mode-random")).toBe(false);
+
+  // Start final 3-sound わ行 round
+  let finalRow = createQuizRound(emptyState, {
+    roundId: 1,
+    mode: "row",
+    rowGroup: "wa",
+    clearedRows: firstNineRows,
+    rng,
+  });
+  await app.press("id:ja-start-quiz-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts()).toContain("第 1 / 3 题");
+  expect(app.texts().join(" ")).toContain("わ行 · 9/10 行已通关");
+
+  for (let i = 0; i < 3; i += 1) {
+    const q = finalRow.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await app.press(`id:ja-quiz-option-${rightIdx}`);
+    await app.waitFor("id:ja-quiz-next-btn");
+    finalRow = submitQuizAnswer(finalRow, rightIdx, false, rng).session;
+    finalRow = advanceQuizSession(finalRow, emptyState, {
+      clearedRowsBefore: firstNineRows,
+    });
+    await app.press("id:ja-quiz-next-btn");
+  }
+
+  await app.waitFor("id:ja-complete-view");
+  const unlockText = app.texts().join(" ");
+  expect(unlockText).toContain("全部 10 行清音已通关！已解锁随机练习");
+  expect(unlockText).toContain("开始随机 5 音");
+  expect(app.shows("id:ja-mode-random")).toBe(true);
+  expect(app.shows("id:ja-mode-row")).toBe(true);
+
+  // Enter random 5-sound mode via primary CTA
+  let randomRound = createQuizRound(emptyState, {
+    roundId: 2,
+    mode: "random",
+    clearedRows: JA_KANA_GROUPS,
+    rng,
+  });
+  expect(randomRound.mode).toBe("random");
+  expect(randomRound.rowGroup).toBeNull();
+  expect(new Set(randomRound.targets.map((t) => t.group)).size).toBeGreaterThanOrEqual(
+    3,
+  );
+
+  await app.press("id:ja-complete-again-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts()).toContain("第 1 / 5 题");
+  expect(app.texts().join(" ")).toContain("随机练习 · 10/10 行已通关");
+
+  for (let i = 0; i < 5; i += 1) {
+    const q = randomRound.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await app.press(`id:ja-quiz-option-${rightIdx}`);
+    await app.waitFor("id:ja-quiz-next-btn");
+    randomRound = submitQuizAnswer(randomRound, rightIdx, false, rng).session;
+    randomRound = advanceQuizSession(randomRound, emptyState, {
+      clearedRowsBefore: JA_KANA_GROUPS,
+    });
+    await app.press("id:ja-quiz-next-btn");
+  }
+
+  await app.waitFor("id:ja-complete-view");
+  const randomCompleteText = app.texts().join(" ");
+  expect(randomCompleteText).toContain("完成本局 5 音随机练习");
+  expect(randomCompleteText).toContain("再来 5 音随机");
+
+  // Switch from random to 按行复习, pick さ行, then switch back to 随机练习
+  await app.press("id:ja-mode-row");
+  await app.waitFor("id:ja-row-selector");
+  expect(app.shows("id:ja-row-pick-sa")).toBe(true);
+  await app.press("id:ja-row-pick-sa");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("按行复习 さ行 · 10/10 行已通关"),
+  );
+  await app.press("id:ja-mode-random");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("随机练习 · 10/10 行已通关"),
+  );
+
+  const finalScreenText = app.texts().join(" ");
+  for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
+    expect(finalScreenText).not.toContain(forbidden);
+  }
+});
+
+test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced rows, recovers corrupt JSON, and never crashes on storage quota/IO failure", async () => {
+  // 1. Perfect row clear persists across relaunch + merges synced all-lit row snapshots
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+
+  const store1 = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await store1.hydrate();
+
+  const r1 = store1.startQuizRound({ mode: "row", rowGroup: "ya", autoPlay: false });
+  expect(r1.questions.length).toBe(3);
+  for (let i = 0; i < 3; i += 1) {
+    const q = store1.quizSession()!.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await store1.answerQuizOption(rightIdx);
+    await store1.advanceQuiz({ autoPlay: false });
+  }
+  expect(store1.isRowCleared("ya")).toBe(true);
+  expect(store1.clearedRowCount()).toBe(1);
+
+  // Also seed all 5 kana of か行 as authoritative "lit" snapshots (simulating sync from another device)
+  const kaKana = JA_SEION_KANA.filter((entry) => entry.group === "ka");
+  await storage.putSnapshots(
+    kaKana.map((entry, idx) => makeJaSnapshot(entry.id, 3, 20 + idx)),
+  );
+
+  // Relaunch a brand-new JaStore on the same storage
+  const store2 = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await store2.hydrate();
+  expect(store2.isRowCleared("ya")).toBe(true);
+  expect(store2.isRowCleared("ka")).toBe(true);
+  expect(store2.clearedRowCount()).toBe(2);
+  // First uncleared row is still あ行
+  expect(store2.nextUnclearedRow()).toBe("a");
+
+  store1.dispose();
+  store2.dispose();
+
+  // 2. Corrupt JSON in ja:row_progress degrades safely
+  await backend.setItem(JA_ROW_PROGRESS_STORAGE_KEY, "{not-valid-json");
+  const corruptStore = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await corruptStore.hydrate();
+  expect(corruptStore.hydrated()).toBe(true);
+  // Still keeps synced all-lit か行 even though ja:row_progress was corrupt
+  expect(corruptStore.isRowCleared("ka")).toBe(true);
+  corruptStore.dispose();
+
+  // 3. Quota error AND non-quota I/O error on ja:row_progress never crash hydrate/advance/setQuizMode
+  let throwIoOnRead = true;
+  let failWriteMode: "quota" | "io" = "quota";
+  const hostileMap = new Map<string, string>();
+  const hostileBackend: StorageBackend = {
+    async getItem(key) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY && throwIoOnRead) {
+        throw new Error("EIO: simulated read error");
+      }
+      return hostileMap.has(key) ? hostileMap.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY) {
+        if (failWriteMode === "quota") {
+          throw new StorageQuotaError(key, value.length);
+        }
+        throw new Error("EIO: simulated write error");
+      }
+      hostileMap.set(key, value);
+    },
+    async removeItem(key) {
+      hostileMap.delete(key);
+    },
+    async keys() {
+      return Array.from(hostileMap.keys());
+    },
+    async clear() {
+      hostileMap.clear();
+    },
+  };
+  const hostileStorage = createKoeStorage({ backend: hostileBackend });
+  const hostileSync = createSyncClient({ storage: hostileStorage });
+  const hostileStore = createJaStore({
+    storage: hostileStorage,
+    syncClient: hostileSync,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+
+  await hostileStore.hydrate();
+  expect(hostileStore.hydrated()).toBe(true);
+  throwIoOnRead = false;
+
+  // Clear や行 under quota failure on ja:row_progress -> completes cleanly without crashing
+  hostileStore.startQuizRound({ mode: "row", rowGroup: "ya", autoPlay: false });
+  for (let i = 0; i < 3; i += 1) {
+    const q = hostileStore.quizSession()!.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await hostileStore.answerQuizOption(rightIdx);
+    await hostileStore.advanceQuiz({ autoPlay: false });
+  }
+  expect(hostileStore.quizSession()?.phase).toBe("complete");
+  expect(hostileStore.isRowCleared("ya")).toBe(true);
+
+  // Clear わ行 under non-quota EIO write failure -> also completes cleanly without crashing
+  failWriteMode = "io";
+  hostileStore.startQuizRound({ mode: "row", rowGroup: "wa", autoPlay: false });
+  for (let i = 0; i < 3; i += 1) {
+    const q = hostileStore.quizSession()!.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await hostileStore.answerQuizOption(rightIdx);
+    await hostileStore.advanceQuiz({ autoPlay: false });
+  }
+  expect(hostileStore.quizSession()?.phase).toBe("complete");
+  expect(hostileStore.isRowCleared("wa")).toBe(true);
+
+  hostileStore.dispose();
   vp.dispose();
 });

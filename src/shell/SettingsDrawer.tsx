@@ -739,7 +739,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   color: store.theme().surface.textMuted,
                 }}
               >
-                日语清音与入门词：VOICEVOX:ずんだもん（ノーマル）（实际部署可按 attribution.json 署名对应角色）
+                日语 46 清音：FUN Japanese Learning / arsalan-anwari/kana-sounds（CC BY 4.0）
+              </Text>
+              <Text
+                style={{
+                  fontSize: 11,
+                  lineHeight: 16,
+                  color: store.theme().surface.textMuted,
+                }}
+              >
+                {"日语入门词：Tofugu & WaniKani（CC BY-SA 4.0，58 词）、Lingua Libre / Fukujinzuke（CC BY 4.0，あお・ここ，详见 attribution.json）"}
               </Text>
               <Text
                 style={{

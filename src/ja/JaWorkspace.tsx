@@ -7,6 +7,7 @@ import type {
   JaAudioAssetMap,
   JaAudioAssetResolver,
 } from "./ja-audio.ts";
+import { JA_TOTAL_ROW_COUNT } from "./ja-quiz.ts";
 import { createJaStore, type JaStore } from "./ja-store.ts";
 import { JaChartView } from "./JaChartView.tsx";
 import { JaQuizView } from "./JaQuizView.tsx";
@@ -99,7 +100,10 @@ export function JaWorkspace(props: JaWorkspaceProps) {
             ) {
               void store.advanceQuiz({ autoPlay: true });
             } else if (!session || session.phase === "complete") {
-              store.startQuizRound({ navigate: false, autoPlay: true });
+              store.startNextRecommendedRound({
+                navigate: false,
+                autoPlay: true,
+              });
             }
           },
         },
@@ -296,12 +300,15 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
           {`听辨中 ${store.learningCount()} · 已解锁 ${store.unlockedWords().length} 词`}
         </Text>
         <Text
+          testID="ja-sidebar-row-progress"
           style={{
             fontSize: 11,
             color: theme().surface.textMuted,
           }}
         >
-          {`本轮聚焦 ${store.focusGroupLabel()} · 静音可练`}
+          {store.allRowsCleared()
+            ? `已通关 ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行 · ${store.quizMode() === "random" ? "随机练习" : `按行复习 ${store.focusGroupLabel()}`}`
+            : `本轮 ${store.focusGroupLabel()} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
         </Text>
       </View>
 

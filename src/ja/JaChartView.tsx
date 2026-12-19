@@ -1,8 +1,13 @@
 import { Scroll, Text, View, windowSize, type Accessor } from "nsh";
 import type { JaKanaStatus } from "../core/sync-types.ts";
 import type { ResolvedTheme } from "../theme/index.ts";
+import {
+  JA_GROUP_LABELS,
+  JA_TOTAL_ROW_COUNT,
+} from "./ja-quiz.ts";
 import type { JaPlaybackState, JaStore } from "./ja-store.ts";
 import {
+  JA_KANA_GROUPS,
   JA_SEION_COUNT,
   buildJaKanaGrid,
   type JaKanaEntry,
@@ -462,6 +467,208 @@ export function JaChartView(props: JaChartViewProps) {
         </View>
       </View>
 
+      {/* Row Progression & Mode Control (Mobile JA-1; placed below 10x5 matrix so 360x640 row 9 never clips) */}
+      <If when={!isDesktopLayout}>
+        <View
+          testID="ja-row-progress-card"
+          style={{
+            paddingHorizontal: isCompactMobile()
+              ? theme().spacing[2]
+              : theme().spacing[3],
+            paddingVertical: isCompactMobile() ? 8 : theme().spacing[2],
+            borderRadius: theme().radius.md,
+            backgroundColor: theme().surface.surface,
+            borderWidth: 1,
+            borderColor: theme().surface.separator,
+            gap: isCompactMobile() ? 4 : 6,
+          }}
+        >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: theme().spacing[2],
+          }}
+        >
+          <Text
+            testID="ja-row-progress-label"
+            style={{
+              fontSize: 12,
+              fontWeight: 600,
+              color: theme().surface.text,
+            }}
+          >
+            {store.allRowsCleared()
+              ? `全部 ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
+              : `${JA_GROUP_LABELS[store.activeRowGroup()]} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
+          </Text>
+          <If when={store.allRowsCleared() && !isDesktopLayout}>
+            <View
+              testID="ja-mode-switch"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <View
+                testID="ja-mode-random"
+                role="button"
+                accessibilityLabel="切换到随机练习模式"
+                accessibilityState={{ selected: store.quizMode() === "random" }}
+                onPress={() => {
+                  store.setQuizMode("random");
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  height: 26,
+                  borderRadius: theme().radius.full,
+                  borderWidth: 1,
+                  borderColor:
+                    store.quizMode() === "random"
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                  backgroundColor:
+                    store.quizMode() === "random"
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: store.quizMode() === "random" ? 600 : 500,
+                    color:
+                      store.quizMode() === "random"
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                  }}
+                >
+                  随机练习
+                </Text>
+              </View>
+              <View
+                testID="ja-mode-row"
+                role="button"
+                accessibilityLabel="切换到按行复习模式"
+                accessibilityState={{ selected: store.quizMode() === "row" }}
+                onPress={() => {
+                  store.setQuizMode("row");
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  height: 26,
+                  borderRadius: theme().radius.full,
+                  borderWidth: 1,
+                  borderColor:
+                    store.quizMode() === "row"
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                  backgroundColor:
+                    store.quizMode() === "row"
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: store.quizMode() === "row" ? 600 : 500,
+                    color:
+                      store.quizMode() === "row"
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                  }}
+                >
+                  按行复习
+                </Text>
+              </View>
+            </View>
+          </If>
+        </View>
+
+        <Text
+          testID="ja-row-progress-hint"
+          style={{
+            fontSize: 11,
+            lineHeight: 16,
+            color: theme().surface.textMuted,
+          }}
+        >
+          {store.allRowsCleared()
+            ? store.quizMode() === "random"
+              ? "已解锁全表随机 5 音巩固练习，也可随时切回按行复习。"
+              : `按行复习中 · 当前选中 ${JA_GROUP_LABELS[store.activeRowGroup()]}，可点选任意行练习。`
+            : "每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习"}
+        </Text>
+
+        <If
+          when={
+            !isDesktopLayout &&
+            store.allRowsCleared() &&
+            store.quizMode() === "row"
+          }
+        >
+          <Scroll
+            testID="ja-row-selector"
+            horizontal={true}
+            scrollbar={false}
+            contentStyle={{
+              flexDirection: "row",
+              gap: 6,
+              paddingVertical: 2,
+            }}
+          >
+            {JA_KANA_GROUPS.map((group) => {
+              const selected = () => store.activeRowGroup() === group;
+              return (
+                <View
+                  testID={`ja-row-pick-${group}`}
+                  role="button"
+                  accessibilityLabel={`选择 ${JA_GROUP_LABELS[group]} 复习`}
+                  accessibilityState={{ selected: selected() }}
+                  onPress={() => {
+                    store.selectRowForDrill(group);
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    height: 28,
+                    borderRadius: theme().radius.sm,
+                    borderWidth: 1,
+                    borderColor: selected()
+                      ? theme().channels.ja.accent
+                      : theme().surface.separator,
+                    backgroundColor: selected()
+                      ? theme().channels.ja.accentSoft
+                      : theme().surface.bg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: selected() ? 600 : 500,
+                      color: selected()
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                    }}
+                  >
+                    {JA_GROUP_LABELS[group]}
+                  </Text>
+                </View>
+              );
+            })}
+          </Scroll>
+        </If>
+        </View>
+      </If>
+
       {/* Primary Quiz CTA (Mobile JA-1) */}
       <If when={!isDesktopLayout && props.onStartQuiz !== undefined}>
         <View style={{ gap: 4 }}>
@@ -496,7 +703,9 @@ export function JaChartView(props: JaChartViewProps) {
               color: theme().surface.textMuted,
             }}
           >
-            {`本轮聚焦 ${store.focusGroupLabel()} · 静音环境下也可看提示完成`}
+            {store.allRowsCleared() && store.quizMode() === "random"
+              ? "全表随机 5 音 · 静音环境下也可看提示完成"
+              : `本轮聚焦 ${store.focusGroupLabel()} · 静音环境下也可看提示完成`}
           </Text>
         </View>
       </If>
