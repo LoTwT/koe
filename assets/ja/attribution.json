@@ -1,17 +1,40 @@
 {
-  "generator": "scripts/audio-ja/generate.mjs",
-  "voicevoxUrl": "http://127.0.0.1:50021",
-  "speakerId": 3,
-  "speakerName": "ずんだもん（ノーマル）",
-  "credit": "VOICEVOX:ずんだもん（ノーマル）",
-  "generatedAt": "2026-12-19T05:10:41.646Z",
+  "generator": "human-native-studio-recordings",
+  "generatedAt": "2026-12-19T11:23:11.647Z",
   "itemCount": 106,
+  "credit": "46 清音：FUN Japanese Learning / arsalan-anwari/kana-sounds (CC BY 4.0)；入门词：Tofugu & WaniKani (CC BY-SA 4.0)、Lingua Libre / Fukujinzuke (CC BY 4.0)",
+  "sources": {
+    "kana": {
+      "count": 46,
+      "name": "FUN Japanese Learning (via arsalan-anwari/kana-sounds)",
+      "url": "https://huggingface.co/datasets/arsalan-anwari/kana-sounds",
+      "license": "CC BY 4.0"
+    },
+    "words": [
+      {
+        "count": 58,
+        "name": "Tofugu & WaniKani Japanese Vocabulary Pronunciation Audio",
+        "url": "https://github.com/tofugu/japanese-vocabulary-pronunciation-audio",
+        "license": "CC BY-SA 4.0"
+      },
+      {
+        "count": 2,
+        "items": [
+          "ja:word:ao",
+          "ja:word:koko"
+        ],
+        "name": "Lingua Libre (speaker: Fukujinzuke, via Wikimedia Commons)",
+        "url": "https://commons.wikimedia.org/wiki/Category:Lingua_Libre_pronunciation-jpn",
+        "license": "CC BY 4.0"
+      }
+    ]
+  },
   "encoding": {
     "codec": "aac_at",
     "bitrate": "64k",
     "sampleRate": 44100,
     "channels": 1,
     "maxDurationSec": 5,
-    "filter": "silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse,loudnorm=I=-16:TP=-1.5:LRA=11"
+    "filter": "loudnorm=I=-16:TP=-1.5:LRA=11"
   }
 }

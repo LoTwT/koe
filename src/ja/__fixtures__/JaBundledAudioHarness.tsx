@@ -12,6 +12,8 @@ const REPRESENTATIVE_CLIPS: readonly {
   { testID: "bundled-kana-he", kind: "kana", query: "へ" },
   { testID: "bundled-kana-wo", kind: "kana", query: "を" },
   { testID: "bundled-word-ai", kind: "word", query: "あい" },
+  { testID: "bundled-word-ao", kind: "word", query: "あお" },
+  { testID: "bundled-word-koko", kind: "word", query: "ここ" },
   { testID: "bundled-word-sensei", kind: "word", query: "せんせい" },
 ];
 
