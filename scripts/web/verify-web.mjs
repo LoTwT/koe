@@ -1057,9 +1057,14 @@ function isPathInsideDir(dirPath, candidatePath) {
   );
 }
 
+function toSiteRelativePosix(normalizedSite, absPath) {
+  return path.relative(normalizedSite, absPath).split(path.sep).join("/");
+}
+
 /**
  * Verify that `candidatePath` and every intermediate directory inside `normalizedSite`
- * resolve strictly within `realSiteDir` (rejecting escaping symlinks and broken links).
+ * resolve strictly within `realSiteDir` (rejecting escaping symlinks, directory
+ * symlinks / symlink cycles, and broken links).
  *
  * @param {string} normalizedSite
  * @param {string} realSiteDir
@@ -1070,29 +1075,28 @@ function inspectContainedModuleFile(normalizedSite, realSiteDir, candidatePath) 
     return { ok: false, reason: "outside_lexical" };
   }
 
-  let lstat;
-  try {
-    lstat = fs.lstatSync(candidatePath);
-  } catch (err) {
-    if (err && err.code === "ENOENT") {
-      return { ok: false, reason: "missing" };
-    }
-    return { ok: false, reason: "unreadable", detail: err?.message ?? String(err) };
-  }
-
-  // Check every intermediate path segment inside siteDir for escaping symlinks.
+  // Check every intermediate directory segment inside siteDir first so escaping
+  // or cyclic directory symlinks (e.g. `loop -> ..` or `sub -> outside`) are
+  // always rejected even before checking the leaf file.
   const relSegments = path
     .relative(normalizedSite, candidatePath)
     .split(path.sep)
     .filter(Boolean);
   let cursor = normalizedSite;
-  for (let i = 0; i < relSegments.length; i += 1) {
+  for (let i = 0; i < relSegments.length - 1; i += 1) {
     cursor = path.join(cursor, relSegments[i]);
     let segLstat;
     try {
       segLstat = fs.lstatSync(cursor);
-    } catch {
-      return { ok: false, reason: "missing" };
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return { ok: false, reason: "missing" };
+      }
+      return {
+        ok: false,
+        reason: "unreadable",
+        detail: err?.message ?? String(err),
+      };
     }
     if (segLstat.isSymbolicLink()) {
       let realSeg;
@@ -1104,7 +1108,22 @@ function inspectContainedModuleFile(normalizedSite, realSiteDir, candidatePath) 
       if (!isPathInsideDir(realSiteDir, realSeg)) {
         return { ok: false, reason: "symlink_escape" };
       }
+      // Disallow in-site directory symlinks to prevent alias cycles like `loop -> ..`.
+      return { ok: false, reason: "directory_symlink" };
     }
+    if (!segLstat.isDirectory()) {
+      return { ok: false, reason: "missing" };
+    }
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(candidatePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: "unreadable", detail: err?.message ?? String(err) };
   }
 
   let realTarget;
@@ -1136,6 +1155,9 @@ function inspectContainedModuleFile(normalizedSite, realSiteDir, candidatePath) 
 /**
  * Traverse all relative ESM imports reachable from the given entry JS files and
  * verify every referenced module exists inside `siteDir` without escaping via symlinks.
+ * Deduplicates by normalized site-relative module URL path so symlinked file aliases
+ * at distinct URLs (e.g. `a/mod.js` and `b/mod.js -> ../a/mod.js`) each validate
+ * relative dependencies against their own module URL directory.
  *
  * @param {string} siteDir
  * @param {string[]} entryFilePaths
@@ -1164,21 +1186,29 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
     if (!checked.ok) {
       if (checked.reason === "symlink_escape" || checked.reason === "outside_lexical") {
         errors.push(`Entry module escapes site directory: "${entryPath}"`);
+      } else if (checked.reason === "directory_symlink") {
+        errors.push(
+          `Entry module traverses disallowed directory symlink: "${entryPath}"`,
+        );
+      } else if (checked.reason === "broken_symlink") {
+        errors.push(`Entry module is a broken symlink: "${entryPath}"`);
+      } else {
+        errors.push(
+          `Missing or invalid entry module (${checked.reason}): "${entryPath}"`,
+        );
       }
       continue;
     }
-    if (!visited.has(checked.realTarget)) {
-      visited.add(checked.realTarget);
+    const entryRel = toSiteRelativePosix(normalizedSite, abs);
+    if (!visited.has(entryRel)) {
+      visited.add(entryRel);
       queue.push(abs);
     }
   }
 
   while (queue.length > 0) {
     const currentFile = queue.shift();
-    const relFromSite = path
-      .relative(normalizedSite, currentFile)
-      .split(path.sep)
-      .join("/");
+    const relFromSite = toSiteRelativePosix(normalizedSite, currentFile);
     resolvedRelativePaths.add(relFromSite);
 
     let code;
@@ -1207,6 +1237,14 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
           errors.push(
             `Module "${relFromSite}" references symlink escaping site directory: "${spec}"`,
           );
+        } else if (checked.reason === "directory_symlink") {
+          errors.push(
+            `Module "${relFromSite}" traverses disallowed directory symlink: "${spec}"`,
+          );
+        } else if (checked.reason === "broken_symlink") {
+          errors.push(
+            `Module "${relFromSite}" references broken symlink: "${spec}"`,
+          );
         } else {
           errors.push(
             `Missing runtime dependency imported by "${relFromSite}": "${spec}"`,
@@ -1214,16 +1252,13 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
         }
         continue;
       }
-      const targetRel = path
-        .relative(normalizedSite, targetPath)
-        .split(path.sep)
-        .join("/");
+      const targetRel = toSiteRelativePosix(normalizedSite, targetPath);
       resolvedRelativePaths.add(targetRel);
       if (
         (targetPath.endsWith(".js") || targetPath.endsWith(".mjs")) &&
-        !visited.has(checked.realTarget)
+        !visited.has(targetRel)
       ) {
-        visited.add(checked.realTarget);
+        visited.add(targetRel);
         queue.push(targetPath);
       }
     }

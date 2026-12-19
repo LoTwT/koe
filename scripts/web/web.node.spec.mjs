@@ -1560,4 +1560,136 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
+
+  it("Fix R2.1 (Round 2): traverses symlinked module URL aliases independently, rejects directory symlink loops without hanging, and reports broken/missing entry modules", () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-r21-"));
+    try {
+      const outsideAsset = path.join(sandbox, "outside.js");
+      fs.writeFileSync(outsideAsset, "export const secret = 1;\n", "utf8");
+
+      // Case 1: a/mod.js + symlink b/mod.js -> ../a/mod.js; b/asset.js is MISSING.
+      // Must NOT skip b/mod.js after visiting a/mod.js!
+      {
+        const siteDir = path.join(sandbox, "alias-missing");
+        fs.mkdirSync(path.join(siteDir, "a"), { recursive: true });
+        fs.mkdirSync(path.join(siteDir, "b"), { recursive: true });
+        fs.writeFileSync(
+          path.join(siteDir, "a", "asset.js"),
+          "export const ok = true;\n",
+          "utf8",
+        );
+        fs.writeFileSync(
+          path.join(siteDir, "a", "mod.js"),
+          'const u = new URL("./asset.js", import.meta.url);\nexport default u;\n',
+          "utf8",
+        );
+        fs.symlinkSync("../a/mod.js", path.join(siteDir, "b", "mod.js"));
+        const entry = path.join(siteDir, "entry.js");
+        fs.writeFileSync(
+          entry,
+          'import "./a/mod.js";\nimport "./b/mod.js";\n',
+          "utf8",
+        );
+
+        const errors = [];
+        const reachable = verifyModuleDependencyGraph(siteDir, [entry], errors);
+        assert.ok(reachable.has("a/mod.js"));
+        assert.ok(reachable.has("b/mod.js"));
+        assert.ok(
+          errors.some(
+            (e) =>
+              e.includes('imported by "b/mod.js"') && e.includes("./asset.js"),
+          ),
+          `Expected missing ./asset.js error from b/mod.js, got: ${errors.join("; ")}`,
+        );
+      }
+
+      // Case 2: a/mod.js + symlink b/mod.js -> ../a/mod.js; b/asset.js -> ../../outside.js (escaping symlink).
+      {
+        const siteDir = path.join(sandbox, "alias-escape");
+        fs.mkdirSync(path.join(siteDir, "a"), { recursive: true });
+        fs.mkdirSync(path.join(siteDir, "b"), { recursive: true });
+        fs.writeFileSync(
+          path.join(siteDir, "a", "asset.js"),
+          "export const ok = true;\n",
+          "utf8",
+        );
+        fs.writeFileSync(
+          path.join(siteDir, "a", "mod.js"),
+          'const u = new URL("./asset.js", import.meta.url);\nexport default u;\n',
+          "utf8",
+        );
+        fs.symlinkSync("../a/mod.js", path.join(siteDir, "b", "mod.js"));
+        fs.symlinkSync("../../outside.js", path.join(siteDir, "b", "asset.js"));
+        const entry = path.join(siteDir, "entry.js");
+        fs.writeFileSync(
+          entry,
+          'import "./a/mod.js";\nimport "./b/mod.js";\n',
+          "utf8",
+        );
+
+        const errors = [];
+        verifyModuleDependencyGraph(siteDir, [entry], errors);
+        assert.ok(
+          errors.some(
+            (e) =>
+              e.includes('Module "b/mod.js"') &&
+              e.includes("symlink escaping site directory") &&
+              e.includes("./asset.js"),
+          ),
+          `Expected symlink escape error from b/mod.js for ./asset.js, got: ${errors.join("; ")}`,
+        );
+      }
+
+      // Case 3: Directory symlink cycle (`loop -> .` or `nested/loop -> ..`) terminates immediately and is rejected.
+      {
+        const siteDir = path.join(sandbox, "dir-loop");
+        fs.mkdirSync(path.join(siteDir, "nested"), { recursive: true });
+        fs.symlinkSync("..", path.join(siteDir, "nested", "loop"));
+        const entry = path.join(siteDir, "nested", "mod.js");
+        fs.writeFileSync(
+          entry,
+          'import "./loop/nested/mod.js";\n',
+          "utf8",
+        );
+
+        const errors = [];
+        verifyModuleDependencyGraph(siteDir, [entry], errors);
+        assert.ok(
+          errors.some(
+            (e) =>
+              e.includes("disallowed directory symlink") &&
+              e.includes("./loop/nested/mod.js"),
+          ),
+          `Expected directory symlink rejection without infinite loop, got: ${errors.join("; ")}`,
+        );
+      }
+
+      // Case 4: Broken symlink entry module & missing entry module passed directly to verifyModuleDependencyGraph()
+      // MUST record explicit errors (never silently skip).
+      {
+        const siteDir = path.join(sandbox, "broken-entry");
+        fs.mkdirSync(siteDir, { recursive: true });
+        const brokenEntry = path.join(siteDir, "broken.js");
+        fs.symlinkSync("./does-not-exist.js", brokenEntry);
+        const missingEntry = path.join(siteDir, "missing.js");
+
+        const brokenErrors = [];
+        verifyModuleDependencyGraph(siteDir, [brokenEntry], brokenErrors);
+        assert.ok(
+          brokenErrors.some((e) => e.includes("broken symlink")),
+          `Expected explicit broken symlink error for entry, got: ${brokenErrors.join("; ")}`,
+        );
+
+        const missingErrors = [];
+        verifyModuleDependencyGraph(siteDir, [missingEntry], missingErrors);
+        assert.ok(
+          missingErrors.some((e) => e.includes("Missing or invalid entry module")),
+          `Expected explicit missing entry error, got: ${missingErrors.join("; ")}`,
+        );
+      }
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });
