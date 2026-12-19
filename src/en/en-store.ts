@@ -1223,10 +1223,22 @@ export class EnStore {
           ? { ...progress.records, ...this.state.progressRecords }
           : progress.records;
 
-      // R9 / R9.1: If a remote catalog commit was applied while this local
-      // hydrate was in flight, never roll back the newer remote catalog or
-      // clear the active session — only finish non-catalog hydration fields.
-      if (this.appliedRemoteCatalogSeq > startRemoteCatalogSeq) {
+      // R9 / R9.1 / PR-C4 R1: Never let local hydration roll back a newer remote
+      // catalog (already applied OR deferred in `pendingBackgroundCatalog`) or
+      // interrupt active playback / vault playback preparation. Preserve any
+      // newer `pendingBackgroundCatalog` and finish non-catalog hydration fields.
+      const pendingRemoteSeq = this.pendingBackgroundCatalog?.commitSeq ?? 0;
+      const hasNewerRemoteCatalog =
+        this.appliedRemoteCatalogSeq > startRemoteCatalogSeq ||
+        pendingRemoteSeq > startRemoteCatalogSeq;
+      const wouldDisruptPlayback =
+        !hasNewerRemoteCatalog &&
+        this.wouldCatalogDisruptActivePlayback(catalog);
+
+      if (hasNewerRemoteCatalog || wouldDisruptPlayback) {
+        if (wouldDisruptPlayback) {
+          this.stagePendingBackgroundCatalog(startRemoteCatalogSeq, catalog);
+        }
         this.setState({
           ...(vocabLoadedOk ? { hydrated: true } : {}),
           progressRecords: mergedRecords,
@@ -1279,6 +1291,7 @@ export class EnStore {
       readonly vocabCount?: number;
       readonly preserveHomeSelection?: boolean;
       readonly markHydrated?: boolean;
+      readonly suppressAssetPreload?: boolean;
     } = {},
   ): void {
     if (this.disposed) {
@@ -1365,7 +1378,9 @@ export class EnStore {
         loadingRevealAssets: false,
         activeWordTimings: null,
       });
-      this.prepareRevealAssetsForSegment(nextSegment, this.sessionEpoch);
+      if (options.suppressAssetPreload !== true) {
+        this.prepareRevealAssetsForSegment(nextSegment, this.sessionEpoch);
+      }
       return;
     }
 
@@ -1391,6 +1406,7 @@ export class EnStore {
       });
 
       if (
+        options.suppressAssetPreload !== true &&
         nextStage === "blind" &&
         nextSegment !== null &&
         nextSegment.keywordCheck === null &&
@@ -2261,6 +2277,10 @@ export class EnStore {
     this.activeVaultPlayRequestToken = 0;
     this.vaultPlaybackEndSec = null;
     this.stopOwnedPlayback();
+    this.consumePendingBackgroundCatalog({
+      preserveHomeSelection: true,
+      suppressAssetPreload: true,
+    });
     this.setState({
       stage: "vault",
       playbackState: "idle",
@@ -2297,6 +2317,9 @@ export class EnStore {
         vaultPlaybackEntityId: null,
         playbackState: "idle",
       });
+    }
+    if (!this.disposed && this.state.stage === "vault") {
+      this.consumePendingBackgroundCatalog({ preserveHomeSelection: true });
     }
   }
 
@@ -2566,7 +2589,65 @@ export class EnStore {
     return this.seedLoader.hasConfiguredManifestPath();
   }
 
-  private wouldCatalogDisruptActiveSession(catalog: EnLoadedCatalog): boolean {
+  private getCatalogHighWatermark(): number {
+    return Math.max(
+      this.appliedRemoteCatalogSeq,
+      this.pendingBackgroundCatalog?.commitSeq ?? 0,
+    );
+  }
+
+  private stagePendingBackgroundCatalog(
+    commitSeq: number,
+    catalog: EnLoadedCatalog,
+  ): void {
+    if (commitSeq < this.getCatalogHighWatermark()) {
+      return;
+    }
+    this.pendingBackgroundCatalog = { commitSeq, catalog };
+  }
+
+  /**
+   * Consumes a deferred background/hydration catalog at a safe session boundary
+   * under the unified monotonic watermark (`appliedRemoteCatalogSeq`).
+   */
+  private consumePendingBackgroundCatalog(
+    options: {
+      readonly preserveHomeSelection?: boolean;
+      readonly suppressAssetPreload?: boolean;
+    } = {},
+  ): boolean {
+    if (this.disposed || this.pendingBackgroundCatalog === null) {
+      return false;
+    }
+    const pending = this.pendingBackgroundCatalog;
+    this.pendingBackgroundCatalog = null;
+    if (pending.commitSeq < this.appliedRemoteCatalogSeq) {
+      return false;
+    }
+    this.appliedRemoteCatalogSeq = Math.max(
+      this.appliedRemoteCatalogSeq,
+      pending.commitSeq,
+    );
+    this.applyCatalog(pending.catalog, {
+      preserveHomeSelection: options.preserveHomeSelection,
+      suppressAssetPreload: options.suppressAssetPreload,
+    });
+    return true;
+  }
+
+  private wouldCatalogDisruptActivePlayback(catalog: EnLoadedCatalog): boolean {
+    // R3: Protect vault original-sentence preparation (`resolveSegmentBreakdown` /
+    // `resolveSegmentWordTimings`) and playback regardless of which segment ID is
+    // currently selected on the home/blind side.
+    if (
+      this.activeVaultPlayRequestToken !== 0 ||
+      (this.state.stage === "vault" &&
+        (this.state.vaultPlaybackEntityId !== null ||
+          this.state.playbackState === "loading" ||
+          this.state.playbackState === "playing"))
+    ) {
+      return true;
+    }
     const prevSegment = this.getSelectedSegment();
     const prevIdentity = getSegmentAssetIdentity(prevSegment);
     const nextSegment =
@@ -2577,8 +2658,25 @@ export class EnStore {
     if (isSameAssetIdentity(prevIdentity, nextIdentity)) {
       return false;
     }
-    if (this.hasActiveSharedPlayerOwnership()) {
+    return (
+      this.hasActiveSharedPlayerOwnership() ||
+      this.activeOwnedPlayToken !== null
+    );
+  }
+
+  private wouldCatalogDisruptActiveSession(catalog: EnLoadedCatalog): boolean {
+    if (this.wouldCatalogDisruptActivePlayback(catalog)) {
       return true;
+    }
+    const prevSegment = this.getSelectedSegment();
+    const prevIdentity = getSegmentAssetIdentity(prevSegment);
+    const nextSegment =
+      catalog.segments.find((s) => s.id === this.state.selectedSegmentId) ??
+      catalog.segments[0] ??
+      null;
+    const nextIdentity = getSegmentAssetIdentity(nextSegment);
+    if (isSameAssetIdentity(prevIdentity, nextIdentity)) {
+      return false;
     }
     if (this.state.stage === "reveal_ready") {
       return true;
@@ -2667,7 +2765,7 @@ export class EnStore {
       if (!result.cacheWrite.ok) {
         return false;
       }
-      if (result.commitSeq < this.appliedRemoteCatalogSeq) {
+      if (result.commitSeq < this.getCatalogHighWatermark()) {
         return false;
       }
 
@@ -2675,7 +2773,7 @@ export class EnStore {
       if (
         this.disposed ||
         controller.signal.aborted ||
-        result.commitSeq < this.appliedRemoteCatalogSeq
+        result.commitSeq < this.getCatalogHighWatermark()
       ) {
         return false;
       }
@@ -2683,10 +2781,7 @@ export class EnStore {
       this.remoteManifestSynced = true;
 
       if (this.wouldCatalogDisruptActiveSession(catalog)) {
-        this.pendingBackgroundCatalog = {
-          commitSeq: result.commitSeq,
-          catalog,
-        };
+        this.stagePendingBackgroundCatalog(result.commitSeq, catalog);
         return true;
       }
 
@@ -2735,11 +2830,14 @@ export class EnStore {
         // R9.1: Coordinate remote commits by their Storage commit sequence so
         // an out-of-order older CDN response never overwrites a newer commit,
         // while a local hydrate() never blocks this remote update.
-        if (result.commitSeq < this.appliedRemoteCatalogSeq) {
+        if (result.commitSeq < this.getCatalogHighWatermark()) {
           return result;
         }
         const catalog = await this.seedLoader.loadCatalog();
-        if (this.disposed || result.commitSeq < this.appliedRemoteCatalogSeq) {
+        if (
+          this.disposed ||
+          result.commitSeq < this.getCatalogHighWatermark()
+        ) {
           return result;
         }
         this.pendingBackgroundCatalog = null;
@@ -2877,14 +2975,45 @@ export class EnStore {
     segmentId: string,
     options: { readonly enterBlind?: boolean } = {},
   ): void {
-    const target = this.state.segments.find((s) => s.id === segmentId);
-    if (!target) {
+    const switchingSegment = segmentId !== this.state.selectedSegmentId;
+    const enterBlind = options.enterBlind === true;
+    const resetSession = switchingSegment || enterBlind;
+
+    const existedInCurrent = this.state.segments.some(
+      (s) => s.id === segmentId,
+    );
+    const existsInPending =
+      this.pendingBackgroundCatalog?.catalog.segments.some(
+        (s) => s.id === segmentId,
+      ) ?? false;
+    if (!existedInCurrent && !existsInPending) {
       return;
     }
 
-    const switchingSegment = target.id !== this.state.selectedSegmentId;
-    const enterBlind = options.enterBlind === true;
-    const resetSession = switchingSegment || enterBlind;
+    // R2: When ending the previous session (switching segments or explicitly
+    // entering a fresh blind session), consume any deferred catalog first under
+    // the monotonic watermark so the newly selected segment resolves against
+    // the latest manifest. In-place re-selection on an active segment does not
+    // interrupt playback or reveal state.
+    if (
+      this.pendingBackgroundCatalog !== null &&
+      (resetSession ||
+        !this.wouldCatalogDisruptActiveSession(
+          this.pendingBackgroundCatalog.catalog,
+        ))
+    ) {
+      this.consumePendingBackgroundCatalog({
+        preserveHomeSelection: true,
+        suppressAssetPreload: resetSession,
+      });
+    }
+
+    const target =
+      this.state.segments.find((s) => s.id === segmentId) ??
+      (existedInCurrent ? (this.state.segments[0] ?? null) : null);
+    if (!target) {
+      return;
+    }
 
     if (resetSession) {
       this.sessionEpoch += 1;
@@ -2950,6 +3079,7 @@ export class EnStore {
   }
 
   startNextBlindSession(): void {
+    this.consumePendingBackgroundCatalog();
     const next = this.getNextRecommendedSegment();
     if (!next) {
       return;
@@ -2977,14 +3107,7 @@ export class EnStore {
       vaultPlaybackEntityId: null,
       vaultPlaybackNotice: null,
     });
-    if (this.pendingBackgroundCatalog !== null) {
-      const pending = this.pendingBackgroundCatalog;
-      this.pendingBackgroundCatalog = null;
-      if (pending.commitSeq >= this.appliedRemoteCatalogSeq) {
-        this.appliedRemoteCatalogSeq = pending.commitSeq;
-        this.applyCatalog(pending.catalog);
-      }
-    }
+    this.consumePendingBackgroundCatalog();
   }
 
   pausePlayback(): void {
@@ -3578,7 +3701,6 @@ export class EnStore {
   }
 
   reenterBlindStep(): void {
-    const segment = this.getSelectedSegment();
     this.sessionEpoch += 1;
     this.activeTogglePlayToken = 0;
     this.activeBreakdownLoadToken = 0;
@@ -3587,6 +3709,11 @@ export class EnStore {
     this.vaultPlaybackEndSec = null;
     this.listenCountClaimedForSessionEpoch = null;
     this.stopOwnedPlayback();
+    this.consumePendingBackgroundCatalog({
+      preserveHomeSelection: true,
+      suppressAssetPreload: true,
+    });
+    const segment = this.getSelectedSegment();
     this.setState({
       stage: "blind",
       currentTimeSec: 0,
@@ -3610,13 +3737,16 @@ export class EnStore {
   }
 
   goToNextSegment(): void {
+    const prevSelectedId = this.state.selectedSegmentId;
+    this.consumePendingBackgroundCatalog({
+      preserveHomeSelection: true,
+      suppressAssetPreload: true,
+    });
     const segments = this.state.segments;
     if (segments.length === 0) {
       return;
     }
-    const currentIndex = segments.findIndex(
-      (s) => s.id === this.state.selectedSegmentId,
-    );
+    const currentIndex = segments.findIndex((s) => s.id === prevSelectedId);
     const nextIndex =
       currentIndex >= 0 ? (currentIndex + 1) % segments.length : 0;
     const next = segments[nextIndex];

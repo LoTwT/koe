@@ -1057,6 +1057,13 @@ export class EnSeedLoader {
         this.storage.estimateUsage(),
         this.storage.getRaw(key),
       ]);
+      if (options?.signal?.aborted) {
+        return { aborted: true as const };
+      }
+      if (requestSeq < syncState.committedSeq) {
+        return { superseded: true as const };
+      }
+
       const existingBytes =
         existingRaw !== null
           ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
@@ -1088,6 +1095,10 @@ export class EnSeedLoader {
             previousPreserved: true as const,
           },
         };
+      }
+
+      if (options?.signal?.aborted) {
+        return { aborted: true as const };
       }
 
       syncState.committedSeq = requestSeq;

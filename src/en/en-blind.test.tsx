@@ -2869,3 +2869,334 @@ test("PR-C4 store: offline failure degrades silently, allows 1-time retry withou
   expect(backend5.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(false);
   player5.dispose();
 });
+
+test("PR-C4 Fix R1: re-hydration after earlier read failure preserves active v1 playback and deferred v2 pending catalog", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const manifestV1 = buildValidManifest(2, {
+    version: "1.0.0",
+    hashPrefix: "r1v1",
+  });
+  const manifestV2 = buildValidManifest(2, {
+    version: "2.0.0",
+    hashPrefix: "r1v2",
+  });
+  const savedSnap = makeEnVocabSnapshot("slices", false, 1);
+
+  let failKeys = true;
+  const rawData = new Map<string, string>([
+    [EN_SEED_STORAGE_KEYS.MANIFEST, JSON.stringify(manifestV1)],
+    [
+      cardBucketKey(savedSnap.entity_id),
+      JSON.stringify({ [savedSnap.entity_id]: savedSnap }),
+    ],
+  ]);
+  const backend: StorageBackend = {
+    async getItem(key: string) {
+      return rawData.get(key) ?? null;
+    },
+    async setItem(key: string, value: string) {
+      rawData.set(key, value);
+    },
+    async removeItem(key: string) {
+      rawData.delete(key);
+    },
+    async keys() {
+      if (failKeys) {
+        const err = new Error("Simulated transient keys() failure");
+        (err as Error & { code: string }).code = "ERR_TRANSIENT_IO";
+        throw err;
+      }
+      return Array.from(rawData.keys());
+    },
+    async clear() {
+      rawData.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const mockAudio = createMockAudioFactory();
+  const player = createVoicePlayer({ createPlayer: mockAudio.factory });
+  const net = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const store = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: net,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  // 1. Initial hydrate fails vocab keys() read -> hydrated remains false, but v1 catalog loads
+  await store.ensureHydrated();
+  expect(store.getState().hydrated).toBe(false);
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+
+  // 2. User starts playing v1 audio in blind stage
+  store.selectSegment(seg0.id, { enterBlind: true });
+  await store.togglePlayPause();
+  expect(store.getState().playbackState).toBe("playing");
+  expect(mockAudio.records).toHaveLength(1);
+  expect(mockAudio.records[0].disposed).toBe(false);
+
+  // 3. Storage heals & background sync persists v2 and defers it into pendingBackgroundCatalog
+  failKeys = false;
+  expect(await store.ensureRemoteSeedPackSynced()).toBe(true);
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+  expect(store.getState().playbackState).toBe("playing");
+  expect(mockAudio.records[0].disposed).toBe(false);
+  expect(JSON.parse(rawData.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version).toBe(
+    "2.0.0",
+  );
+
+  // 4. Re-hydration runs while v1 audio is STILL playing -> MUST recover hydrated/vocab WITHOUT interrupting playback!
+  await store.ensureHydrated();
+  expect(store.getState().hydrated).toBe(true);
+  expect(store.getState().vocabCount).toBe(1);
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+  expect(store.getState().playbackState).toBe("playing");
+  expect(mockAudio.records[0].disposed).toBe(false);
+
+  // 5. Leaving active session consumes the deferred v2 catalog cleanly
+  store.returnToHome();
+  expect(store.getState().manifestVersion).toBe("2.0.0");
+  expect(store.getState().segments[0].audioUrl).toContain("/en/r1v201/audio.m4a");
+  store.dispose();
+  player.dispose();
+});
+
+test("PR-C4 Fix R2: goToNextSegment and selectSegment consume deferred manifest at session boundaries without disrupting in-place reselect or regressing manual watermark", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0];
+  const seg1 = EN_SEED_SCRIPTS[1];
+  const seg2 = EN_SEED_SCRIPTS[2];
+  const manifestV1 = buildValidManifest(3, {
+    version: "1.0.0",
+    hashPrefix: "r2v1",
+  });
+  const manifestV2 = buildValidManifest(3, {
+    version: "2.0.0",
+    hashPrefix: "r2v2",
+  });
+  const manifestV3 = buildValidManifest(3, {
+    version: "3.0.0",
+    hashPrefix: "r2v3",
+  });
+
+  // --- Part A: Reveal -> goToNextSegment() immediately applies deferred v1 manifest ---
+  const gateBg = createDeferred<void>();
+  const bgStarted = createDeferred<void>();
+  const netA = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () => {
+      bgStarted.resolve();
+      await gateBg.promise;
+      return new Response(JSON.stringify(manifestV1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const storageA = createKoeStorage({ backend: createMemoryBackend() });
+  const playerA = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeA = createEnStore({
+    storage: storageA,
+    voicePlayer: playerA,
+    networkClient: netA,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await storeA.ensureHydrated();
+  expect(storeA.getState().seedSource).toBe("builtin");
+
+  const bgPromise = storeA.ensureRemoteSeedPackSynced();
+  await bgStarted.promise;
+
+  // User completes Step 1 on builtin seg0 and enters reveal_ready
+  storeA.selectSegment(seg0.id, { enterBlind: true });
+  await storeA.setSelfRating("understood");
+  await storeA.selectKeywordChoice(0);
+  expect(await storeA.enterRevealStep()).toBe(true);
+  expect(storeA.getState().stage).toBe("reveal_ready");
+
+  // Background v1 manifest resolves while in reveal_ready -> deferred cleanly
+  gateBg.resolve();
+  expect(await bgPromise).toBe(true);
+  expect(storeA.getState().stage).toBe("reveal_ready");
+  expect(storeA.getState().seedSource).toBe("builtin");
+
+  // In-place re-selection of same active segment without enterBlind must NOT disrupt reveal_ready
+  storeA.selectSegment(seg0.id);
+  expect(storeA.getState().stage).toBe("reveal_ready");
+  expect(storeA.getState().seedSource).toBe("builtin");
+
+  // Direct "下一段" (goToNextSegment) from reveal_ready immediately consumes deferred v1 manifest!
+  storeA.goToNextSegment();
+  expect(storeA.getState().stage).toBe("blind");
+  expect(storeA.getState().selectedSegmentId).toBe(seg1.id);
+  expect(storeA.getState().seedSource).toBe("manifest");
+  expect(storeA.getState().manifestVersion).toBe("1.0.0");
+  expect(storeA.getSelectedSegment()?.hasRemoteAudio).toBe(true);
+  expect(storeA.getSelectedSegment()?.audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/r2v102/audio.m4a",
+  );
+  storeA.dispose();
+  playerA.dispose();
+
+  // --- Part B: selectSegment switch consumes deferred v2, and manual v3 watermark never regresses ---
+  const gateBgV2 = createDeferred<void>();
+  const bgV2Started = createDeferred<void>();
+  const netB = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.includes("v3")) {
+        return new Response(JSON.stringify(manifestV3), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      bgV2Started.resolve();
+      await gateBgV2.promise;
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const backendB = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storageB = createKoeStorage({ backend: backendB });
+  const playerB = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const storeB = createEnStore({
+    storage: storageB,
+    voicePlayer: playerB,
+    networkClient: netB,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await storeB.ensureHydrated();
+  const bgV2Promise = storeB.ensureRemoteSeedPackSynced();
+  await bgV2Started.promise;
+
+  storeB.selectSegment(seg0.id, { enterBlind: true });
+  await storeB.setSelfRating("partial");
+  await storeB.selectKeywordChoice(0);
+  expect(await storeB.enterRevealStep()).toBe(true);
+
+  gateBgV2.resolve();
+  expect(await bgV2Promise).toBe(true);
+  expect(storeB.getState().manifestVersion).toBe("1.0.0");
+
+  // Switching to seg2 via selectSegment consumes deferred v2 cleanly
+  storeB.selectSegment(seg2.id, { enterBlind: true });
+  expect(storeB.getState().selectedSegmentId).toBe(seg2.id);
+  expect(storeB.getState().manifestVersion).toBe("2.0.0");
+  expect(storeB.getSelectedSegment()?.audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/r2v203/audio.m4a",
+  );
+
+  // Manual v3 sync advances watermark -> subsequent goToNextSegment stays on v3 (never rolls back)
+  const v3Res = await storeB.syncSeedPackFromCdn("en/packs/3.0.0/v3/manifest.json");
+  expect(v3Res.ok).toBe(true);
+  expect(storeB.getState().manifestVersion).toBe("3.0.0");
+  storeB.goToNextSegment();
+  expect(storeB.getState().manifestVersion).toBe("3.0.0");
+  storeB.dispose();
+  playerB.dispose();
+});
+
+test("PR-C4 Fix R4: dispose during storage budget read inside withEnStorageLock aborts before writeJsonSafe and never advances committedSeq", async () => {
+  const manifestV1 = buildValidManifest(1, {
+    version: "1.0.0",
+    hashPrefix: "r4aborted",
+  });
+  const manifestV2 = buildValidManifest(1, {
+    version: "2.0.0",
+    hashPrefix: "r4next",
+  });
+
+  const budgetReadEntered = createDeferred<void>();
+  const budgetReadGate = createDeferred<void>();
+  let manifestSetCalls = 0;
+  let manifestGetCalls = 0;
+
+  const backend = createMemoryBackend();
+  backend.beforeGet = async (key) => {
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST) {
+      manifestGetCalls += 1;
+      // Call #1 is hydrate()'s readCachedManifest(); Call #2 is fetchAndCacheManifest()'s budget getRaw() inside withEnStorageLock
+      if (manifestGetCalls === 2) {
+        budgetReadEntered.resolve();
+        await budgetReadGate.promise;
+      }
+    }
+  };
+  backend.beforeSet = async (key) => {
+    if (key === EN_SEED_STORAGE_KEYS.MANIFEST) {
+      manifestSetCalls += 1;
+    }
+  };
+
+  const storage = createKoeStorage({ backend });
+  const player = createVoicePlayer({
+    createPlayer: createMockAudioFactory().factory,
+  });
+  const net1 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestV1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const store = createEnStore({
+    storage,
+    voicePlayer: player,
+    networkClient: net1,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store.ensureHydrated();
+  expect(manifestGetCalls).toBe(1);
+
+  const syncPromise = store.ensureRemoteSeedPackSynced();
+  await budgetReadEntered.promise;
+
+  // Dispose happens right inside the budget-read await gap before writeJsonSafe()!
+  store.dispose();
+  budgetReadGate.resolve();
+
+  expect(await syncPromise).toBe(false);
+  expect(manifestSetCalls).toBe(0);
+  expect(backend.data.has(EN_SEED_STORAGE_KEYS.MANIFEST)).toBe(false);
+
+  // Confirm committedSeq was not polluted: a subsequent fetch on the same storage commits cleanly
+  const net2 = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async () =>
+      new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  const loader2 = createEnSeedLoader({
+    storage,
+    networkClient: net2,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+  const followUpRes = await loader2.fetchAndCacheManifest();
+  expect(followUpRes.ok).toBe(true);
+  expect(manifestSetCalls).toBe(1);
+  expect(
+    JSON.parse(backend.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+  player.dispose();
+});
