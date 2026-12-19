@@ -18,6 +18,7 @@ import {
   type JaClipPlayer,
   type NshAudioPlayerLike,
 } from "./ja-audio.ts";
+import { JA_BUNDLED_AUDIO_ASSETS } from "./ja-audio-assets.ts";
 
 test("JA manifest: 46 seion + 4 empty slots = 50 grid cells with valid VOICEVOX readings", () => {
   const result = validateJaManifest();
@@ -413,4 +414,102 @@ test("R2 regression: JaAudioService marks preempted, stopped, and disposed in-fl
   });
   expect(customService.getActiveItemId()).toBe("ja:kana:i");
   expect(pendingRejects.size).toBe(0);
+});
+
+test("JA_BUNDLED_AUDIO_ASSETS: covers all 46 seion kana + 60 beginner words with non-empty bundled .m4a URLs", () => {
+  const expectedPaths = [
+    ...JA_SEION_KANA.map((k) => k.audioAssetPath),
+    ...JA_BEGINNER_WORDS.map((w) => w.audioAssetPath),
+  ];
+  const actualKeys = Object.keys(JA_BUNDLED_AUDIO_ASSETS);
+
+  expect(expectedPaths.length).toBe(106);
+  expect(actualKeys.length).toBe(106);
+  expect(new Set(actualKeys)).toEqual(new Set(expectedPaths));
+
+  for (const assetPath of expectedPaths) {
+    const url = JA_BUNDLED_AUDIO_ASSETS[assetPath];
+    expect(typeof url).toBe("string");
+    expect((url ?? "").length).toBeGreaterThan(0);
+    expect((url ?? "").endsWith(".m4a")).toBe(true);
+  }
+
+  const service = new JaAudioService({
+    assets: JA_BUNDLED_AUDIO_ASSETS,
+  });
+  try {
+    let availableCount = 0;
+    for (const kana of JA_SEION_KANA) {
+      expect(service.hasAsset(kana.kana)).toBe(true);
+      expect(service.hasAsset(kana.id)).toBe(true);
+      expect(service.hasAsset(kana.audioAssetPath)).toBe(true);
+      availableCount += 1;
+    }
+    for (const word of JA_BEGINNER_WORDS) {
+      expect(service.hasAsset(word.id)).toBe(true);
+      expect(service.hasAsset(word.kana)).toBe(true);
+      expect(service.hasAsset(word.audioAssetPath)).toBe(true);
+      availableCount += 1;
+    }
+    expect(availableCount).toBe(106);
+  } finally {
+    service.dispose();
+  }
+});
+
+test("JaAudioService with JA_BUNDLED_AUDIO_ASSETS plays representative kana (あ/は/へ/を) and words (あい/せんせい) cleanly", async () => {
+  const app = await open("./__fixtures__/JaBundledAudioHarness.tsx");
+
+  const cases: readonly {
+    readonly testID: string;
+    readonly expectedItemId: string;
+    readonly expectedPath: string;
+  }[] = [
+    {
+      testID: "bundled-kana-a",
+      expectedItemId: "ja:kana:a",
+      expectedPath: "ja/kana/a.m4a",
+    },
+    {
+      testID: "bundled-kana-ha",
+      expectedItemId: "ja:kana:ha",
+      expectedPath: "ja/kana/ha.m4a",
+    },
+    {
+      testID: "bundled-kana-he",
+      expectedItemId: "ja:kana:he",
+      expectedPath: "ja/kana/he.m4a",
+    },
+    {
+      testID: "bundled-kana-wo",
+      expectedItemId: "ja:kana:wo",
+      expectedPath: "ja/kana/wo.m4a",
+    },
+    {
+      testID: "bundled-word-ai",
+      expectedItemId: "ja:word:ai",
+      expectedPath: "ja/words/ai.m4a",
+    },
+    {
+      testID: "bundled-word-sensei",
+      expectedItemId: "ja:word:sensei",
+      expectedPath: "ja/words/sensei.m4a",
+    },
+  ];
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const item = cases[i];
+    await app.press(`id:${item.testID}`);
+    await app.waitUntil(() =>
+      app.texts().includes(`status=ok:${item.expectedItemId}`),
+    );
+    expect(app.texts()).toContain(`active=${item.expectedItemId}`);
+    expect(app.texts()).toContain(`path=${item.expectedPath}`);
+  }
+
+  const openCommands = app.audio().filter((c) => c.command === "open");
+  expect(openCommands).toHaveLength(cases.length);
+  for (const cmd of openCommands) {
+    expect(cmd.src.endsWith(".m4a")).toBe(true);
+  }
 });

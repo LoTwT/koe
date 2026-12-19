@@ -50,6 +50,8 @@ const NEVER_IMMUTABLE_PATHS = [
   "/manifest.webmanifest",
   "/media-session.js",
   "/facades/nsh.js",
+  "/assets/assets/ja/kana/a.m4a",
+  "/assets/assets/ja/words/ai.m4a",
 ];
 
 const SAMPLE_HASHED_ASSET_PATHS = [
@@ -65,6 +67,8 @@ const SAMPLE_HASHED_ASSET_PATHS = [
   "/browser.0123456789/runtime.js",
   "/facades/nsh.0123456789.js",
   "/facades/nsh-rt.0123456789.js",
+  "/assets/assets/ja/kana/a.0123456789.m4a",
+  "/assets/assets/ja/words/ai.0123456789.m4a",
 ];
 
 // Core required CSP directives and their exact allowed token sets.
@@ -1581,6 +1585,16 @@ export function validateIndexHtml(html, siteDir) {
         }
       }
     }
+    if (appConfig.assets && typeof appConfig.assets === "object") {
+      for (const [assetKey, assetPath] of Object.entries(appConfig.assets)) {
+        resolveLocalAsset(
+          siteDir,
+          assetPath,
+          `#nsh-app.assets.${assetKey}`,
+          errors,
+        );
+      }
+    }
     if (appConfig.data && typeof appConfig.data === "object") {
       for (const [dataKey, dataPath] of Object.entries(appConfig.data)) {
         resolveLocalAsset(siteDir, dataPath, `#nsh-app.data.${dataKey}`, errors);
@@ -1669,7 +1683,7 @@ function collectActualSiteAssetPaths(siteDir) {
       if (entry.name === "index.html" || entry.name === "manifest.webmanifest") {
         actualUnhashedPaths.push(urlPath);
       } else if (
-        /\.[0-9a-f]{8,16}\.(?:js|wasm|css|bin)$/i.test(entry.name) ||
+        /\.[0-9a-f]{8,16}\.(?:js|wasm|css|bin|m4a)$/i.test(entry.name) ||
         /^\/browser\.[0-9a-f]{8,16}\//i.test(urlPath)
       ) {
         actualHashedPaths.push(urlPath);

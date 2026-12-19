@@ -212,6 +212,35 @@ describe("_headers parser & strict CSP / cache policy validation (R2, R7)", () =
     assert.ok(compilePagesPattern("/facades/:id.:id.js").error);
     assert.equal(compilePagesPattern("/browser.:hash/*").error, null);
     assert.equal(compilePagesPattern("/facades/:name.:hash.js").error, null);
+    assert.equal(
+      compilePagesPattern("/assets/assets/ja/kana/:name.:hash.m4a").error,
+      null,
+    );
+    assert.equal(
+      compilePagesPattern("/assets/assets/ja/words/:name.:hash.m4a").error,
+      null,
+    );
+
+    // Bundled JA .m4a rules cover hashed clips without marking unhashed .m4a immutable.
+    const parsedM4a = parseHeadersFile(realHeaders);
+    const hashedKanaMatches = parsedM4a.rules.filter(
+      (r) =>
+        r.regExp.test("/assets/assets/ja/kana/a.5908cb2337.m4a") &&
+        r.headers.has("cache-control"),
+    );
+    const hashedWordMatches = parsedM4a.rules.filter(
+      (r) =>
+        r.regExp.test("/assets/assets/ja/words/ai.0123456789.m4a") &&
+        r.headers.has("cache-control"),
+    );
+    const unhashedKanaMatches = parsedM4a.rules.filter(
+      (r) =>
+        r.regExp.test("/assets/assets/ja/kana/a.m4a") &&
+        r.headers.has("cache-control"),
+    );
+    assert.equal(hashedKanaMatches.length, 1);
+    assert.equal(hashedWordMatches.length, 1);
+    assert.equal(unhashedKanaMatches.length, 0);
   });
 
   it("rejects CSP missing 'wasm-unsafe-eval', adding 'unsafe-eval', wildcard '*', or unauthorized domains", () => {
@@ -1247,7 +1276,7 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
         true,
         `Expected clean verification, got errors:\n${verified.errors.join("\n")}`,
       );
-      assert.ok(verified.summary.hashedAssetCount >= 40);
+      assert.ok(verified.summary.hashedAssetCount >= 146);
       assert.ok(verified.summary.reachableModuleCount >= 8);
 
       // Helper to test an isolated copy of built.siteDir with one sabotage mutation.
@@ -1270,6 +1299,22 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       assert.equal(noFacade.ok, false);
       assert.ok(
         noFacade.errors.some((e) => e.includes("Missing runtime dependency")),
+      );
+
+      // PR-C3: delete one bundled hashed JA .m4a asset referenced by #nsh-app.assets
+      const noBundledM4a = withSabotage("no-bundled-m4a", (dir) => {
+        const kanaDir = path.join(dir, "assets", "assets", "ja", "kana");
+        const target = fs
+          .readdirSync(kanaDir)
+          .find((f) => /^a\.[0-9a-f]+\.m4a$/i.test(f));
+        assert.ok(target);
+        fs.rmSync(path.join(kanaDir, target));
+      });
+      assert.equal(noBundledM4a.ok, false);
+      assert.ok(
+        noBundledM4a.errors.some((e) =>
+          e.includes("#nsh-app.assets.assets/ja/kana/a.m4a"),
+        ),
       );
 
       // R6-2: delete browser.*/runtime.js

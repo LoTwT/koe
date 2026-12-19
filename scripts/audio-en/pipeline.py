@@ -14,17 +14,19 @@ Design invariant (from docs/design-plan.md Section 3):
 Isolated execution (NEVER install packages into global Python):
   Full seed-pack synthesis + alignment:
     node scripts/audio-en/pack-r2.mjs --export-scripts /tmp/koe-en-scripts.json
-    uv run --with kokoro --with soundfile --with mlx-whisper --with numpy \\
+    uv run --python 3.12 --with "torch<2.8" --with pip --with kokoro --with soundfile --with mlx-whisper --with numpy \\
       scripts/audio-en/pipeline.py \\
       --scripts-json /tmp/koe-en-scripts.json \\
       --out-dir .local/en-artifacts
+    # Behind a SOCKS proxy, also pass: --with socksio
 
   Align-only mode (reusable for P3 L3 real podcast .m4a slices <= 60s):
-    uv run --with mlx-whisper \\
+    uv run --python 3.12 --with mlx-whisper \\
       scripts/audio-en/pipeline.py \\
       --only-align path/to/clip.m4a \\
       --segment-id en-podcast-01 \\
       --out-dir .local/en-podcast-out
+    # Behind a SOCKS proxy, also pass: --with socksio
 
   Dry-run (stdlib only, zero dependency installs, zero file writes):
     python3 scripts/audio-en/pipeline.py --dry-run --only-align sample.m4a --segment-id en-sample
@@ -385,7 +387,8 @@ def align_m4a_with_mlx_whisper(
     except ImportError as exc:
         raise RuntimeError(
             "mlx_whisper is not installed in the active environment. Run via isolated uv:\n"
-            "  uv run --with mlx-whisper scripts/audio-en/pipeline.py --only-align <input.m4a>"
+            "  uv run --python 3.12 --with mlx-whisper scripts/audio-en/pipeline.py --only-align <input.m4a>\n"
+            "  (Behind a SOCKS proxy, also pass --with socksio.)"
         ) from exc
 
     audio_duration_ms = probe_audio_duration_ms(m4a_path)
@@ -463,8 +466,9 @@ def get_kokoro_pipeline(lang_code: str = "a") -> Any:
         raise RuntimeError(
             "Kokoro TTS dependencies (kokoro, soundfile, numpy) are not available. "
             "Run via isolated uv:\n"
-            "  uv run --with kokoro --with soundfile --with mlx-whisper --with numpy "
-            "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>"
+            '  uv run --python 3.12 --with "torch<2.8" --with pip --with kokoro --with soundfile --with mlx-whisper --with numpy '
+            "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>\n"
+            "  (Behind a SOCKS proxy, also pass --with socksio.)"
         ) from exc
     pipeline = KPipeline(lang_code=lang_code)
     _KOKORO_PIPELINES[lang_code] = pipeline
@@ -487,8 +491,9 @@ def synthesize_wav_with_kokoro(
         raise RuntimeError(
             "Kokoro TTS dependencies (kokoro, soundfile, numpy) are not available. "
             "Run via isolated uv:\n"
-            "  uv run --with kokoro --with soundfile --with mlx-whisper --with numpy "
-            "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>"
+            '  uv run --python 3.12 --with "torch<2.8" --with pip --with kokoro --with soundfile --with mlx-whisper --with numpy '
+            "scripts/audio-en/pipeline.py --scripts-json <scripts.json> --out-dir <dir>\n"
+            "  (Behind a SOCKS proxy, also pass --with socksio.)"
         ) from exc
 
     pipeline = get_kokoro_pipeline(lang_code=lang_code)
@@ -569,9 +574,10 @@ def run_only_align(args: argparse.Namespace) -> int:
             "waveform": str(out_dir / "waveform.json"),
         },
         "isolatedUvCommand": (
-            f"uv run --with mlx-whisper scripts/audio-en/pipeline.py "
+            f"uv run --python 3.12 --with mlx-whisper scripts/audio-en/pipeline.py "
             f"--only-align {input_m4a} --segment-id {segment_id} --out-dir {args.out_dir}"
         ),
+        "proxyNote": "Behind a SOCKS proxy, also pass --with socksio.",
     }
 
     if args.dry_run:
@@ -692,9 +698,11 @@ def run_full_pipeline(args: argparse.Namespace) -> int:
             "whisperModel": args.whisper_model,
             "waveformBars": args.bars,
             "isolatedUvCommand": (
-                "uv run --with kokoro --with soundfile --with mlx-whisper --with numpy "
+                'uv run --python 3.12 --with "torch<2.8" --with pip '
+                "--with kokoro --with soundfile --with mlx-whisper --with numpy "
                 f"scripts/audio-en/pipeline.py --scripts-json {scripts_path} --out-dir {out_root}"
             ),
+            "proxyNote": "Behind a SOCKS proxy, also pass --with socksio.",
             "segments": planned_segments,
         }
         print(json.dumps(summary, indent=2, ensure_ascii=False))

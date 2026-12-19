@@ -1,5 +1,6 @@
-# Local artboard & NSH build caches
+# Local artboard, offline artifacts & NSH build caches
 .artideck/
+.local/
 .nsh/
 .lody/
 

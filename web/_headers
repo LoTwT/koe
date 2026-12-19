@@ -50,3 +50,9 @@
 
 /facades/:name.:hash.js
   Cache-Control: public, max-age=31536000, immutable
+
+/assets/assets/ja/kana/:name.:hash.m4a
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/assets/ja/words/:name.:hash.m4a
+  Cache-Control: public, max-age=31536000, immutable
