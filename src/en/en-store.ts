@@ -2915,21 +2915,48 @@ export class EnStore {
     // `"idle"`, or `"ended"`, fall through to `playOwnedFrom()` so callers wait
     // for real playback startup before arming any whisper safety timer.
     if (isOwnedActive && this.voicePlayer.state === "playing") {
+      try {
+        this.voicePlayer.seek(target);
+      } catch {
+        this.handleOwnedSeekFailure(segment.audioUrl, target);
+        return { ok: false, currentTimeSec: target };
+      }
       this.setState({ currentTimeSec: target, audioNotice: null });
-      this.voicePlayer.seek(target);
       return { ok: true, currentTimeSec: target };
     }
 
     if (options.autoPlay === false) {
-      this.setState({ currentTimeSec: target });
       if (isOwnedActive) {
-        this.voicePlayer.seek(target);
+        try {
+          this.voicePlayer.seek(target);
+        } catch {
+          this.handleOwnedSeekFailure(segment.audioUrl, target);
+          return { ok: false, currentTimeSec: target };
+        }
       }
+      this.setState({ currentTimeSec: target });
       return { ok: true, currentTimeSec: target };
     }
 
     const ok = await this.playOwnedFrom(segment, target);
     return { ok, currentTimeSec: target };
+  }
+
+  private handleOwnedSeekFailure(audioUrl: string, targetSec: number): void {
+    const currentStage = this.state.stage;
+    const playToken = this.activeOwnedPlayToken ?? ++this.nextPlayToken;
+    this.stopOwnedPlayback();
+    this.emitOwnedPlaybackError(playToken, audioUrl, currentStage);
+    if (!this.disposed) {
+      this.setState({
+        playbackState: "idle",
+        currentTimeSec: targetSec,
+        audioNotice:
+          currentStage === "reveal_ready"
+            ? "音频暂时无法播放，仍可查看精选释义、收藏原句词或使用静音小声跟读。"
+            : "音频暂时无法播放，可直接以静音模式完成本段自评与关键词小选。",
+      });
+    }
   }
 
   private async playOwnedFrom(

@@ -27,6 +27,7 @@ import {
 } from "./build-web.mjs";
 import {
   compilePagesPattern,
+  extractRelativeModuleSpecifiers,
   parseHeadersFile,
   validateHeaders,
   validateManifest,
@@ -160,6 +161,30 @@ describe("_headers parser & strict CSP / cache policy validation (R2, R7)", () =
 
     const res = validateHeaders(realHeaders);
     assert.equal(res.ok, true, `Unexpected errors: ${res.errors.join("; ")}`);
+
+    // PR-10 F1: /index.html must NOT have a redundant rule duplicating /*.html,
+    // and must uniquely match /*.html with a single Cache-Control header.
+    assert.equal(
+      parsed.rules.some((r) => r.path === "/index.html"),
+      false,
+      "web/_headers should not duplicate /index.html alongside /*.html",
+    );
+    const indexMatchingRules = parsed.rules.filter(
+      (r) => r.regExp.test("/index.html") && r.headers.has("cache-control"),
+    );
+    assert.equal(indexMatchingRules.length, 1);
+    assert.equal(indexMatchingRules[0].path, "/*.html");
+    assert.deepEqual(indexMatchingRules[0].headers.get("cache-control"), [
+      "public, max-age=0, must-revalidate",
+    ]);
+
+    const duplicateIndexRule = `${realHeaders}\n/index.html\n  Cache-Control: public, max-age=0, must-revalidate\n`;
+    const dupRes = validateHeaders(duplicateIndexRule);
+    assert.equal(dupRes.ok, false);
+    assert.ok(
+      dupRes.errors.some((e) => e.includes("duplicate Cache-Control")),
+      `Expected duplicate Cache-Control error, got: ${dupRes.errors.join("; ")}`,
+    );
   });
 
   it("R2 regression: rejects rules with multiple '*' wildcards, '*'+':splat', or duplicate ':param'", () => {
@@ -243,16 +268,16 @@ describe("_headers parser & strict CSP / cache policy validation (R2, R7)", () =
     );
 
     const htmlLongMaxAge = realHeaders.replace(
-      "/index.html\n  Cache-Control: public, max-age=0, must-revalidate",
-      "/index.html\n  Cache-Control: public, no-cache, max-age=3600",
+      "/*.html\n  Cache-Control: public, max-age=0, must-revalidate",
+      "/*.html\n  Cache-Control: public, no-cache, max-age=3600",
     );
     const res2 = validateHeaders(htmlLongMaxAge);
     assert.equal(res2.ok, false);
     assert.ok(res2.errors.some((e) => e.includes("max-age must be 0")));
 
     const immutableHtml = realHeaders.replace(
-      "/index.html\n  Cache-Control: public, max-age=0, must-revalidate",
-      "/index.html\n  Cache-Control: public, max-age=31536000, immutable",
+      "/*.html\n  Cache-Control: public, max-age=0, must-revalidate",
+      "/*.html\n  Cache-Control: public, max-age=31536000, immutable",
     );
     assert.equal(validateHeaders(immutableHtml).ok, false);
 
@@ -1130,6 +1155,56 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
         "do-not-delete",
       );
       assert.deepEqual(fs.readdirSync(raceSwapOut), ["koe"]);
+
+      // 7. PR-10 F4: managed target initially exists -> external actor moves/removes it during EXDEV copy -> abort with zero temp remnants.
+      const raceRemovedOut = path.join(tmpBase, "race-removed-out");
+      const raceRemovedSite = path.join(raceRemovedOut, "koe");
+      const raceMovedElsewhere = path.join(tmpBase, "moved-elsewhere");
+      const raceRemovedStaged = path.join(tmpBase, "race-removed-staged");
+      fs.mkdirSync(raceRemovedSite, { recursive: true });
+      fs.mkdirSync(raceRemovedStaged, { recursive: true });
+      fs.writeFileSync(path.join(raceRemovedSite, "index.html"), existingHtml, "utf8");
+      fs.writeFileSync(
+        path.join(raceRemovedSite, MANAGED_BUILD_MARKER_FILE),
+        JSON.stringify({
+          managedBy: MANAGED_BUILD_MARKER_OWNER,
+          appId: KOE_APP_ID,
+          version: 1,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(path.join(raceRemovedStaged, "index.html"), existingHtml, "utf8");
+
+      const raceRemovedFsOps = {
+        ...fs,
+        renameSync(src, dest) {
+          if (src === raceRemovedStaged) {
+            const err = new Error("EXDEV: cross-device link not permitted");
+            err.code = "EXDEV";
+            throw err;
+          }
+          return fs.renameSync(src, dest);
+        },
+        cpSync(src, dest, opts) {
+          fs.cpSync(src, dest, opts);
+          // External actor moves the previously existing managed target directory away mid-copy!
+          fs.renameSync(raceRemovedSite, raceMovedElsewhere);
+        },
+      };
+
+      assert.throws(
+        () =>
+          publishStagedSite({
+            stagedSiteDir: raceRemovedStaged,
+            outDir: raceRemovedOut,
+            siteDir: raceRemovedSite,
+            fsOps: raceRemovedFsOps,
+          }),
+        /Target site directory existence changed during publish preparation/,
+      );
+      assert.equal(fs.existsSync(raceRemovedSite), false);
+      assert.equal(fs.existsSync(raceMovedElsewhere), true);
+      assert.deepEqual(fs.readdirSync(raceRemovedOut), []);
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
@@ -1336,6 +1411,54 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       assert.ok(
         inlineScript.errors.some((e) => e.includes("index.html.gz is out of sync")),
       );
+
+      // PR-10 F2: deleting index.html.gz or index.html.br must be rejected.
+      const missingGz = withSabotage("missing-gz", (dir) => {
+        fs.rmSync(path.join(dir, "index.html.gz"));
+      });
+      assert.equal(missingGz.ok, false);
+      assert.ok(
+        missingGz.errors.some((e) => e.includes("index.html.gz")),
+        `Expected missing index.html.gz error, got: ${missingGz.errors.join("; ")}`,
+      );
+
+      const missingBr = withSabotage("missing-br", (dir) => {
+        fs.rmSync(path.join(dir, "index.html.br"));
+      });
+      assert.equal(missingBr.ok, false);
+      assert.ok(
+        missingBr.errors.some((e) => e.includes("index.html.br")),
+        `Expected missing index.html.br error, got: ${missingBr.errors.join("; ")}`,
+      );
+
+      // PR-10 F3: deleting static `new URL("./...", import.meta.url)` runtime assets
+      // (bootstrap.js / realm.js / web-bridge.js) must be rejected by module graph verification.
+      const extractedDemo = extractRelativeModuleSpecifiers(
+        'const a = new URL("./bootstrap.js", import.meta.url); const b = new URL(`../shared/helper.mjs`,import.meta.url); const ignored = new URL("nsh.wasm", import.meta.url);',
+      );
+      assert.deepEqual(extractedDemo.sort(), [
+        "../shared/helper.mjs",
+        "./bootstrap.js",
+      ]);
+
+      for (const runtimeAsset of ["bootstrap.js", "realm.js", "web-bridge.js"]) {
+        const missingAsset = withSabotage(`missing-${runtimeAsset}`, (dir) => {
+          const browserDir = fs
+            .readdirSync(dir)
+            .find((f) => /^browser\.[0-9a-f]+$/i.test(f));
+          assert.ok(browserDir);
+          fs.rmSync(path.join(dir, browserDir, runtimeAsset));
+        });
+        assert.equal(
+          missingAsset.ok,
+          false,
+          `Expected missing ${runtimeAsset} to fail verifyWebDir`,
+        );
+        assert.ok(
+          missingAsset.errors.some((e) => e.includes(runtimeAsset)),
+          `Expected error mentioning ${runtimeAsset}, got: ${missingAsset.errors.join("; ")}`,
+        );
+      }
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });
     }

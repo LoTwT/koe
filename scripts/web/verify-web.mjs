@@ -538,6 +538,11 @@ export function validateHeaders(text, options = {}) {
       errors.push(`_headers sets no Cache-Control for entrypoint "${entryPath}"`);
       continue;
     }
+    if (ccValues.length > 1) {
+      errors.push(
+        `_headers defines duplicate Cache-Control headers for entrypoint "${entryPath}" (${ccValues.length} matching rules)`,
+      );
+    }
     for (const cc of ccValues) {
       const res = validateRevalidatingCacheControl(cc);
       if (!res.ok) {
@@ -1021,6 +1026,14 @@ export function extractRelativeModuleSpecifiers(source) {
     specifiers.add(match[2]);
   }
 
+  // 4. Static relative URLs anchored to `import.meta.url`:
+  //    `new URL("./...", import.meta.url)` or `new URL("../...", import.meta.url)`
+  for (const match of text.matchAll(
+    /\bnew\s+URL\s*\(\s*(["'`])(\.\.?\/[^"'`\r\n${}]+)\1\s*,\s*import\.meta\.url\s*,?\s*\)/g,
+  )) {
+    specifiers.add(match[2]);
+  }
+
   return [...specifiers];
 }
 
@@ -1087,7 +1100,10 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
         .split(path.sep)
         .join("/");
       resolvedRelativePaths.add(targetRel);
-      if (targetPath.endsWith(".js") && !visited.has(targetPath)) {
+      if (
+        (targetPath.endsWith(".js") || targetPath.endsWith(".mjs")) &&
+        !visited.has(targetPath)
+      ) {
         visited.add(targetPath);
         queue.push(targetPath);
       }
@@ -1568,9 +1584,11 @@ export function verifyWebDir(siteDir) {
     appConfig = htmlResult.appConfig;
     reachableModuleCount = htmlResult.reachableModules.length;
 
-    // Ensure precompressed index.html.gz / index.html.br stay byte-identical.
+    // Require precompressed index.html.gz and index.html.br to exist and stay byte-identical.
     const gzPath = `${indexPath}.gz`;
-    if (fs.existsSync(gzPath)) {
+    if (!fs.existsSync(gzPath) || !fs.statSync(gzPath).isFile()) {
+      errors.push("Missing required precompressed variant: index.html.gz");
+    } else {
       try {
         const unzipped = gunzipSync(fs.readFileSync(gzPath));
         if (!unzipped.equals(htmlBuf)) {
@@ -1583,7 +1601,9 @@ export function verifyWebDir(siteDir) {
       }
     }
     const brPath = `${indexPath}.br`;
-    if (fs.existsSync(brPath)) {
+    if (!fs.existsSync(brPath) || !fs.statSync(brPath).isFile()) {
+      errors.push("Missing required precompressed variant: index.html.br");
+    } else {
       try {
         const unbrotli = brotliDecompressSync(fs.readFileSync(brPath));
         if (!unbrotli.equals(htmlBuf)) {

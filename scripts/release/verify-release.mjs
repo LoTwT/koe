@@ -122,6 +122,37 @@ function parseVersionTuple(dirName) {
   };
 }
 
+function comparePrereleaseAsc(preA, preB) {
+  if (preA === preB) {
+    return 0;
+  }
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  const maxLen = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i >= partsA.length) return -1;
+    if (i >= partsB.length) return 1;
+    const idA = partsA[i];
+    const idB = partsB[i];
+    if (idA === idB) continue;
+    const isNumA = /^\d+$/.test(idA);
+    const isNumB = /^\d+$/.test(idB);
+    if (isNumA && isNumB) {
+      const numA = BigInt(idA);
+      const numB = BigInt(idB);
+      if (numA !== numB) {
+        return numA < numB ? -1 : 1;
+      }
+      continue;
+    }
+    if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    }
+    return idA < idB ? -1 : 1;
+  }
+  return 0;
+}
+
 export function compareBuildToolsVersionsDesc(a, b) {
   const va = parseVersionTuple(a);
   const vb = parseVersionTuple(b);
@@ -131,6 +162,12 @@ export function compareBuildToolsVersionsDesc(a, b) {
     if (va.patch !== vb.patch) return vb.patch - va.patch;
     if (va.prerelease === null && vb.prerelease !== null) return -1;
     if (va.prerelease !== null && vb.prerelease === null) return 1;
+    if (va.prerelease !== null && vb.prerelease !== null) {
+      const preCmp = comparePrereleaseAsc(va.prerelease, vb.prerelease);
+      if (preCmp !== 0) {
+        return -preCmp;
+      }
+    }
     return a < b ? 1 : a > b ? -1 : 0;
   }
   if (va) return -1;

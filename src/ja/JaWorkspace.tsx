@@ -45,7 +45,7 @@ export interface JaAppShellSlotsOptions {
 export function JaWorkspace(props: JaWorkspaceProps) {
   const { store, ctx } = props;
 
-  void store.hydrate();
+  void store.ensureHydrated();
 
   cleanup(() => {
     store.stopAudio();
@@ -212,7 +212,7 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
   const { store, ctx } = props;
   const theme = ctx.theme;
 
-  void store.hydrate();
+  void store.ensureHydrated();
 
   const progressPercent = (): `${number}%` => {
     const pct = Math.min(

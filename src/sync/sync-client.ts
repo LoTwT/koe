@@ -81,6 +81,38 @@ export interface SyncClientOptions {
 
 const VALID_JA_STATUSES = new Set<string>(["new", "learning", "lit"]);
 const VALID_EN_RATINGS = new Set<string>(["again", "hard", "good", "easy"]);
+const ROLLBACK_ERROR_PREFIX = "Failed to roll back snapshot bucket ";
+
+function isSnapshotRollbackError(err: unknown): boolean {
+  return (
+    err instanceof Error && err.message.startsWith(ROLLBACK_ERROR_PREFIX)
+  );
+}
+
+function extractStorageErrorCode(
+  err: unknown,
+  fallback = "STORAGE_IO_ERROR",
+): string {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string" &&
+    (err as { code: string }).code.trim().length > 0
+  ) {
+    return (err as { code: string }).code.trim();
+  }
+  return fallback;
+}
+
+function toStorageIoError(err: unknown): Error {
+  if (err instanceof Error) {
+    return err;
+  }
+  return new Error(
+    typeof err === "string" && err.length > 0 ? err : "Storage I/O error",
+  );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -925,6 +957,7 @@ export class SyncClient {
       return makeSupersededResult();
     }
 
+    try {
     while (true) {
       if (isSuperseded()) {
         return makeSupersededResult();
@@ -1122,7 +1155,24 @@ export class SyncClient {
           let appliedInBatch = 0;
           let rollbackSnapshots: (() => Promise<void>) | null = null;
           if (snapshotsToWrite.length > 0) {
-            const snapWrite = await cardsTx.putSnapshots(snapshotsToWrite);
+            let snapWrite;
+            try {
+              snapWrite = await cardsTx.putSnapshots(snapshotsToWrite);
+            } catch (err) {
+              if (isSnapshotRollbackError(err)) {
+                throw err;
+              }
+              // cardsTx.putSnapshots already rolled back any earlier buckets; outbox stays untouched.
+              return {
+                ok: false as const,
+                error: toStorageIoError(err),
+                code: extractStorageErrorCode(err),
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
+            }
             if (!snapWrite.ok) {
               // cardsTx.putSnapshots atomically rolled back any earlier buckets; outbox stays untouched.
               return {
@@ -1163,7 +1213,16 @@ export class SyncClient {
               if (rollbackSnapshots !== null) {
                 await rollbackSnapshots();
               }
-              throw err;
+              // Snapshots rolled back cleanly; convert non-quota storage I/O error to structured error state.
+              return {
+                ok: false as const,
+                error: toStorageIoError(err),
+                code: extractStorageErrorCode(err),
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
             }
             if (!outboxWrite.ok) {
               if (rollbackSnapshots !== null) {
@@ -1251,7 +1310,20 @@ export class SyncClient {
           last_server_seq: nextServerSeq,
           last_synced_at: syncedAt,
         };
-        const write = await this.storage.writeMeta(nextMeta);
+        let write;
+        try {
+          write = await this.storage.writeMeta(nextMeta);
+        } catch (err) {
+          return {
+            superseded: false as const,
+            write: {
+              ok: false as const,
+              code: extractStorageErrorCode(err),
+              error: toStorageIoError(err),
+            },
+            nextMeta,
+          };
+        }
         return { superseded: false as const, write, nextMeta };
       });
 
@@ -1376,6 +1448,56 @@ export class SyncClient {
           cursor: currentCursor,
         };
       }
+    }
+    } catch (err) {
+      const storageError = toStorageIoError(err);
+      const isRollback = isSnapshotRollbackError(err);
+      const errorCode = extractStorageErrorCode(
+        err,
+        isRollback ? "STORAGE_ROLLBACK_ERROR" : "STORAGE_IO_ERROR",
+      );
+      let latestPending = this.stateValue.pendingCount;
+      try {
+        latestPending = (await this.storage.readOutbox()).length;
+      } catch {
+        // Keep last known pendingCount if reading outbox also fails.
+      }
+      if (isRollback) {
+        setRunState({
+          status: "error",
+          cursor: currentCursor,
+          lastServerSeq: currentServerSeq,
+          pendingCount: latestPending,
+          lastError: storageError.message,
+          lastErrorCode: errorCode,
+        });
+        throw err;
+      }
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
+      if (!setRunState({
+        status: "error",
+        cursor: currentCursor,
+        lastServerSeq: currentServerSeq,
+        pendingCount: latestPending,
+        lastError: storageError.message,
+        lastErrorCode: errorCode,
+      })) {
+        return makeSupersededResult();
+      }
+      return {
+        ok: false,
+        status: "error",
+        batchesSent,
+        acceptedCount,
+        appliedSnapshots,
+        skippedStaleSnapshots,
+        pendingCount: latestPending,
+        cursor: currentCursor,
+        reason: storageError.message,
+        errorCode,
+      };
     }
   }
 

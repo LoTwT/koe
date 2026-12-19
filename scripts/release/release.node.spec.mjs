@@ -705,6 +705,52 @@ describe("verify-release.mjs positive and negative verification suite", () => {
         ["36.0.0", "35.0.0", "9.0.0"],
       );
 
+      // PR-11 F2: SemVer 2.0.0 prerelease numeric identifier comparison & release > prerelease.
+      assert.deepEqual(
+        ["36.0.0-rc.2", "36.0.0-rc.10", "36.0.0"].sort(
+          compareBuildToolsVersionsDesc,
+        ),
+        ["36.0.0", "36.0.0-rc.10", "36.0.0-rc.2"],
+      );
+      assert.ok(compareBuildToolsVersionsDesc("36.0.0-rc.10", "36.0.0-rc.2") < 0);
+      assert.ok(compareBuildToolsVersionsDesc("36.0.0", "36.0.0-rc.10") < 0);
+      assert.deepEqual(
+        [
+          "36.0.0-rc.2",
+          "36.0.0-rc.10",
+          "36.0.0-alpha.1",
+          "36.0.0-alpha.beta",
+          "36.0.0-rc.10.1",
+          "36.0.0",
+        ].sort(compareBuildToolsVersionsDesc),
+        [
+          "36.0.0",
+          "36.0.0-rc.10.1",
+          "36.0.0-rc.10",
+          "36.0.0-rc.2",
+          "36.0.0-alpha.beta",
+          "36.0.0-alpha.1",
+        ],
+      );
+
+      // When only prerelease build-tools exist, findAapt2Binary selects 36.0.0-rc.10 over 36.0.0-rc.2.
+      const preSdkRoot = path.join(sandbox, "pre-sdk");
+      for (const ver of ["36.0.0-rc.2", "36.0.0-rc.10"]) {
+        const bin = path.join(preSdkRoot, "build-tools", ver, "aapt2");
+        fs.mkdirSync(path.dirname(bin), { recursive: true });
+        fs.writeFileSync(bin, "#!/bin/sh\n", "utf8");
+        fs.chmodSync(bin, 0o755);
+      }
+      const foundPre = findAapt2Binary({
+        env: { ANDROID_HOME: preSdkRoot, PATH: "" },
+        homedir: sandbox,
+      });
+      assert.equal(foundPre.error, null);
+      assert.equal(
+        foundPre.bin,
+        path.join(preSdkRoot, "build-tools", "36.0.0-rc.10", "aapt2"),
+      );
+
       const foundSdk = findAapt2Binary({
         env: { ANDROID_HOME: sdkRoot, PATH: "" },
         homedir: sandbox,

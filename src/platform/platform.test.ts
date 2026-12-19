@@ -921,6 +921,125 @@ test("Regression Fix R4.2: mid-registration listener throw unsubscribes prior li
   voicePlayer.dispose();
 });
 
+test("Regression Fix R4.3: synchronous error callback inside player.on('error', cb) unsubscribes returned handle, skips initial seek on disposed player, and emits onError once", async () => {
+  const runCase = async (configuredDefaultRate: number | undefined) => {
+    const expectedDefaultRate = configuredDefaultRate ?? 1.0;
+    let createCount = 0;
+    let firstDisposed = false;
+    let firstSeekCount = 0;
+    let firstPlayCount = 0;
+    const activeSubscriptions = new Map<string, Set<(...args: any[]) => void>>();
+    const openedRates: number[] = [];
+
+    const countRemainingSubs = (): number => {
+      let total = 0;
+      for (const set of activeSubscriptions.values()) {
+        total += set.size;
+      }
+      return total;
+    };
+
+    const voicePlayer = createVoicePlayer({
+      ...(configuredDefaultRate !== undefined
+        ? { defaultRate: configuredDefaultRate }
+        : {}),
+      createPlayer: (src, opts) => {
+        openedRates.push(opts?.rate ?? 1.0);
+        const idx = createCount++;
+        if (idx === 0) {
+          return {
+            on(event: string, listener: (...args: any[]) => void) {
+              let set = activeSubscriptions.get(event);
+              if (!set) {
+                set = new Set();
+                activeSubscriptions.set(event, set);
+              }
+              set.add(listener);
+              const unsub = () => {
+                set!.delete(listener);
+              };
+              if (event === "error") {
+                // Synchronously invoke error callback BEFORE returning `unsub`.
+                listener({
+                  code: "sync-init-error",
+                  message: "Immediate native init error inside on('error')",
+                });
+              }
+              return unsub;
+            },
+            async play() {
+              firstPlayCount += 1;
+            },
+            preload() {},
+            pause() {},
+            seek() {
+              firstSeekCount += 1;
+            },
+            volume: opts?.volume ?? 1,
+            rate: opts?.rate ?? 1,
+            loop: opts?.loop ?? false,
+            currentTime: 0,
+            duration: 5,
+            state: "idle",
+            dispose() {
+              firstDisposed = true;
+            },
+          };
+        }
+        return new FakeAudioPlayer(src, opts, []);
+      },
+    });
+
+    const emittedErrors: Array<{
+      code: string;
+      message: string;
+      src: string | null;
+    }> = [];
+    voicePlayer.onError((err, src) => {
+      emittedErrors.push({ code: err.code, message: err.message, src });
+    });
+
+    const enSrc = "https://koe-cdn.eruoo.dev/en/clip-r43.m4a";
+    await voicePlayer.play(enSrc, { rate: 0.85, startAt: 2.5 });
+
+    // Disposed synchronously; initial seek() and play() MUST NOT run; zero residual subscriptions; onError once.
+    expect(firstDisposed).toBe(true);
+    expect(firstSeekCount).toBe(0);
+    expect(firstPlayCount).toBe(0);
+    expect(countRemainingSubs()).toBe(0);
+    expect(emittedErrors).toEqual([
+      {
+        code: "sync-init-error",
+        message: "Immediate native init error inside on('error')",
+        src: enSrc,
+      },
+    ]);
+
+    const snap = voicePlayer.getSnapshot();
+    expect(snap.src).toBeNull();
+    expect(snap.state).toBe("idle");
+    expect(snap.currentTime).toBe(0);
+    expect(snap.rate).toBe(expectedDefaultRate);
+    expect(snap.lastError).toEqual({
+      code: "sync-init-error",
+      message: "Immediate native init error inside on('error')",
+    });
+
+    // Retry without explicit rate recovers cleanly at expectedDefaultRate.
+    await voicePlayer.play(enSrc);
+    expect(openedRates).toEqual([0.85, expectedDefaultRate]);
+    expect(voicePlayer.getSnapshot().src).toBe(enSrc);
+    expect(voicePlayer.getSnapshot().state).toBe("playing");
+    expect(voicePlayer.getSnapshot().rate).toBe(expectedDefaultRate);
+    expect(emittedErrors).toHaveLength(1);
+
+    voicePlayer.dispose();
+  };
+
+  await runCase(undefined);
+  await runCase(1.15);
+});
+
 test("VoicePlayer: real NSH AudioPlayer trace verifies close-before-open, rate/seek, and endAudio", async () => {
   const app = await open("./audio.harness.tsx");
 
