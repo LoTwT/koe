@@ -307,7 +307,13 @@ export class VoicePlayer {
 
       this.attachPlayerListeners(player, src, instanceGen);
 
-      if (startAt !== undefined && startAt > 0) {
+      if (
+        startAt !== undefined &&
+        startAt > 0 &&
+        this.instanceGeneration === instanceGen &&
+        this.activePlayer === player &&
+        !this.activePlayerDisposed
+      ) {
         player.seek(startAt);
       }
     } catch (err) {
@@ -532,65 +538,97 @@ export class VoicePlayer {
     instanceGen: number,
   ): void {
     // Bind `this.activeUnsubs` BEFORE registering the first listener so that if any
-    // mid-registration `player.on(...)` throws, `disposeActivePlayer()` unsubscribes
-    // every previously registered listener cleanly.
+    // mid-registration `player.on(...)` throws or synchronously fires an error event,
+    // `disposeActivePlayer()` unsubscribes every previously registered listener cleanly.
     const unsubs: Array<() => void> = [];
     this.activeUnsubs = unsubs;
 
-    unsubs.push(
-      player.on("load", (load) => {
-        if (this.instanceGeneration !== instanceGen) {
-          return;
+    const register = (unsub: () => void): boolean => {
+      if (
+        this.instanceGeneration !== instanceGen ||
+        this.activePlayer !== player
+      ) {
+        try {
+          unsub();
+        } catch {
+          // Ignore teardown errors from already-disposed players.
         }
-        this.durationSec = load.duration;
-        this.emitProgress();
-        this.emitState();
-      }),
-    );
+        return false;
+      }
+      unsubs.push(unsub);
+      return true;
+    };
 
-    unsubs.push(
-      player.on("progress", (progress) => {
-        if (this.instanceGeneration !== instanceGen) {
-          return;
-        }
-        this.currentTimeSec = progress.currentTime;
-        if (Number.isFinite(progress.duration)) {
-          this.durationSec = progress.duration;
-        }
-        this.emitProgress();
-        this.emitState();
-      }),
-    );
+    if (
+      !register(
+        player.on("load", (load) => {
+          if (this.instanceGeneration !== instanceGen) {
+            return;
+          }
+          this.durationSec = load.duration;
+          this.emitProgress();
+          this.emitState();
+        }),
+      )
+    ) {
+      return;
+    }
 
-    unsubs.push(
-      player.on("buffer", (buffer) => {
-        if (this.instanceGeneration !== instanceGen) {
-          return;
-        }
-        this.isBuffering = buffer.buffering;
-        this.emitState();
-      }),
-    );
+    if (
+      !register(
+        player.on("progress", (progress) => {
+          if (this.instanceGeneration !== instanceGen) {
+            return;
+          }
+          this.currentTimeSec = progress.currentTime;
+          if (Number.isFinite(progress.duration)) {
+            this.durationSec = progress.duration;
+          }
+          this.emitProgress();
+          this.emitState();
+        }),
+      )
+    ) {
+      return;
+    }
 
-    unsubs.push(
-      player.on("end", () => {
-        if (this.instanceGeneration !== instanceGen) {
-          return;
-        }
-        this.currentState = "ended";
-        this.isBuffering = false;
-        if (Number.isFinite(this.durationSec)) {
-          this.currentTimeSec = this.durationSec;
-        }
-        this.emitProgress();
-        this.emitState();
-        for (const listener of this.endListeners) {
-          listener(src);
-        }
-      }),
-    );
+    if (
+      !register(
+        player.on("buffer", (buffer) => {
+          if (this.instanceGeneration !== instanceGen) {
+            return;
+          }
+          this.isBuffering = buffer.buffering;
+          this.emitState();
+        }),
+      )
+    ) {
+      return;
+    }
 
-    unsubs.push(
+    if (
+      !register(
+        player.on("end", () => {
+          if (this.instanceGeneration !== instanceGen) {
+            return;
+          }
+          this.currentState = "ended";
+          this.isBuffering = false;
+          if (Number.isFinite(this.durationSec)) {
+            this.currentTimeSec = this.durationSec;
+          }
+          this.emitProgress();
+          this.emitState();
+          for (const listener of this.endListeners) {
+            listener(src);
+          }
+        }),
+      )
+    ) {
+      return;
+    }
+
+    register(
       player.on("error", (error) => {
         const opSeq = this.activeInstancePlayOpSeq;
         if (this.initializingOpSeq === opSeq) {

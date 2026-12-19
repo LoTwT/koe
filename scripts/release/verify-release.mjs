@@ -109,17 +109,65 @@ function defaultExecCmd(command, args) {
   };
 }
 
+const SEMVER_BUILD_METADATA_RE = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+
 function parseVersionTuple(dirName) {
-  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$/.exec(dirName);
+  const plusIdx = dirName.indexOf("+");
+  let coreAndPre = dirName;
+  if (plusIdx !== -1) {
+    const buildMetadata = dirName.slice(plusIdx + 1);
+    if (!SEMVER_BUILD_METADATA_RE.test(buildMetadata)) {
+      return null;
+    }
+    coreAndPre = dirName.slice(0, plusIdx);
+  }
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(
+    coreAndPre,
+  );
   if (!match) {
+    return null;
+  }
+  const prerelease = match[4] ?? null;
+  if (prerelease !== null && prerelease.split(".").some((part) => part.length === 0)) {
     return null;
   }
   return {
     major: Number(match[1]),
     minor: Number(match[2] ?? 0),
     patch: Number(match[3] ?? 0),
-    prerelease: match[4] ?? null,
+    prerelease,
   };
+}
+
+function comparePrereleaseAsc(preA, preB) {
+  if (preA === preB) {
+    return 0;
+  }
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  const maxLen = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i >= partsA.length) return -1;
+    if (i >= partsB.length) return 1;
+    const idA = partsA[i];
+    const idB = partsB[i];
+    if (idA === idB) continue;
+    const isNumA = /^\d+$/.test(idA);
+    const isNumB = /^\d+$/.test(idB);
+    if (isNumA && isNumB) {
+      const numA = BigInt(idA);
+      const numB = BigInt(idB);
+      if (numA !== numB) {
+        return numA < numB ? -1 : 1;
+      }
+      continue;
+    }
+    if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    }
+    return idA < idB ? -1 : 1;
+  }
+  return 0;
 }
 
 export function compareBuildToolsVersionsDesc(a, b) {
@@ -131,6 +179,12 @@ export function compareBuildToolsVersionsDesc(a, b) {
     if (va.patch !== vb.patch) return vb.patch - va.patch;
     if (va.prerelease === null && vb.prerelease !== null) return -1;
     if (va.prerelease !== null && vb.prerelease === null) return 1;
+    if (va.prerelease !== null && vb.prerelease !== null) {
+      const preCmp = comparePrereleaseAsc(va.prerelease, vb.prerelease);
+      if (preCmp !== 0) {
+        return -preCmp;
+      }
+    }
     return a < b ? 1 : a > b ? -1 : 0;
   }
   if (va) return -1;

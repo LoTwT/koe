@@ -81,6 +81,38 @@ export interface SyncClientOptions {
 
 const VALID_JA_STATUSES = new Set<string>(["new", "learning", "lit"]);
 const VALID_EN_RATINGS = new Set<string>(["again", "hard", "good", "easy"]);
+const ROLLBACK_ERROR_PREFIX = "Failed to roll back snapshot bucket ";
+
+function isSnapshotRollbackError(err: unknown): boolean {
+  return (
+    err instanceof Error && err.message.startsWith(ROLLBACK_ERROR_PREFIX)
+  );
+}
+
+function extractStorageErrorCode(
+  err: unknown,
+  fallback = "STORAGE_IO_ERROR",
+): string {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string" &&
+    (err as { code: string }).code.trim().length > 0
+  ) {
+    return (err as { code: string }).code.trim();
+  }
+  return fallback;
+}
+
+function toStorageIoError(err: unknown): Error {
+  if (err instanceof Error) {
+    return err;
+  }
+  return new Error(
+    typeof err === "string" && err.length > 0 ? err : "Storage I/O error",
+  );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -770,8 +802,46 @@ export class SyncClient {
       return true;
     };
 
+    let currentCursor = this.stateValue.cursor;
+    let currentServerSeq = this.stateValue.lastServerSeq;
+    let batchesSent = 0;
+    let acceptedCount = 0;
+    let appliedSnapshots = 0;
+    let skippedStaleSnapshots = 0;
+
+    const makeSupersededResult = async (): Promise<SyncRunResult> => {
+      let pendingCount = this.stateValue.pendingCount;
+      let cursor = this.stateValue.cursor;
+      try {
+        const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
+        pendingCount = reconciled.pendingCount;
+        cursor = reconciled.cursor;
+      } catch {
+        // Degrade safely if storage reads fail while reconciling a superseded run,
+        // preserving the newer configuration state and still returning CONFIG_CHANGED.
+      }
+      return {
+        ok: false,
+        status: this.stateValue.status,
+        batchesSent,
+        acceptedCount,
+        appliedSnapshots,
+        skippedStaleSnapshots,
+        pendingCount,
+        cursor,
+        reason: "config_changed",
+        errorCode: "CONFIG_CHANGED",
+      };
+    };
+
+    try {
     const initialOutbox = await this.storage.readOutbox();
     const initialMeta = await this.storage.readMeta();
+    currentCursor = initialMeta.sync_cursor;
+    currentServerSeq = initialMeta.last_server_seq;
+    if (isSuperseded()) {
+      return makeSupersededResult();
+    }
 
     const configured =
       frozenConfig.apiBaseUrl.length > 0 && frozenConfig.token.length > 0;
@@ -854,19 +924,7 @@ export class SyncClient {
 
     const deviceResult = await getOrCreateDeviceId(this.storage);
     if (isSuperseded()) {
-      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
-      return {
-        ok: false,
-        status: this.stateValue.status,
-        batchesSent: 0,
-        acceptedCount: 0,
-        appliedSnapshots: 0,
-        skippedStaleSnapshots: 0,
-        pendingCount: reconciled.pendingCount,
-        cursor: reconciled.cursor,
-        reason: "config_changed",
-        errorCode: "CONFIG_CHANGED",
-      };
+      return makeSupersededResult();
     }
     if (!deviceResult.persisted && deviceResult.quotaError) {
       setRunState({
@@ -890,28 +948,8 @@ export class SyncClient {
     }
 
     let meta = await this.storage.readMeta();
-    let currentCursor = meta.sync_cursor;
-    let currentServerSeq = meta.last_server_seq;
-    let batchesSent = 0;
-    let acceptedCount = 0;
-    let appliedSnapshots = 0;
-    let skippedStaleSnapshots = 0;
-
-    const makeSupersededResult = async (): Promise<SyncRunResult> => {
-      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
-      return {
-        ok: false,
-        status: this.stateValue.status,
-        batchesSent,
-        acceptedCount,
-        appliedSnapshots,
-        skippedStaleSnapshots,
-        pendingCount: reconciled.pendingCount,
-        cursor: reconciled.cursor,
-        reason: "config_changed",
-        errorCode: "CONFIG_CHANGED",
-      };
-    };
+    currentCursor = meta.sync_cursor;
+    currentServerSeq = meta.last_server_seq;
 
     if (!setRunState({
       status: "syncing",
@@ -1122,7 +1160,24 @@ export class SyncClient {
           let appliedInBatch = 0;
           let rollbackSnapshots: (() => Promise<void>) | null = null;
           if (snapshotsToWrite.length > 0) {
-            const snapWrite = await cardsTx.putSnapshots(snapshotsToWrite);
+            let snapWrite;
+            try {
+              snapWrite = await cardsTx.putSnapshots(snapshotsToWrite);
+            } catch (err) {
+              if (isSnapshotRollbackError(err)) {
+                throw err;
+              }
+              // cardsTx.putSnapshots already rolled back any earlier buckets; outbox stays untouched.
+              return {
+                ok: false as const,
+                error: toStorageIoError(err),
+                code: extractStorageErrorCode(err),
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
+            }
             if (!snapWrite.ok) {
               // cardsTx.putSnapshots atomically rolled back any earlier buckets; outbox stays untouched.
               return {
@@ -1163,7 +1218,16 @@ export class SyncClient {
               if (rollbackSnapshots !== null) {
                 await rollbackSnapshots();
               }
-              throw err;
+              // Snapshots rolled back cleanly; convert non-quota storage I/O error to structured error state.
+              return {
+                ok: false as const,
+                error: toStorageIoError(err),
+                code: extractStorageErrorCode(err),
+                remainingCount: latestOutbox.length,
+                removedInBatch: 0,
+                appliedInBatch: 0,
+                skippedInBatch,
+              };
             }
             if (!outboxWrite.ok) {
               if (rollbackSnapshots !== null) {
@@ -1251,7 +1315,20 @@ export class SyncClient {
           last_server_seq: nextServerSeq,
           last_synced_at: syncedAt,
         };
-        const write = await this.storage.writeMeta(nextMeta);
+        let write;
+        try {
+          write = await this.storage.writeMeta(nextMeta);
+        } catch (err) {
+          return {
+            superseded: false as const,
+            write: {
+              ok: false as const,
+              code: extractStorageErrorCode(err),
+              error: toStorageIoError(err),
+            },
+            nextMeta,
+          };
+        }
         return { superseded: false as const, write, nextMeta };
       });
 
@@ -1376,6 +1453,56 @@ export class SyncClient {
           cursor: currentCursor,
         };
       }
+    }
+    } catch (err) {
+      const storageError = toStorageIoError(err);
+      const isRollback = isSnapshotRollbackError(err);
+      const errorCode = extractStorageErrorCode(
+        err,
+        isRollback ? "STORAGE_ROLLBACK_ERROR" : "STORAGE_IO_ERROR",
+      );
+      let latestPending = this.stateValue.pendingCount;
+      try {
+        latestPending = (await this.storage.readOutbox()).length;
+      } catch {
+        // Keep last known pendingCount if reading outbox also fails.
+      }
+      if (isRollback) {
+        setRunState({
+          status: "error",
+          cursor: currentCursor,
+          lastServerSeq: currentServerSeq,
+          pendingCount: latestPending,
+          lastError: storageError.message,
+          lastErrorCode: errorCode,
+        });
+        throw err;
+      }
+      if (isSuperseded()) {
+        return makeSupersededResult();
+      }
+      if (!setRunState({
+        status: "error",
+        cursor: currentCursor,
+        lastServerSeq: currentServerSeq,
+        pendingCount: latestPending,
+        lastError: storageError.message,
+        lastErrorCode: errorCode,
+      })) {
+        return makeSupersededResult();
+      }
+      return {
+        ok: false,
+        status: "error",
+        batchesSent,
+        acceptedCount,
+        appliedSnapshots,
+        skippedStaleSnapshots,
+        pendingCount: latestPending,
+        cursor: currentCursor,
+        reason: storageError.message,
+        errorCode,
+      };
     }
   }
 

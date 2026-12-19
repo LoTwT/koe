@@ -492,10 +492,10 @@ export function publishStagedSite({
     throw new Error(preSwapSafety.reason);
   }
   const preSwapIdentity = readDirIdentity(siteDir, fsOps);
-  if (!initialIdentity.exists && preSwapIdentity.exists) {
+  if (initialIdentity.exists !== preSwapIdentity.exists) {
     cleanupReady();
     throw new Error(
-      `Refusing to overwrite target site directory that appeared during publish preparation: ${siteDir}`,
+      `Target site directory existence changed during publish preparation: ${siteDir}`,
     );
   }
   if (

@@ -1,3 +1,4 @@
+import { mount, signal, View } from "nsh";
 import { expect, open, test } from "nsh/test";
 import type {
   JaKanaEvent,
@@ -25,6 +26,9 @@ import {
   submitQuizAnswer,
 } from "./ja-quiz.ts";
 import { createJaStore } from "./ja-store.ts";
+import { JaSidebarExtra, JaWorkspace } from "./JaWorkspace.tsx";
+import type { ChannelSlotContext } from "../shell/ChannelWorkspaces.tsx";
+import { resolveTheme } from "../theme/index.ts";
 
 const FORBIDDEN_ANXIETY_AND_EN_TERMS = [
   "打卡",
@@ -1293,6 +1297,123 @@ test("N4 regression: delayed failure on Q1 never pollutes Q2 feedback badge and 
   expect(store.roundSaveFailureCount()).toBe(0);
   expect(store.storageNotice()).toBeNull();
 
+  store.dispose();
+  vp.dispose();
+});
+
+test("PR-5 F1 regression: desktop JaWorkspace + JaSidebarExtra simultaneous mount deduplicates initial hydration to 1 persistence read while preserving reloadFromStorage and sync refresh", async () => {
+  const seeded = makeSeededStorage([
+    makeJaSnapshot("ja:kana:a", 3, 10),
+    makeJaSnapshot("ja:kana:i", 1, 11),
+  ]);
+  const map = new Map<string, string>(Object.entries(seeded));
+  let keysReadCount = 0;
+  let outboxReadCount = 0;
+
+  const countingBackend: StorageBackend = {
+    async getItem(key) {
+      if (key === "outbox") {
+        outboxReadCount += 1;
+      }
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      keysReadCount += 1;
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend: countingBackend });
+  const syncClient = createSyncClient({
+    storage,
+    networkClient: createNetworkClient({
+      isOnline: () => true,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            accepted_event_ids: [],
+            snapshots: [makeJaSnapshot("ja:kana:u", 3, 12)],
+            cursor: 12,
+            server_seq: 12,
+          } satisfies SyncResponse),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    }),
+    apiBaseUrl: "https://koe-api.eruoo.dev",
+    token: "f1-token",
+  });
+  await syncClient.hydrate();
+
+  // Reset counters right before mounting desktop JA components.
+  keysReadCount = 0;
+  outboxReadCount = 0;
+
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+
+  const theme = signal(resolveTheme("light", "ja"));
+  const isDesktop = signal(true);
+  const ctx: ChannelSlotContext = {
+    channel: "ja",
+    theme,
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    isDesktop,
+  };
+
+  // Mount BOTH JaWorkspace and JaSidebarExtra simultaneously on desktop.
+  const unmount = mount(() => (
+    <View style={{ flex: 1 }}>
+      <JaWorkspace store={store} ctx={ctx} />
+      <JaSidebarExtra store={store} ctx={ctx} />
+    </View>
+  ));
+
+  await store.ensureHydrated();
+  await store.flushPendingWrites();
+
+  // Both components called ensureHydrated(), yet initial persisted read ran strictly ONCE.
+  expect(store.hydrated()).toBe(true);
+  expect(store.litCount()).toBe(1);
+  expect(keysReadCount).toBe(1);
+  expect(outboxReadCount).toBe(1);
+
+  // Repeated ensureHydrated() after initial load MUST NOT re-read storage.
+  await Promise.all([store.ensureHydrated(), store.ensureHydrated()]);
+  expect(keysReadCount).toBe(1);
+  expect(outboxReadCount).toBe(1);
+
+  // Explicit reloadFromStorage() still performs a fresh read.
+  await store.reloadFromStorage();
+  expect(keysReadCount).toBe(2);
+  expect(outboxReadCount).toBe(2);
+
+  // Sync completion subscriber callback still triggers a storage reload and updates litCount.
+  const syncRes = await syncClient.syncNow();
+  expect(syncRes.ok).toBe(true);
+  await store.flushPendingWrites();
+  expect(store.litCount()).toBe(2);
+  expect(keysReadCount).toBeGreaterThanOrEqual(3);
+
+  unmount();
   store.dispose();
   vp.dispose();
 });

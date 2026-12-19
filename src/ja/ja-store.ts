@@ -235,6 +235,7 @@ export class JaStore {
   private eventFactoryPromise: Promise<
     (input: ReviewEventInput) => JaKanaEvent
   > | null = null;
+  private initialHydratePromise: Promise<void> | null = null;
   private writeQueueTail: Promise<void> = Promise.resolve();
   private roundCounter = 0;
   private audioOpSeq = 0;
@@ -393,6 +394,28 @@ export class JaStore {
         this.clearActivePlaybackIfStopped();
       }
     });
+  }
+
+  /**
+   * Ensures initial persisted hydration runs at most once across concurrent or
+   * repeated mount callers (e.g. desktop `JaWorkspace` + `JaSidebarExtra`).
+   * Shares the in-flight initial Promise and returns immediately once hydrated,
+   * while preserving explicit `reloadFromStorage()` and sync subscriber reloads.
+   */
+  ensureHydrated(): Promise<void> {
+    if (this.disposed || this.hydrated()) {
+      return Promise.resolve();
+    }
+    if (this.initialHydratePromise !== null) {
+      return this.initialHydratePromise;
+    }
+    const promise = this.hydrate().finally(() => {
+      if (this.initialHydratePromise === promise) {
+        this.initialHydratePromise = null;
+      }
+    });
+    this.initialHydratePromise = promise;
+    return promise;
   }
 
   async hydrate(): Promise<void> {
@@ -746,6 +769,7 @@ export class JaStore {
       return;
     }
     this.disposed = true;
+    this.initialHydratePromise = null;
     this.navigationEpoch += 1;
     this.activeSettlingEpoch = null;
     this.audioOpSeq += 1;

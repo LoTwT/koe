@@ -1644,3 +1644,135 @@ test("Pure unit check: normalizeVocabLemma, buildEnVocabEntityId, matchVocabNote
   const projected = projectEnVocabStates(new Map(), []);
   expect(projected.size).toBe(0);
 });
+
+test("PR-8 F1 regression: synchronous seek() throw when reusing playing VoicePlayer stops EN audio, emits onPlaybackError, switches whisper shadowing to silent fallback, and returns { ok: false }", async () => {
+  const seg = EN_SEED_SCRIPTS[0];
+  const manifest = buildSingleSegmentManifest(seg);
+  const timings = buildAlignedTimingsForSegment(seg);
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifest),
+    [timingsCacheKey(seg.id)]: JSON.stringify(
+      createCachedAssetEnvelope(timings, {
+        assetPath: "en/seg01/word_timings.json",
+        manifestVersion: EN_SEED_PACK_SCHEMA_VERSION,
+      }),
+    ),
+  });
+  const storage = createKoeStorage({ backend });
+
+  let throwOnNextSeek = false;
+  let disposedCount = 0;
+  const voicePlayer = createVoicePlayer({
+    createPlayer: (): AudioPlayerLike => {
+      let currentTime = 0;
+      let rate = 1.0;
+      let volume = 1.0;
+      let loop = false;
+      let state: AudioPlayerState = "idle";
+      return {
+        on: (() => () => {}) as AudioPlayerLike["on"],
+        async play() {
+          state = "playing";
+        },
+        preload() {},
+        pause() {
+          state = "paused";
+        },
+        seek(sec: number) {
+          if (throwOnNextSeek) {
+            throwOnNextSeek = false;
+            throw new Error("Simulated native seek failure");
+          }
+          currentTime = sec;
+        },
+        get volume() {
+          return volume;
+        },
+        set volume(v: number) {
+          volume = v;
+        },
+        get rate() {
+          return rate;
+        },
+        set rate(r: number) {
+          rate = r;
+        },
+        get loop() {
+          return loop;
+        },
+        set loop(l: boolean) {
+          loop = l;
+        },
+        get currentTime() {
+          return currentTime;
+        },
+        get duration() {
+          return seg.estimatedDurationSec;
+        },
+        get state() {
+          return state;
+        },
+        dispose() {
+          disposedCount += 1;
+          state = "idle";
+        },
+      };
+    },
+  });
+
+  const store = createEnStore({ storage, voicePlayer });
+  await store.hydrate();
+  store.selectSegment(seg.id, { enterBlind: true });
+  await store.setSelfRating("partial");
+  await store.selectKeywordChoice(0);
+  expect(await store.enterRevealStep()).toBe(true);
+
+  const timeline = buildWordTimeline({
+    segmentId: seg.id,
+    sentences: seg.sentences,
+    durationSec: seg.estimatedDurationSec,
+    timings,
+  });
+
+  const playbackErrors: Array<{ src: string | null; stage: string }> = [];
+  const whisper = createWhisperShadowingController({
+    sentences: timeline.sentences,
+    hasAudio: true,
+    pauseDurationMs: 3000,
+    silentSentenceDurationMs: 500,
+    onPlaySentence: (_sentence, startSec) => store.playSegmentFrom(startSec),
+    onPauseAudio: () => store.pausePlayback(),
+    onStateChange: () => {},
+  });
+  const unsubErr = store.onPlaybackError((ev) => {
+    playbackErrors.push(ev);
+    whisper.notifyAudioError();
+  });
+
+  // 1. Start playing so VoicePlayer is genuinely in "playing" state and EN owns it.
+  whisper.start(0);
+  await new Promise((r) => setTimeout(r, 10));
+  expect(voicePlayer.state).toBe("playing");
+  expect(whisper.getState().phase).toBe("playing_sentence");
+  expect(whisper.getState().silentFallback).toBe(false);
+
+  // 2. Arm synchronous seek() throw on the reused playing player, then seek via playSegmentFrom().
+  throwOnNextSeek = true;
+  const targetSec = timeline.sentences[1]?.startSec ?? 4.5;
+  const seekRes = await store.playSegmentFrom(targetSec);
+
+  expect(seekRes.ok).toBe(false);
+  expect(seekRes.currentTimeSec).toBe(Number(targetSec.toFixed(3)));
+  expect(voicePlayer.state).toBe("idle");
+  expect(voicePlayer.src).toBeNull();
+  expect(disposedCount).toBe(1);
+  expect(playbackErrors).toHaveLength(1);
+  expect(playbackErrors[0]?.stage).toBe("reveal_ready");
+  expect(whisper.getState().silentFallback).toBe(true);
+  expect(store.getState().playbackState).toBe("idle");
+  expect(store.getState().audioNotice).toContain("音频暂时无法播放");
+
+  unsubErr();
+  whisper.dispose();
+  store.dispose();
+});

@@ -653,6 +653,165 @@ describe("koe client <-> Cloudflare Worker SQLite E2E sync", () => {
     }
   });
 
+  it("Scenario 3b (PR-11 F1): real in-flight Phase 3 concurrent interleaving converges both devices with zero lost events and zero double-counting", async () => {
+    const cluster = createSyncE2eCluster();
+    try {
+      const deviceA = await cluster.createDevice({
+        name: "device-a",
+        randomFill: 0x3a,
+        now: () => T0 + 150_000,
+      });
+      const deviceB = await cluster.createDevice({
+        name: "device-b",
+        randomFill: 0x3b,
+        now: () => T0 + 150_000,
+      });
+
+      // Establish shared baseline (ja:ka listen -> seq 1) on both devices.
+      const seedEvent = deviceA.makeEvent({
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "ja:ka",
+        kind: "ja_kana_listen",
+        payload: { source: "chart" },
+        occurred_at: T0,
+      });
+      await deviceA.syncClient.enqueueEvent(seedEvent);
+      assert.equal((await deviceA.syncClient.syncNow()).ok, true);
+      assert.equal((await deviceB.syncClient.syncNow()).ok, true);
+
+      // Both devices enqueue concurrent updates touching shared entity `ja:ka` plus disjoint entities.
+      const eventA1 = deviceA.makeEvent({
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "ja:ka",
+        kind: "ja_kana_quiz",
+        payload: { correct: true, hint_used: false },
+        occurred_at: T0 + 10_000,
+      });
+      const eventA2 = deviceA.makeEvent({
+        channel: "en",
+        entity_type: "en_vocab",
+        entity_id: "en:interleave",
+        kind: "en_vocab_collect",
+        payload: {
+          word: "interleave",
+          clip_id: "en-clip-07",
+          gloss: "alternate steps of concurrent operations",
+        },
+        occurred_at: T0 + 12_000,
+      });
+
+      const eventB1 = deviceB.makeEvent({
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "ja:ka",
+        kind: "ja_kana_quiz",
+        payload: { correct: true, hint_used: false },
+        occurred_at: T0 + 20_000,
+      });
+      const eventB2 = deviceB.makeEvent({
+        channel: "ja",
+        entity_type: "ja_kana",
+        entity_id: "ja:ki",
+        kind: "ja_kana_listen",
+        payload: { source: "drill" },
+        occurred_at: T0 + 25_000,
+      });
+
+      await deviceA.syncClient.enqueueEvents([eventA1, eventA2]);
+      await deviceB.syncClient.enqueueEvents([eventB1, eventB2]);
+
+      // Pause Device A right before Phase 3 (snapshot upsert + downstream pull) via SqliteD1Fixture.onBeforeBatch.
+      let releaseDeviceAPhase3;
+      let phase3PausedCount = 0;
+      const deviceAPausedBeforePhase3 = new Promise((resolve) => {
+        cluster.fixture.onBeforeBatch = async (ctx) => {
+          const isDeviceAPhase3 =
+            phase3PausedCount === 0 &&
+            ctx.statements.some(
+              (s) =>
+                s.sql.includes("INSERT INTO entity_snapshots") &&
+                s.params[0] === "en:interleave",
+            );
+          if (isDeviceAPhase3) {
+            phase3PausedCount += 1;
+            resolve();
+            await new Promise((resume) => {
+              releaseDeviceAPhase3 = resume;
+            });
+          }
+        };
+      });
+
+      // Start Device A sync -> completes Phase 1 & Phase 2, then pauses right before Phase 3.
+      const syncAPromise = deviceA.syncClient.syncNow();
+      await deviceAPausedBeforePhase3;
+      assert.equal(phase3PausedCount, 1);
+
+      // While Device A is suspended before Phase 3, Device B runs a complete sync (Phase 1 -> 2 -> 3).
+      // Device B inserts its events at higher server_seq and writes newer snapshot watermarks.
+      const syncB1 = await deviceB.syncClient.syncNow();
+      assert.equal(syncB1.ok, true);
+      assert.equal(syncB1.status, "synced");
+      assert.equal(syncB1.acceptedCount, 2);
+      assert.equal(syncB1.pendingCount, 0);
+
+      // Resume Device A to execute its delayed Phase 3 (watermark guard prevents regressing ja:ka).
+      releaseDeviceAPhase3();
+      const syncA1 = await syncAPromise;
+      assert.equal(syncA1.ok, true);
+      assert.equal(syncA1.status, "synced");
+      assert.equal(syncA1.acceptedCount, 2);
+      assert.equal(syncA1.pendingCount, 0);
+
+      // Follow-up pull on both devices ensures full cursor & snapshot convergence.
+      const syncA2 = await deviceA.syncClient.syncNow();
+      const syncB2 = await deviceB.syncClient.syncNow();
+      assert.equal(syncA2.ok, true);
+      assert.equal(syncB2.ok, true);
+      assert.equal(syncA2.cursor, syncB2.cursor);
+      assert.equal(syncA2.pendingCount, 0);
+      assert.equal(syncB2.pendingCount, 0);
+
+      // Server review_events has strictly 5 unique events (1 seed + 2 A + 2 B): zero lost, zero duplicated.
+      const totalEventsInDb = Number(
+        cluster.fixture.raw
+          .prepare("SELECT COUNT(*) AS cnt FROM review_events")
+          .get().cnt,
+      );
+      assert.equal(totalEventsInDb, 5);
+
+      // Both devices converge bit-for-bit on all 3 entities.
+      const snapsA = await deviceA.storage.getAllSnapshots();
+      const snapsB = await deviceB.storage.getAllSnapshots();
+      assert.equal(snapsA.length, 3);
+      assert.deepEqual(snapsA, snapsB);
+      assert.equal(JSON.stringify(snapsA), JSON.stringify(snapsB));
+
+      // Shared entity `ja:ka` reflects exact seed(1) + quizA(2) + quizB(3), zero regression & zero double-count.
+      const kaA = await deviceA.storage.getSnapshot("ja:ka");
+      const kaB = await deviceB.storage.getSnapshot("ja:ka");
+      assert.equal(kaA.state.status, "lit");
+      assert.equal(kaA.state.box, 3);
+      assert.equal(kaA.state.seen_count, 3);
+      assert.equal(kaA.state.correct_count, 2);
+      assert.equal(kaA.state.streak, 2);
+      assert.deepEqual(kaB, kaA);
+
+      // Disjoint entities from both devices exist identically on both sides.
+      const interleaveB = await deviceB.storage.getSnapshot("en:interleave");
+      assert.ok(interleaveB && interleaveB.state.word === "interleave");
+      const kiA = await deviceA.storage.getSnapshot("ja:ki");
+      assert.ok(kiA && kiA.state.seen_count === 1);
+
+      assert.deepEqual(await deviceA.storage.readOutbox(), []);
+      assert.deepEqual(await deviceB.storage.readOutbox(), []);
+    } finally {
+      cluster.close();
+    }
+  });
+
   it("Scenario 4: dual-token rotation (PRIMARY -> SECONDARY) and 401 rejection preserving Outbox", async () => {
     const cluster = createSyncE2eCluster();
     try {

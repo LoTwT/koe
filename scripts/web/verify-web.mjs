@@ -538,6 +538,11 @@ export function validateHeaders(text, options = {}) {
       errors.push(`_headers sets no Cache-Control for entrypoint "${entryPath}"`);
       continue;
     }
+    if (ccValues.length > 1) {
+      errors.push(
+        `_headers defines duplicate Cache-Control headers for entrypoint "${entryPath}" (${ccValues.length} matching rules)`,
+      );
+    }
     for (const cc of ccValues) {
       const res = validateRevalidatingCacheControl(cc);
       if (!res.ok) {
@@ -1014,19 +1019,145 @@ export function extractRelativeModuleSpecifiers(source) {
     specifiers.add(match[2]);
   }
 
-  // 3. Dynamic `import("./...")`, `import('./...')`, or ``import(`./...`)``
+  // 3. Dynamic `import("./...")`, `import('./...')`, or static ``import(`./...`)``
+  //    Ordinary single/double-quoted literals allow `$` (e.g. `./missing$1.js`);
+  //    template literals allow `$` except `${` interpolation expressions.
   for (const match of text.matchAll(
-    /(?<![.\w$])import\s*\(\s*(["'`])(\.\.?\/[^"'`\r\n${}]+)\1\s*\)/g,
+    /(?<![.\w$])import\s*\(\s*(["'])(\.\.?\/(?:(?!\1)[^\r\n])+)\1\s*\)/g,
   )) {
     specifiers.add(match[2]);
+  }
+  for (const match of text.matchAll(
+    /(?<![.\w$])import\s*\(\s*`(\.\.?\/(?:(?!\$\{)[^`\r\n])+)`\s*\)/g,
+  )) {
+    specifiers.add(match[1]);
+  }
+
+  // 4. Static relative URLs anchored to `import.meta.url`:
+  //    `new URL("./...", import.meta.url)`, `new URL('../...', import.meta.url)`,
+  //    or static ``new URL(`./...`, import.meta.url)`` (allowing `$`, excluding `${`).
+  for (const match of text.matchAll(
+    /\bnew\s+URL\s*\(\s*(["'])(\.\.?\/(?:(?!\1)[^\r\n])+)\1\s*,\s*import\.meta\.url\s*,?\s*\)/g,
+  )) {
+    specifiers.add(match[2]);
+  }
+  for (const match of text.matchAll(
+    /\bnew\s+URL\s*\(\s*`(\.\.?\/(?:(?!\$\{)[^`\r\n])+)`\s*,\s*import\.meta\.url\s*,?\s*\)/g,
+  )) {
+    specifiers.add(match[1]);
   }
 
   return [...specifiers];
 }
 
+function isPathInsideDir(dirPath, candidatePath) {
+  return (
+    candidatePath === dirPath ||
+    candidatePath.startsWith(`${dirPath}${path.sep}`)
+  );
+}
+
+function toSiteRelativePosix(normalizedSite, absPath) {
+  return path.relative(normalizedSite, absPath).split(path.sep).join("/");
+}
+
+/**
+ * Verify that `candidatePath` and every intermediate directory inside `normalizedSite`
+ * resolve strictly within `realSiteDir` (rejecting escaping symlinks, directory
+ * symlinks / symlink cycles, and broken links).
+ *
+ * @param {string} normalizedSite
+ * @param {string} realSiteDir
+ * @param {string} candidatePath
+ */
+function inspectContainedModuleFile(normalizedSite, realSiteDir, candidatePath) {
+  if (!isPathInsideDir(normalizedSite, candidatePath)) {
+    return { ok: false, reason: "outside_lexical" };
+  }
+
+  // Check every intermediate directory segment inside siteDir first so escaping
+  // or cyclic directory symlinks (e.g. `loop -> ..` or `sub -> outside`) are
+  // always rejected even before checking the leaf file.
+  const relSegments = path
+    .relative(normalizedSite, candidatePath)
+    .split(path.sep)
+    .filter(Boolean);
+  let cursor = normalizedSite;
+  for (let i = 0; i < relSegments.length - 1; i += 1) {
+    cursor = path.join(cursor, relSegments[i]);
+    let segLstat;
+    try {
+      segLstat = fs.lstatSync(cursor);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return { ok: false, reason: "missing" };
+      }
+      return {
+        ok: false,
+        reason: "unreadable",
+        detail: err?.message ?? String(err),
+      };
+    }
+    if (segLstat.isSymbolicLink()) {
+      let realSeg;
+      try {
+        realSeg = fs.realpathSync(cursor);
+      } catch {
+        return { ok: false, reason: "broken_symlink" };
+      }
+      if (!isPathInsideDir(realSiteDir, realSeg)) {
+        return { ok: false, reason: "symlink_escape" };
+      }
+      // Disallow in-site directory symlinks to prevent alias cycles like `loop -> ..`.
+      return { ok: false, reason: "directory_symlink" };
+    }
+    if (!segLstat.isDirectory()) {
+      return { ok: false, reason: "missing" };
+    }
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(candidatePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: "unreadable", detail: err?.message ?? String(err) };
+  }
+
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(candidatePath);
+  } catch {
+    return {
+      ok: false,
+      reason: lstat.isSymbolicLink() ? "broken_symlink" : "missing",
+    };
+  }
+  if (!isPathInsideDir(realSiteDir, realTarget)) {
+    return { ok: false, reason: "symlink_escape" };
+  }
+
+  let targetStat;
+  try {
+    targetStat = fs.statSync(realTarget);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (!targetStat.isFile()) {
+    return { ok: false, reason: "not_a_file" };
+  }
+
+  return { ok: true, realTarget };
+}
+
 /**
  * Traverse all relative ESM imports reachable from the given entry JS files and
- * verify every referenced module exists inside `siteDir`.
+ * verify every referenced module exists inside `siteDir` without escaping via symlinks.
+ * Deduplicates by normalized site-relative module URL path so symlinked file aliases
+ * at distinct URLs (e.g. `a/mod.js` and `b/mod.js -> ../a/mod.js`) each validate
+ * relative dependencies against their own module URL directory.
  *
  * @param {string} siteDir
  * @param {string[]} entryFilePaths
@@ -1034,6 +1165,16 @@ export function extractRelativeModuleSpecifiers(source) {
  */
 export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
   const normalizedSite = path.resolve(siteDir);
+  let realSiteDir;
+  try {
+    realSiteDir = fs.realpathSync(normalizedSite);
+  } catch (err) {
+    errors.push(
+      `Unable to resolve site directory "${normalizedSite}": ${err?.message ?? err}`,
+    );
+    return new Set();
+  }
+
   const visited = new Set();
   const queue = [];
   const resolvedRelativePaths = new Set();
@@ -1041,18 +1182,33 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
   for (const entryPath of entryFilePaths) {
     if (!entryPath) continue;
     const abs = path.resolve(entryPath);
-    if (!visited.has(abs) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      visited.add(abs);
+    const checked = inspectContainedModuleFile(normalizedSite, realSiteDir, abs);
+    if (!checked.ok) {
+      if (checked.reason === "symlink_escape" || checked.reason === "outside_lexical") {
+        errors.push(`Entry module escapes site directory: "${entryPath}"`);
+      } else if (checked.reason === "directory_symlink") {
+        errors.push(
+          `Entry module traverses disallowed directory symlink: "${entryPath}"`,
+        );
+      } else if (checked.reason === "broken_symlink") {
+        errors.push(`Entry module is a broken symlink: "${entryPath}"`);
+      } else {
+        errors.push(
+          `Missing or invalid entry module (${checked.reason}): "${entryPath}"`,
+        );
+      }
+      continue;
+    }
+    const entryRel = toSiteRelativePosix(normalizedSite, abs);
+    if (!visited.has(entryRel)) {
+      visited.add(entryRel);
       queue.push(abs);
     }
   }
 
   while (queue.length > 0) {
     const currentFile = queue.shift();
-    const relFromSite = path
-      .relative(normalizedSite, currentFile)
-      .split(path.sep)
-      .join("/");
+    const relFromSite = toSiteRelativePosix(normalizedSite, currentFile);
     resolvedRelativePaths.add(relFromSite);
 
     let code;
@@ -1067,28 +1223,42 @@ export function verifyModuleDependencyGraph(siteDir, entryFilePaths, errors) {
     for (const spec of specifiers) {
       const cleanSpec = spec.split(/[?#]/)[0];
       const targetPath = path.resolve(path.dirname(currentFile), cleanSpec);
-      if (
-        targetPath !== normalizedSite &&
-        !targetPath.startsWith(`${normalizedSite}${path.sep}`)
-      ) {
-        errors.push(
-          `Module "${relFromSite}" imports path outside site directory: "${spec}"`,
-        );
+      const checked = inspectContainedModuleFile(
+        normalizedSite,
+        realSiteDir,
+        targetPath,
+      );
+      if (!checked.ok) {
+        if (checked.reason === "outside_lexical") {
+          errors.push(
+            `Module "${relFromSite}" imports path outside site directory: "${spec}"`,
+          );
+        } else if (checked.reason === "symlink_escape") {
+          errors.push(
+            `Module "${relFromSite}" references symlink escaping site directory: "${spec}"`,
+          );
+        } else if (checked.reason === "directory_symlink") {
+          errors.push(
+            `Module "${relFromSite}" traverses disallowed directory symlink: "${spec}"`,
+          );
+        } else if (checked.reason === "broken_symlink") {
+          errors.push(
+            `Module "${relFromSite}" references broken symlink: "${spec}"`,
+          );
+        } else {
+          errors.push(
+            `Missing runtime dependency imported by "${relFromSite}": "${spec}"`,
+          );
+        }
         continue;
       }
-      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-        errors.push(
-          `Missing runtime dependency imported by "${relFromSite}": "${spec}"`,
-        );
-        continue;
-      }
-      const targetRel = path
-        .relative(normalizedSite, targetPath)
-        .split(path.sep)
-        .join("/");
+      const targetRel = toSiteRelativePosix(normalizedSite, targetPath);
       resolvedRelativePaths.add(targetRel);
-      if (targetPath.endsWith(".js") && !visited.has(targetPath)) {
-        visited.add(targetPath);
+      if (
+        (targetPath.endsWith(".js") || targetPath.endsWith(".mjs")) &&
+        !visited.has(targetRel)
+      ) {
+        visited.add(targetRel);
         queue.push(targetPath);
       }
     }
@@ -1568,9 +1738,11 @@ export function verifyWebDir(siteDir) {
     appConfig = htmlResult.appConfig;
     reachableModuleCount = htmlResult.reachableModules.length;
 
-    // Ensure precompressed index.html.gz / index.html.br stay byte-identical.
+    // Require precompressed index.html.gz and index.html.br to exist and stay byte-identical.
     const gzPath = `${indexPath}.gz`;
-    if (fs.existsSync(gzPath)) {
+    if (!fs.existsSync(gzPath) || !fs.statSync(gzPath).isFile()) {
+      errors.push("Missing required precompressed variant: index.html.gz");
+    } else {
       try {
         const unzipped = gunzipSync(fs.readFileSync(gzPath));
         if (!unzipped.equals(htmlBuf)) {
@@ -1583,7 +1755,9 @@ export function verifyWebDir(siteDir) {
       }
     }
     const brPath = `${indexPath}.br`;
-    if (fs.existsSync(brPath)) {
+    if (!fs.existsSync(brPath) || !fs.statSync(brPath).isFile()) {
+      errors.push("Missing required precompressed variant: index.html.br");
+    } else {
       try {
         const unbrotli = brotliDecompressSync(fs.readFileSync(brPath));
         if (!unbrotli.equals(htmlBuf)) {

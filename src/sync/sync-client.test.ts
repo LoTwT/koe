@@ -1768,3 +1768,480 @@ test("Regression Fix R3: configure() while putSnapshots() is in flight rolls bac
     expect(client.getState().pendingCount).toBe(0);
   }
 });
+
+test("Regression PR-C1 F1: non-quota storage I/O errors during writeOutbox/putSnapshots/writeMeta roll back snapshots, transition to error state, and recover cleanly", async () => {
+  const candidates = ["ja:a", "ja:i", "ja:u", "ja:e", "ja:o"];
+  const byBucket = new Map<string, string>();
+  for (const id of candidates) {
+    const key = cardBucketKey(id);
+    if (!byBucket.has(key)) {
+      byBucket.set(key, id);
+    }
+  }
+  const sorted = Array.from(byBucket.entries()).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const [firstBucketKey, firstEntity] = sorted[0];
+  const [secondBucketKey, secondEntity] = sorted[1];
+
+  // Part A: writeOutbox() throws a plain non-quota I/O error -> rolls back both snapshot buckets,
+  // sets status="error" (never stuck in "syncing"), returns structured { ok: false, status: "error" },
+  // and succeeds cleanly after storage recovers.
+  {
+    const base = createMemoryBackend();
+    let failOutboxTrimOnce = false;
+
+    const flakyBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === "outbox" && failOutboxTrimOnce) {
+          failOutboxTrimOnce = false;
+          const err = new Error("EIO: transient disk write failure") as Error & {
+            code: string;
+          };
+          err.code = "EIO";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000018",
+      now: () => 1_700_000_000_000,
+    });
+    const ev1 = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: firstEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+    const ev2 = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: secondEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev1.event_id, ev2.event_id],
+            snapshots: [
+              makeJaSnapshot(firstEntity, 10, 2),
+              makeJaSnapshot(secondEntity, 11, 2),
+            ],
+            cursor: 11,
+            server_seq: 11,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    await client.enqueueEvents([ev1, ev2]);
+    failOutboxTrimOnce = true;
+
+    const failedRun = await client.syncNow();
+    expect(failedRun.ok).toBe(false);
+    expect(failedRun.status).toBe("error");
+    expect(failedRun.errorCode).toBe("EIO");
+    expect(failedRun.reason).toContain("EIO: transient disk write failure");
+    expect(failedRun.appliedSnapshots).toBe(0);
+    expect(failedRun.acceptedCount).toBe(0);
+    expect(failedRun.pendingCount).toBe(2);
+    expect(failedRun.cursor).toBe(0);
+
+    // Client MUST transition to "error" (never stay stuck in "syncing").
+    expect(client.getState().status).toBe("error");
+    expect(client.getState().lastErrorCode).toBe("EIO");
+    expect(client.getState().lastError).toContain("EIO: transient disk write failure");
+    expect(client.getState().pendingCount).toBe(2);
+
+    // Both written snapshot buckets MUST be rolled back and outbox preserved intact.
+    expect(await base.getItem(firstBucketKey)).toBeNull();
+    expect(await base.getItem(secondBucketKey)).toBeNull();
+    expect(await storage.getAllSnapshots()).toHaveLength(0);
+    expect((await storage.readOutbox()).map((e) => e.event_id)).toEqual([
+      ev1.event_id,
+      ev2.event_id,
+    ]);
+    expect((await storage.readMeta()).sync_cursor).toBe(0);
+
+    // Once storage recovers, retrying syncNow() succeeds completely.
+    const recoveredRun = await client.syncNow();
+    expect(recoveredRun.ok).toBe(true);
+    expect(recoveredRun.status).toBe("synced");
+    expect(recoveredRun.acceptedCount).toBe(2);
+    expect(recoveredRun.appliedSnapshots).toBe(2);
+    expect(recoveredRun.pendingCount).toBe(0);
+    expect(recoveredRun.cursor).toBe(11);
+    expect(client.getState().status).toBe("synced");
+    expect(client.getState().lastError).toBeNull();
+    expect(client.getState().lastErrorCode).toBeNull();
+    expect((await storage.getSnapshot(firstEntity))?.last_seq).toBe(10);
+    expect((await storage.getSnapshot(secondEntity))?.last_seq).toBe(11);
+    expect(await storage.readOutbox()).toHaveLength(0);
+  }
+
+  // Part B: putSnapshots() 2nd bucket throws a plain I/O error -> 1st bucket rolled back, status="error", then recovers.
+  {
+    const base = createMemoryBackend();
+    let failSecondBucketOnce = true;
+
+    const flakyBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === secondBucketKey && failSecondBucketOnce) {
+          failSecondBucketOnce = false;
+          throw new Error("Simulated snapshot bucket I/O error");
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000019",
+      now: () => 1_700_000_000_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: firstEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [ev.event_id],
+            snapshots: [
+              makeJaSnapshot(firstEntity, 10, 2),
+              makeJaSnapshot(secondEntity, 11, 2),
+            ],
+            cursor: 11,
+            server_seq: 11,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    await client.enqueueEvent(ev);
+    const failedRun = await client.syncNow();
+    expect(failedRun.ok).toBe(false);
+    expect(failedRun.status).toBe("error");
+    expect(failedRun.errorCode).toBe("STORAGE_IO_ERROR");
+    expect(client.getState().status).toBe("error");
+    expect(await base.getItem(firstBucketKey)).toBeNull();
+    expect(await storage.readOutbox()).toHaveLength(1);
+
+    const recovered = await client.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.status).toBe("synced");
+    expect(client.getState().status).toBe("synced");
+  }
+
+  // Part C: writeMeta() throws a plain I/O error -> status="error" (not stuck in "syncing"), then recovers.
+  {
+    const base = createMemoryBackend();
+    let metaWriteCount = 0;
+
+    const flakyBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === "meta") {
+          metaWriteCount += 1;
+          // Write #1 is getOrCreateDeviceId; fail write #2 (sync cursor advance).
+          if (metaWriteCount === 2) {
+            throw new Error("Simulated meta write I/O error");
+          }
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const makeEvent = createReviewEventFactory({
+      deviceId: "dev_01J00000000000000000000020",
+      now: () => 1_700_000_000_000,
+    });
+    const ev = makeEvent({
+      channel: "ja",
+      entity_type: "ja_kana",
+      entity_id: firstEntity,
+      kind: "ja_kana_quiz",
+      payload: { correct: true },
+    });
+
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as SyncRequest;
+          return Response.json({
+            accepted_event_ids: req.events.map((e) => e.event_id),
+            snapshots: [makeJaSnapshot(firstEntity, 10, 2)],
+            cursor: 10,
+            server_seq: 10,
+          } satisfies SyncResponse);
+        },
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    await client.enqueueEvent(ev);
+    const failedRun = await client.syncNow();
+    expect(failedRun.ok).toBe(false);
+    expect(failedRun.status).toBe("error");
+    expect(failedRun.errorCode).toBe("STORAGE_IO_ERROR");
+    expect(client.getState().status).toBe("error");
+    expect(client.getState().lastError).toContain("Simulated meta write I/O error");
+
+    const recovered = await client.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.status).toBe("synced");
+    expect(recovered.cursor).toBe(10);
+    expect(client.getState().status).toBe("synced");
+  }
+});
+
+test("Regression Fix R1 (Round 1): init storage I/O failures (readOutbox/readMeta/initial device_id writeMeta) return error state and config-change reconcile EIO still returns CONFIG_CHANGED", async () => {
+  // Part A: Initial readOutbox() throws EIO -> syncNow() returns structured status="error" (never rejects or stays "idle").
+  {
+    const base = createMemoryBackend();
+    let failReadOutboxOnce = true;
+    const flakyBackend: StorageBackend = {
+      async getItem(key) {
+        if (key === "outbox" && failReadOutboxOnce) {
+          failReadOutboxOnce = false;
+          const err = new Error("EIO on initial readOutbox") as Error & { code: string };
+          err.code = "EIO";
+          throw err;
+        }
+        return base.getItem(key);
+      },
+      setItem: (k, v) => base.setItem(k, v),
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [],
+            snapshots: [],
+            cursor: 0,
+            server_seq: 0,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    const failed = await client.syncNow();
+    expect(failed.ok).toBe(false);
+    expect(failed.status).toBe("error");
+    expect(failed.errorCode).toBe("EIO");
+    expect(client.getState().status).toBe("error");
+    expect(client.getState().lastErrorCode).toBe("EIO");
+
+    const recovered = await client.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.status).toBe("synced");
+  }
+
+  // Part B: Initial readMeta() throws EIO -> syncNow() returns structured status="error".
+  {
+    const base = createMemoryBackend();
+    let failReadMetaOnce = true;
+    const flakyBackend: StorageBackend = {
+      async getItem(key) {
+        if (key === "meta" && failReadMetaOnce) {
+          failReadMetaOnce = false;
+          const err = new Error("EIO on initial readMeta") as Error & { code: string };
+          err.code = "EIO";
+          throw err;
+        }
+        return base.getItem(key);
+      },
+      setItem: (k, v) => base.setItem(k, v),
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [],
+            snapshots: [],
+            cursor: 0,
+            server_seq: 0,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    const failed = await client.syncNow();
+    expect(failed.ok).toBe(false);
+    expect(failed.status).toBe("error");
+    expect(failed.errorCode).toBe("EIO");
+    expect(client.getState().status).toBe("error");
+    expect(client.getState().lastError).toContain("EIO on initial readMeta");
+
+    const recovered = await client.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.status).toBe("synced");
+  }
+
+  // Part C: Initial getOrCreateDeviceId() writeMeta() throws EIO -> syncNow() returns structured status="error".
+  {
+    const base = createMemoryBackend();
+    let failDeviceMetaWriteOnce = true;
+    const flakyBackend: StorageBackend = {
+      getItem: (k) => base.getItem(k),
+      async setItem(key, value) {
+        if (key === "meta" && failDeviceMetaWriteOnce) {
+          failDeviceMetaWriteOnce = false;
+          const err = new Error("EIO on initial device_id writeMeta") as Error & {
+            code: string;
+          };
+          err.code = "EIO";
+          throw err;
+        }
+        return base.setItem(key, value);
+      },
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async () =>
+          Response.json({
+            accepted_event_ids: [],
+            snapshots: [],
+            cursor: 0,
+            server_seq: 0,
+          } satisfies SyncResponse),
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "tok",
+    });
+
+    const failed = await client.syncNow();
+    expect(failed.ok).toBe(false);
+    expect(failed.status).toBe("error");
+    expect(failed.errorCode).toBe("EIO");
+    expect(client.getState().status).toBe("error");
+    expect(client.getState().lastError).toContain("EIO on initial device_id writeMeta");
+
+    const recovered = await client.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(recovered.status).toBe("synced");
+  }
+
+  // Part D: Config changes mid-sync AND subsequent reconcile reads persistently throw EIO ->
+  // syncNow() MUST NOT reject; it preserves the new config state and returns CONFIG_CHANGED.
+  {
+    const base = createMemoryBackend();
+    let failAllStorageReads = false;
+    let fetchEntered!: () => void;
+    const fetchEnteredPromise = new Promise<void>((resolve) => {
+      fetchEntered = resolve;
+    });
+    let releaseFetch!: () => void;
+
+    const flakyBackend: StorageBackend = {
+      async getItem(key) {
+        if (failAllStorageReads) {
+          const err = new Error("Persistent EIO during reconcile") as Error & {
+            code: string;
+          };
+          err.code = "EIO";
+          throw err;
+        }
+        return base.getItem(key);
+      },
+      setItem: (k, v) => base.setItem(k, v),
+      removeItem: (k) => base.removeItem(k),
+      keys: () => base.keys(),
+      clear: () => base.clear(),
+    };
+
+    const storage = createKoeStorage({ backend: flakyBackend });
+    const client = createSyncClient({
+      storage,
+      networkClient: createNetworkClient({
+        isOnline: () => true,
+        fetchFn: async (_url, init) => {
+          fetchEntered();
+          await new Promise<void>((resolve) => {
+            releaseFetch = resolve;
+            init?.signal?.addEventListener("abort", () => resolve());
+          });
+          throw new Error("aborted");
+        },
+      }),
+      apiBaseUrl: "https://koe-api.eruoo.dev",
+      token: "old-token",
+    });
+
+    const syncPromise = client.syncNow();
+    await fetchEnteredPromise;
+
+    // Storage starts failing persistently, then user clears/changes sync config mid-flight.
+    failAllStorageReads = true;
+    client.configure({ token: "" });
+    expect(client.getState().configured).toBe(false);
+    expect(client.getState().status).toBe("idle");
+
+    releaseFetch();
+    const run = await syncPromise;
+
+    expect(run.ok).toBe(false);
+    expect(run.errorCode).toBe("CONFIG_CHANGED");
+    expect(run.reason).toBe("config_changed");
+    // Newer config state MUST be preserved (not overwritten to "error" or "syncing").
+    expect(client.getState().configured).toBe(false);
+    expect(client.getState().status).toBe("idle");
+    expect(client.getState().lastError).toBeNull();
+  }
+});
