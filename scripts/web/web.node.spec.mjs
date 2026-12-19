@@ -31,6 +31,7 @@ import {
   parseHeadersFile,
   validateHeaders,
   validateManifest,
+  verifyModuleDependencyGraph,
   verifyWebDir,
 } from "./verify-web.mjs";
 
@@ -1461,6 +1462,102 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
       }
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });
+    }
+  });
+
+  it("Fix R2 (Round 1): verifyModuleDependencyGraph rejects escaping symlinks (./linked.js) and detects missing $-containing static specifiers (./missing$1.js)", () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "koe-web-r2-"));
+    try {
+      const siteDir = path.join(sandbox, "site");
+      fs.mkdirSync(siteDir, { recursive: true });
+
+      const outsideFile = path.join(sandbox, "outside-secret.js");
+      fs.writeFileSync(outsideFile, "export const leaked = true;\n", "utf8");
+
+      // 1. Escaping symlink ./linked.js referenced via new URL("./linked.js", import.meta.url)
+      const linkedPath = path.join(siteDir, "linked.js");
+      fs.symlinkSync(outsideFile, linkedPath);
+      const entrySymlink = path.join(siteDir, "entry-symlink.js");
+      fs.writeFileSync(
+        entrySymlink,
+        'const u = new URL("./linked.js", import.meta.url);\nexport default u;\n',
+        "utf8",
+      );
+
+      const symlinkErrors = [];
+      verifyModuleDependencyGraph(siteDir, [entrySymlink], symlinkErrors);
+      assert.ok(
+        symlinkErrors.some(
+          (e) => e.includes("symlink escaping site directory") && e.includes("./linked.js"),
+        ),
+        `Expected symlink escape error for ./linked.js, got: ${symlinkErrors.join("; ")}`,
+      );
+
+      // 2. Escaping intermediate directory symlink (./sub/inside.js -> outside dir)
+      const outsideSubDir = path.join(sandbox, "outside-dir");
+      fs.mkdirSync(outsideSubDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideSubDir, "inside.js"), "export {};\n", "utf8");
+      fs.symlinkSync(outsideSubDir, path.join(siteDir, "sub"));
+      const entryDirSymlink = path.join(siteDir, "entry-dir-symlink.js");
+      fs.writeFileSync(
+        entryDirSymlink,
+        'import "./sub/inside.js";\n',
+        "utf8",
+      );
+      const dirSymlinkErrors = [];
+      verifyModuleDependencyGraph(siteDir, [entryDirSymlink], dirSymlinkErrors);
+      assert.ok(
+        dirSymlinkErrors.some(
+          (e) =>
+            e.includes("symlink escaping site directory") &&
+            e.includes("./sub/inside.js"),
+        ),
+        `Expected symlink escape error for ./sub/inside.js, got: ${dirSymlinkErrors.join("; ")}`,
+      );
+
+      // 3. Static relative paths containing `$` (e.g. ./missing$1.js) in single/double/template literals
+      //    must be extracted and rejected when missing, while dynamic `${...}` templates stay ignored.
+      const extracted = extractRelativeModuleSpecifiers(
+        [
+          'const a = new URL("./missing$1.js", import.meta.url);',
+          "const b = new URL('./missing$2.js', import.meta.url);",
+          "const c = new URL(`./missing$3.js`, import.meta.url);",
+          'const d = import("./dyn$4.js");',
+          "const e = import(`./dyn$5.js`);",
+          "const ignored1 = new URL(`./${dynamic}.js`, import.meta.url);",
+          "const ignored2 = import(`./${dynamic}.js`);",
+        ].join("\n"),
+      );
+      assert.deepEqual(extracted.sort(), [
+        "./dyn$4.js",
+        "./dyn$5.js",
+        "./missing$1.js",
+        "./missing$2.js",
+        "./missing$3.js",
+      ]);
+
+      const entryDollar = path.join(siteDir, "entry-dollar.js");
+      fs.writeFileSync(
+        entryDollar,
+        'const u = new URL("./missing$1.js", import.meta.url);\nconst t = new URL(`./missing$2.js`, import.meta.url);\nexport { u, t };\n',
+        "utf8",
+      );
+      const dollarErrors = [];
+      verifyModuleDependencyGraph(siteDir, [entryDollar], dollarErrors);
+      assert.ok(
+        dollarErrors.some(
+          (e) => e.includes("Missing runtime dependency") && e.includes("./missing$1.js"),
+        ),
+        `Expected missing dependency error for ./missing$1.js, got: ${dollarErrors.join("; ")}`,
+      );
+      assert.ok(
+        dollarErrors.some(
+          (e) => e.includes("Missing runtime dependency") && e.includes("./missing$2.js"),
+        ),
+        `Expected missing dependency error for ./missing$2.js, got: ${dollarErrors.join("; ")}`,
+      );
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
 });

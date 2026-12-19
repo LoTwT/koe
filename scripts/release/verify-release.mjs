@@ -109,16 +109,33 @@ function defaultExecCmd(command, args) {
   };
 }
 
+const SEMVER_BUILD_METADATA_RE = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+
 function parseVersionTuple(dirName) {
-  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$/.exec(dirName);
+  const plusIdx = dirName.indexOf("+");
+  let coreAndPre = dirName;
+  if (plusIdx !== -1) {
+    const buildMetadata = dirName.slice(plusIdx + 1);
+    if (!SEMVER_BUILD_METADATA_RE.test(buildMetadata)) {
+      return null;
+    }
+    coreAndPre = dirName.slice(0, plusIdx);
+  }
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(
+    coreAndPre,
+  );
   if (!match) {
+    return null;
+  }
+  const prerelease = match[4] ?? null;
+  if (prerelease !== null && prerelease.split(".").some((part) => part.length === 0)) {
     return null;
   }
   return {
     major: Number(match[1]),
     minor: Number(match[2] ?? 0),
     patch: Number(match[3] ?? 0),
-    prerelease: match[4] ?? null,
+    prerelease,
   };
 }
 

@@ -802,8 +802,46 @@ export class SyncClient {
       return true;
     };
 
+    let currentCursor = this.stateValue.cursor;
+    let currentServerSeq = this.stateValue.lastServerSeq;
+    let batchesSent = 0;
+    let acceptedCount = 0;
+    let appliedSnapshots = 0;
+    let skippedStaleSnapshots = 0;
+
+    const makeSupersededResult = async (): Promise<SyncRunResult> => {
+      let pendingCount = this.stateValue.pendingCount;
+      let cursor = this.stateValue.cursor;
+      try {
+        const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
+        pendingCount = reconciled.pendingCount;
+        cursor = reconciled.cursor;
+      } catch {
+        // Degrade safely if storage reads fail while reconciling a superseded run,
+        // preserving the newer configuration state and still returning CONFIG_CHANGED.
+      }
+      return {
+        ok: false,
+        status: this.stateValue.status,
+        batchesSent,
+        acceptedCount,
+        appliedSnapshots,
+        skippedStaleSnapshots,
+        pendingCount,
+        cursor,
+        reason: "config_changed",
+        errorCode: "CONFIG_CHANGED",
+      };
+    };
+
+    try {
     const initialOutbox = await this.storage.readOutbox();
     const initialMeta = await this.storage.readMeta();
+    currentCursor = initialMeta.sync_cursor;
+    currentServerSeq = initialMeta.last_server_seq;
+    if (isSuperseded()) {
+      return makeSupersededResult();
+    }
 
     const configured =
       frozenConfig.apiBaseUrl.length > 0 && frozenConfig.token.length > 0;
@@ -886,19 +924,7 @@ export class SyncClient {
 
     const deviceResult = await getOrCreateDeviceId(this.storage);
     if (isSuperseded()) {
-      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
-      return {
-        ok: false,
-        status: this.stateValue.status,
-        batchesSent: 0,
-        acceptedCount: 0,
-        appliedSnapshots: 0,
-        skippedStaleSnapshots: 0,
-        pendingCount: reconciled.pendingCount,
-        cursor: reconciled.cursor,
-        reason: "config_changed",
-        errorCode: "CONFIG_CHANGED",
-      };
+      return makeSupersededResult();
     }
     if (!deviceResult.persisted && deviceResult.quotaError) {
       setRunState({
@@ -922,28 +948,8 @@ export class SyncClient {
     }
 
     let meta = await this.storage.readMeta();
-    let currentCursor = meta.sync_cursor;
-    let currentServerSeq = meta.last_server_seq;
-    let batchesSent = 0;
-    let acceptedCount = 0;
-    let appliedSnapshots = 0;
-    let skippedStaleSnapshots = 0;
-
-    const makeSupersededResult = async (): Promise<SyncRunResult> => {
-      const reconciled = await this.reconcilePersistedMetricsForCurrentConfig();
-      return {
-        ok: false,
-        status: this.stateValue.status,
-        batchesSent,
-        acceptedCount,
-        appliedSnapshots,
-        skippedStaleSnapshots,
-        pendingCount: reconciled.pendingCount,
-        cursor: reconciled.cursor,
-        reason: "config_changed",
-        errorCode: "CONFIG_CHANGED",
-      };
-    };
+    currentCursor = meta.sync_cursor;
+    currentServerSeq = meta.last_server_seq;
 
     if (!setRunState({
       status: "syncing",
@@ -957,7 +963,6 @@ export class SyncClient {
       return makeSupersededResult();
     }
 
-    try {
     while (true) {
       if (isSuperseded()) {
         return makeSupersededResult();

@@ -705,12 +705,26 @@ describe("verify-release.mjs positive and negative verification suite", () => {
         ["36.0.0", "35.0.0", "9.0.0"],
       );
 
-      // PR-11 F2: SemVer 2.0.0 prerelease numeric identifier comparison & release > prerelease.
+      // PR-11 F2 & Fix R3: SemVer 2.0.0 prerelease numeric identifier comparison,
+      // release > prerelease, and ignoring +build metadata per SemVer 2.0.0 §10-11.
       assert.deepEqual(
         ["36.0.0-rc.2", "36.0.0-rc.10", "36.0.0"].sort(
           compareBuildToolsVersionsDesc,
         ),
         ["36.0.0", "36.0.0-rc.10", "36.0.0-rc.2"],
+      );
+      assert.deepEqual(
+        ["36.0.0-rc.2+build", "36.0.0-rc.10+build", "36.0.0+build"].sort(
+          compareBuildToolsVersionsDesc,
+        ),
+        ["36.0.0+build", "36.0.0-rc.10+build", "36.0.0-rc.2+build"],
+      );
+      assert.ok(
+        compareBuildToolsVersionsDesc("36.0.0+build", "36.0.0-rc.10+build") < 0,
+      );
+      assert.ok(
+        compareBuildToolsVersionsDesc("36.0.0-rc.10+build", "36.0.0-rc.2+build") <
+          0,
       );
       assert.ok(compareBuildToolsVersionsDesc("36.0.0-rc.10", "36.0.0-rc.2") < 0);
       assert.ok(compareBuildToolsVersionsDesc("36.0.0", "36.0.0-rc.10") < 0);
