@@ -2538,3 +2538,134 @@ test("PR-C5 N3 regression: deferred preferredMode after write EIO auto-flushes o
 
   vp.dispose();
 });
+
+test("PR-C5 N4 regression: chart audio playback (kana/word) never writes ja:row_progress baseline and preserves delayed legacy all-lit sync migration", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    assets: {
+      "ja/kana/a.m4a": "asset:/ja/kana/a.m4a",
+      "ja/kana/i.m4a": "asset:/ja/kana/i.m4a",
+      "ja/words/ai.m4a": "asset:/ja/words/ai.m4a",
+    },
+    rng: makeHarnessRng(),
+  });
+  await store.hydrate();
+
+  // Chart listening and word playback (no quiz answers submitted) must NOT write ja:row_progress!
+  const listenA = await store.selectAndPlayKana("ja:kana:a", "chart");
+  expect(listenA.eventResult.ok).toBe(true);
+  const listenI = await store.selectAndPlayKana("ja:kana:i", "chart");
+  expect(listenI.eventResult.ok).toBe(true);
+  await store.playWord("ja:word:ai");
+  await store.flushPendingWrites();
+
+  expect(await storage.getRaw(JA_ROW_PROGRESS_STORAGE_KEY)).toBeNull();
+
+  // Later arrival of historical authoritative all-lit snapshots for あ行 cleanly migrates あ行 as cleared!
+  const aRowKana = JA_SEION_KANA.filter((k) => k.group === "a");
+  await storage.putSnapshots(
+    aRowKana.map((entry, idx) => makeJaSnapshot(entry.id, 3, 40 + idx)),
+  );
+  await store.reloadFromStorage();
+
+  expect(store.isRowCleared("a")).toBe(true);
+  expect(store.nextUnclearedRow()).toBe("ka");
+  const nextRound = store.startQuizRound({ autoPlay: false });
+  expect(nextRound.mode).toBe("row");
+  expect(nextRound.rowGroup).toBe("ka");
+
+  store.dispose();
+  vp.dispose();
+});
+
+test("PR-C5 N5 regression: row-progress EIO recovering only during post-settlement writeback still refreshes summary.nextRowGroup and startNextRecommendedRound to ta-row", async () => {
+  const map = new Map<string, string>([
+    [
+      JA_ROW_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        clearedRows: ["a", "ka", "sa"],
+        preferredMode: "row",
+      }),
+    ],
+  ]);
+
+  // Read timeline on ja:row_progress:
+  // #1: ensureHydrated() -> EIO
+  // #2..#6: Q1..Q5 answerQuizOption() baseline persist retries -> EIO
+  // #7: advanceQuiz() pre-summary reconcileUncertainRowProgressSafe() -> EIO
+  // #8: post-settlement writeRowProgressSafe() reconcileUncertainRowProgressSafe() -> RECOVERS ["a","ka","sa"]!
+  let rowProgressReadAttempts = 0;
+  const backend: StorageBackend = {
+    async getItem(key) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY) {
+        rowProgressReadAttempts += 1;
+        if (rowProgressReadAttempts <= 7) {
+          throw new Error(`EIO: simulated read failure #${rowProgressReadAttempts}`);
+        }
+      }
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+
+  await store.ensureHydrated();
+  expect(rowProgressReadAttempts).toBe(1);
+
+  store.startQuizRound({ mode: "row", rowGroup: "a", autoPlay: false });
+  for (let step = 0; step < 5; step += 1) {
+    const session = store.quizSession()!;
+    const q = session.questions[session.currentIndex];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await store.answerQuizOption(rightIdx);
+    await store.advanceQuiz({ autoPlay: false });
+  }
+  await store.flushPendingWrites();
+
+  // Recovery occurred strictly on attempt #8 inside post-settlement writeRowProgressSafe()
+  expect(rowProgressReadAttempts).toBe(8);
+  expect(store.nextUnclearedRow()).toBe("ta");
+  expect(store.quizSession()?.phase).toBe("complete");
+  expect(store.quizSession()?.summary?.nextRowGroup).toBe("ta");
+  expect(store.quizSession()?.summary?.allRowsClearedAfter).toBe(false);
+  expect(JSON.parse(map.get(JA_ROW_PROGRESS_STORAGE_KEY)!).clearedRows).toEqual([
+    "a",
+    "ka",
+    "sa",
+  ]);
+
+  const recommended = store.startNextRecommendedRound({ autoPlay: false });
+  expect(recommended.mode).toBe("row");
+  expect(recommended.rowGroup).toBe("ta");
+
+  store.dispose();
+  vp.dispose();
+});

@@ -600,6 +600,36 @@ export class JaStore {
     );
   }
 
+  private syncCompletedSummaryWithClearedRows(
+    cleared: ReadonlySet<JaKanaGroup>,
+  ): void {
+    const session = this.quizSession();
+    if (
+      !session ||
+      session.phase !== "complete" ||
+      session.summary === null ||
+      session.summary.mode !== "row"
+    ) {
+      return;
+    }
+    const allRowsClearedAfter = isAllRowsCleared(cleared);
+    const nextRowGroup = allRowsClearedAfter ? null : getFirstUnclearedRow(cleared);
+    if (
+      session.summary.nextRowGroup === nextRowGroup &&
+      session.summary.allRowsClearedAfter === allRowsClearedAfter
+    ) {
+      return;
+    }
+    this.quizSession.set({
+      ...session,
+      summary: {
+        ...session.summary,
+        nextRowGroup,
+        allRowsClearedAfter,
+      },
+    });
+  }
+
   private async reconcileUncertainRowProgressSafe(): Promise<boolean> {
     if (!this.rowProgressReadUncertain) {
       return true;
@@ -619,13 +649,15 @@ export class JaStore {
       for (const group of retryRead.value.clearedRows) {
         merged.add(group);
       }
+      const allClearedAfterMerge = isAllRowsCleared(merged);
       batch(() => {
         this.persistedClearedRows.set(merged);
-        if (
-          !this.preferredModeDirty &&
-          retryRead.value.preferredMode !== null
-        ) {
-          this.preferredQuizMode.set(retryRead.value.preferredMode);
+        if (!this.preferredModeDirty) {
+          if (retryRead.value.preferredMode !== null) {
+            this.preferredQuizMode.set(retryRead.value.preferredMode);
+          } else if (allClearedAfterMerge) {
+            this.preferredQuizMode.set("random");
+          }
         }
         if (
           !this.selectedReviewRowDirty &&
@@ -633,6 +665,9 @@ export class JaStore {
         ) {
           this.selectedReviewRow.set(retryRead.value.selectedRowGroup);
         }
+        // N5: If disk history recovers during post-settlement writeback, keep the live
+        // completion summary's nextRowGroup / allRowsClearedAfter synchronized with disk.
+        this.syncCompletedSummaryWithClearedRows(merged);
       });
     }
     return true;
@@ -793,6 +828,9 @@ export class JaStore {
         if (!this.preferredModeDirty && diskPreferredMode !== null) {
           this.preferredQuizMode.set(diskPreferredMode);
         }
+      }
+      if (rowProgressRead.status === "found") {
+        this.syncCompletedSummaryWithClearedRows(mergedPersisted);
       }
     });
 
@@ -958,25 +996,9 @@ export class JaStore {
     const opSeq = this.beginExclusiveAudioOp();
     const res = await this.audio.playWord(wordIdOrKana);
     if (this.disposed || this.audioOpSeq !== opSeq) {
-      if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
-      // N1: Mark baseline row progress on the very first valid local quiz answer so
-      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
-      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
-      this.rowProgressBaselineDirty = true;
-      await this.persistRowProgressQueued();
-    }
-
-    return res;
+      return res;
     }
     this.applyAudioResult(res, true);
-    if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
-      // N1: Mark baseline row progress on the very first valid local quiz answer so
-      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
-      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
-      this.rowProgressBaselineDirty = true;
-      await this.persistRowProgressQueued();
-    }
-
     return res;
   }
 
@@ -1102,17 +1124,18 @@ export class JaStore {
             autoPlay: options.autoPlay,
           });
         }
-        if (summary.allRowsClearedAfter) {
+        if (summary.allRowsClearedAfter || this.allRowsCleared()) {
           return this.startQuizRound({
             mode: "random",
             navigate: options.navigate,
             autoPlay: options.autoPlay,
           });
         }
-        if (summary.nextRowGroup !== null) {
+        const targetNextRow = this.nextUnclearedRow() ?? summary.nextRowGroup;
+        if (targetNextRow !== null) {
           return this.startQuizRound({
             mode: "row",
-            rowGroup: summary.nextRowGroup,
+            rowGroup: targetNextRow,
             navigate: options.navigate,
             autoPlay: options.autoPlay,
           });
@@ -1425,25 +1448,9 @@ export class JaStore {
     const opSeq = this.beginExclusiveAudioOp();
     const res = await this.audio.playKana(kanaId);
     if (this.disposed || this.audioOpSeq !== opSeq) {
-      if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
-      // N1: Mark baseline row progress on the very first valid local quiz answer so
-      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
-      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
-      this.rowProgressBaselineDirty = true;
-      await this.persistRowProgressQueued();
-    }
-
-    return res;
+      return res;
     }
     this.applyAudioResult(res, false);
-    if (!this.disposed && res.ok && !this.hasConfirmedPersistedRowProgress) {
-      // N1: Mark baseline row progress on the very first valid local quiz answer so
-      // repeatedly exiting mid-round and syncing can never trigger legacy all-lit migration
-      // after a restart. Guarded by R2's `rowProgressReadUncertain` check inside writeRowProgressSafe().
-      this.rowProgressBaselineDirty = true;
-      await this.persistRowProgressQueued();
-    }
-
     return res;
   }
 
