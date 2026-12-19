@@ -97,12 +97,17 @@ function makeTempWavBuffer(durationSec) {
   }
 }
 
-test("src/ja/kana-manifest.ts purity: zero nsh/* or node:* imports", () => {
+test("src/ja/kana-manifest.ts purity: zero nsh/*, node:*, or .m4a imports", () => {
   const content = readFileSync(join(HERE, "kana-manifest.ts"), "utf8");
   assert.doesNotMatch(
     content,
     /from\s+["'](nsh(?:\/[^"']*)?|node:[^"']+)["']/,
     "kana-manifest.ts must stay runtime-agnostic",
+  );
+  assert.doesNotMatch(
+    content,
+    /\b(?:import|from)\s+["'][^"']*\.m4a["']/,
+    "kana-manifest.ts must not statically import binary .m4a assets",
   );
 });
 

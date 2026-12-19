@@ -1,0 +1,17 @@
+{
+  "generator": "scripts/audio-ja/generate.mjs",
+  "voicevoxUrl": "http://127.0.0.1:50021",
+  "speakerId": 3,
+  "speakerName": "ずんだもん（ノーマル）",
+  "credit": "VOICEVOX:ずんだもん（ノーマル）",
+  "generatedAt": "2026-12-19T05:10:41.646Z",
+  "itemCount": 106,
+  "encoding": {
+    "codec": "aac_at",
+    "bitrate": "64k",
+    "sampleRate": 44100,
+    "channels": 1,
+    "maxDurationSec": 5,
+    "filter": "silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:detection=peak,areverse,loudnorm=I=-16:TP=-1.5:LRA=11"
+  }
+}

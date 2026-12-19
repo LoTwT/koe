@@ -355,3 +355,44 @@ test("Desktop-EN full Step 1 -> Step 2 reveal loop, vocab outbox collect, and dr
   await app.waitFor("id:ja-workspace");
   expect(app.shows("id:en-workspace")).toBe(false);
 });
+
+test("JA bundled audio integration: tapping kana on real App plays bundled .m4a without missing_asset fallback", async () => {
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+  });
+
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.audio()).toEqual([]);
+
+  // Tap 'あ' on the live chart -> triggers real bundled .m4a playback
+  await app.press("id:ja-kana-cell-a");
+  await app.waitUntil(() =>
+    app.audio().some((cmd) => cmd.command === "open"),
+  );
+
+  const afterA = app.audio().filter((cmd) => cmd.command === "open");
+  expect(afterA).toHaveLength(1);
+  expect(afterA[0].src.endsWith(".m4a")).toBe(true);
+
+  const textsAfterA = app.texts().join(" ");
+  expect(textsAfterA).not.toContain("离线音轨待装入");
+  expect(textsAfterA).not.toContain("当前静音播放");
+  for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
+    expect(textsAfterA).not.toContain(forbidden);
+  }
+
+  // Tap particle-disambiguated 'を' -> disposes previous player and opens second bundled .m4a
+  await app.press("id:ja-kana-cell-wo");
+  await app.waitUntil(
+    () => app.audio().filter((cmd) => cmd.command === "open").length === 2,
+  );
+
+  const allCommands = app.audio();
+  const opens = allCommands.filter((cmd) => cmd.command === "open");
+  const closes = allCommands.filter((cmd) => cmd.command === "close");
+  expect(opens[1].src.endsWith(".m4a")).toBe(true);
+  expect(opens[1].src).not.toBe(opens[0].src);
+  expect(closes.length).toBeGreaterThanOrEqual(1);
+});

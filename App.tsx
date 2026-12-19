@@ -1,6 +1,9 @@
 import { cleanup, mount } from "nsh";
 import { createEnShellSlots } from "./src/en/EnWorkspace.tsx";
-import { createJaAppShellSlots } from "./src/ja/index.ts";
+import {
+  createJaAppShellSlots,
+  JA_BUNDLED_AUDIO_ASSETS,
+} from "./src/ja/index.ts";
 import {
   AppShell,
   createShellStore,
@@ -25,6 +28,7 @@ export function App(props: AppProps = {}) {
 
   const jaSlots = createJaAppShellSlots({
     drawerOpen: store.drawerOpen,
+    assets: JA_BUNDLED_AUDIO_ASSETS,
   });
   const enSlots = createEnShellSlots({
     drawerOpen: store.drawerOpen,

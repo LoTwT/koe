@@ -7,6 +7,9 @@ import { describe, it } from "node:test";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 
 import {
+  REQUIRED_JA_ASSET_KEYS,
+} from "../web/verify-web.mjs";
+import {
   KOE_APP_ID,
   MANAGED_RELEASE_MARKER_FILE,
   RELEASE_MANIFEST_FILE,
@@ -140,6 +143,22 @@ function createMinimalValidWebSite(siteDir) {
     "utf8",
   );
 
+  const jaAssets = {};
+  fs.mkdirSync(path.join(siteDir, "assets", "assets", "ja", "kana"), {
+    recursive: true,
+  });
+  fs.mkdirSync(path.join(siteDir, "assets", "assets", "ja", "words"), {
+    recursive: true,
+  });
+  for (const assetKey of REQUIRED_JA_ASSET_KEYS) {
+    const hashedRel = `assets/${assetKey.replace(/\.m4a$/i, ".0123456789.m4a")}`;
+    fs.writeFileSync(
+      path.join(siteDir, ...hashedRel.split("/")),
+      Buffer.from("stub-m4a-audio-bytes"),
+    );
+    jaAssets[assetKey] = hashedRel;
+  }
+
   const appConfig = {
     id: KOE_APP_ID,
     name: "koe",
@@ -147,6 +166,7 @@ function createMinimalValidWebSite(siteDir) {
     host: "./host.0123456789.js",
     runtime: "./nsh.0123456789.js",
     wasm: "./nsh.0123456789.wasm",
+    assets: jaAssets,
   };
   const fetchConfig = ["./nsh.0123456789.wasm"];
   const html = `<!DOCTYPE html>
