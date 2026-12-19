@@ -1317,6 +1317,120 @@ describe("build-web.mjs safety & verify-web.mjs runtime completeness (R1, R6, R7
         ),
       );
 
+      // PR-C3 Fix R1: mutate #nsh-app JSON (with synced .gz/.br) and verify 106 JA mapping completeness & containment
+      const mutateNshAppAndSyncCompressed = (dir, mutateAppConfig) => {
+        const indexPath = path.join(dir, "index.html");
+        const origHtml = fs.readFileSync(indexPath, "utf8");
+        const match = origHtml.match(
+          /(<script type="application\/json" id="nsh-app">)([\s\S]*?)(<\/script>)/,
+        );
+        assert.ok(match, "expected #nsh-app script tag in built index.html");
+        const appConfig = JSON.parse(match[2]);
+        mutateAppConfig(appConfig, dir);
+        const nextHtml = origHtml.replace(
+          match[0],
+          `${match[1]}${JSON.stringify(appConfig)}${match[3]}`,
+        );
+        const buf = Buffer.from(nextHtml, "utf8");
+        fs.writeFileSync(indexPath, buf);
+        fs.writeFileSync(`${indexPath}.gz`, gzipSync(buf, { level: 9 }));
+        fs.writeFileSync(`${indexPath}.br`, brotliCompressSync(buf));
+      };
+
+      // R1-1: remove only the mapping key `assets/ja/kana/a.m4a` from #nsh-app.assets
+      // while leaving the .m4a file intact and refreshing index.html.gz/.br -> must fail!
+      const missingJaMappingKey = withSabotage("missing-ja-mapping-key", (dir) => {
+        mutateNshAppAndSyncCompressed(dir, (appConfig) => {
+          delete appConfig.assets["assets/ja/kana/a.m4a"];
+        });
+      });
+      assert.equal(missingJaMappingKey.ok, false);
+      assert.ok(
+        missingJaMappingKey.errors.some(
+          (e) =>
+            e.includes("missing required JA audio mapping") &&
+            e.includes("assets/ja/kana/a.m4a"),
+        ),
+        `Expected missing JA mapping error, got: ${missingJaMappingKey.errors.join("; ")}`,
+      );
+
+      // R1-2: #nsh-app.assets pointing to path traversal (`../...`) -> must fail!
+      const traversalJaAsset = withSabotage("traversal-ja-asset", (dir) => {
+        const outsideM4a = path.join(tmpOut, "outside-traversal.m4a");
+        fs.writeFileSync(outsideM4a, Buffer.from("fake-outside-m4a"));
+        mutateNshAppAndSyncCompressed(dir, (appConfig) => {
+          appConfig.assets["assets/ja/kana/a.m4a"] = "../outside-traversal.m4a";
+        });
+      });
+      assert.equal(traversalJaAsset.ok, false);
+      assert.ok(
+        traversalJaAsset.errors.some(
+          (e) =>
+            e.includes("#nsh-app.assets.assets/ja/kana/a.m4a") &&
+            e.includes("escapes site directory"),
+        ),
+        `Expected traversal error, got: ${traversalJaAsset.errors.join("; ")}`,
+      );
+
+      // R1-3: #nsh-app.assets pointing to external URL -> must fail!
+      const externalJaAsset = withSabotage("external-ja-asset", (dir) => {
+        mutateNshAppAndSyncCompressed(dir, (appConfig) => {
+          appConfig.assets["assets/ja/kana/a.m4a"] =
+            "https://evil.example.com/a.0123456789.m4a";
+        });
+      });
+      assert.equal(externalJaAsset.ok, false);
+      assert.ok(
+        externalJaAsset.errors.some(
+          (e) =>
+            e.includes("#nsh-app.assets.assets/ja/kana/a.m4a") &&
+            e.includes("external URL"),
+        ),
+        `Expected external URL error, got: ${externalJaAsset.errors.join("; ")}`,
+      );
+
+      // R1-4: #nsh-app.assets target replaced by escaping symlink -> must fail!
+      const symlinkJaAsset = withSabotage("symlink-ja-asset", (dir) => {
+        const outsideM4a = path.join(tmpOut, "outside-symlink.m4a");
+        fs.writeFileSync(outsideM4a, Buffer.from("fake-outside-symlink-m4a"));
+        const kanaDir = path.join(dir, "assets", "assets", "ja", "kana");
+        const target = fs
+          .readdirSync(kanaDir)
+          .find((f) => /^a\.[0-9a-f]+\.m4a$/i.test(f));
+        assert.ok(target);
+        const fullTarget = path.join(kanaDir, target);
+        fs.rmSync(fullTarget);
+        fs.symlinkSync(outsideM4a, fullTarget);
+      });
+      assert.equal(symlinkJaAsset.ok, false);
+      assert.ok(
+        symlinkJaAsset.errors.some(
+          (e) =>
+            e.includes("#nsh-app.assets.assets/ja/kana/a.m4a") &&
+            e.includes("symlink escaping site directory"),
+        ),
+        `Expected escaping symlink error, got: ${symlinkJaAsset.errors.join("; ")}`,
+      );
+
+      // R1-5: #nsh-app.assets target is an empty (0-byte) file -> must fail!
+      const emptyJaAsset = withSabotage("empty-ja-asset", (dir) => {
+        const kanaDir = path.join(dir, "assets", "assets", "ja", "kana");
+        const target = fs
+          .readdirSync(kanaDir)
+          .find((f) => /^a\.[0-9a-f]+\.m4a$/i.test(f));
+        assert.ok(target);
+        fs.writeFileSync(path.join(kanaDir, target), Buffer.alloc(0));
+      });
+      assert.equal(emptyJaAsset.ok, false);
+      assert.ok(
+        emptyJaAsset.errors.some(
+          (e) =>
+            e.includes("#nsh-app.assets.assets/ja/kana/a.m4a") &&
+            e.includes("must be non-empty"),
+        ),
+        `Expected non-empty file error, got: ${emptyJaAsset.errors.join("; ")}`,
+      );
+
       // R6-2: delete browser.*/runtime.js
       const noBrowserRuntime = withSabotage("no-browser-runtime", (dir) => {
         const browserDir = fs

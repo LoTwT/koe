@@ -23,6 +23,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import {
+  JA_BEGINNER_WORDS,
+  JA_SEION_KANA,
+} from "../../src/ja/kana-manifest.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -70,6 +74,33 @@ const SAMPLE_HASHED_ASSET_PATHS = [
   "/assets/assets/ja/kana/a.0123456789.m4a",
   "/assets/assets/ja/words/ai.0123456789.m4a",
 ];
+
+const REQUIRED_JA_ASSET_ENTRIES = Object.freeze(
+  [...JA_SEION_KANA, ...JA_BEGINNER_WORDS].map((entry) => {
+    const match = /^ja\/(kana|words)\/([a-z0-9_-]+)\.m4a$/i.exec(
+      entry.audioAssetPath,
+    );
+    if (!match) {
+      throw new Error(
+        `Unexpected JA manifest audioAssetPath: "${entry.audioAssetPath}"`,
+      );
+    }
+    const [, group, stem] = match;
+    return Object.freeze({
+      assetKey: `assets/${entry.audioAssetPath}`,
+      group,
+      stem,
+      hashedUrlPattern: new RegExp(
+        `^/assets/assets/ja/${group}/${stem}\\.[0-9a-f]{8,16}\\.m4a$`,
+        "i",
+      ),
+    });
+  }),
+);
+
+export const REQUIRED_JA_ASSET_KEYS = Object.freeze(
+  REQUIRED_JA_ASSET_ENTRIES.map((entry) => entry.assetKey),
+);
 
 // Core required CSP directives and their exact allowed token sets.
 const REQUIRED_CSP_DIRECTIVES = new Map([
@@ -983,17 +1014,38 @@ function resolveLocalAsset(siteDir, refPath, label, errors) {
     return null;
   }
   const cleanRef = trimmed.split(/[?#]/)[0];
-  const fullPath = path.resolve(siteDir, cleanRef.replace(/^\/+/, ""));
   const normalizedSite = path.resolve(siteDir);
-  if (
-    fullPath !== normalizedSite &&
-    !fullPath.startsWith(`${normalizedSite}${path.sep}`)
-  ) {
-    errors.push(`index.html ${label} escapes site directory: ${trimmed}`);
+  let realSiteDir;
+  try {
+    realSiteDir = fs.realpathSync(normalizedSite);
+  } catch (err) {
+    errors.push(
+      `index.html ${label} failed to resolve site directory: ${err?.message ?? err}`,
+    );
     return null;
   }
-  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-    errors.push(`index.html ${label} target does not exist: ${trimmed}`);
+  const fullPath = path.resolve(normalizedSite, cleanRef.replace(/^\/+/, ""));
+  const checked = inspectContainedModuleFile(
+    normalizedSite,
+    realSiteDir,
+    fullPath,
+  );
+  if (!checked.ok) {
+    if (checked.reason === "outside_lexical") {
+      errors.push(`index.html ${label} escapes site directory: ${trimmed}`);
+    } else if (checked.reason === "symlink_escape") {
+      errors.push(
+        `index.html ${label} references symlink escaping site directory: ${trimmed}`,
+      );
+    } else if (checked.reason === "directory_symlink") {
+      errors.push(
+        `index.html ${label} traverses disallowed directory symlink: ${trimmed}`,
+      );
+    } else if (checked.reason === "broken_symlink") {
+      errors.push(`index.html ${label} references broken symlink: ${trimmed}`);
+    } else {
+      errors.push(`index.html ${label} target does not exist: ${trimmed}`);
+    }
     return null;
   }
   return fullPath;
@@ -1552,6 +1604,7 @@ export function validateIndexHtml(html, siteDir) {
     appConfig = null;
   }
 
+  const requiredJaAssetUrlPaths = [];
   if (appConfig) {
     for (const key of ["wasm", "code", "runtime", "host"]) {
       if (typeof appConfig[key] !== "string" || !appConfig[key].trim()) {
@@ -1585,14 +1638,78 @@ export function validateIndexHtml(html, siteDir) {
         }
       }
     }
-    if (appConfig.assets && typeof appConfig.assets === "object") {
+    if (
+      !appConfig.assets ||
+      typeof appConfig.assets !== "object" ||
+      Array.isArray(appConfig.assets)
+    ) {
+      errors.push(
+        `index.html #nsh-app.assets must be a non-null plain object mapping all ${REQUIRED_JA_ASSET_ENTRIES.length} required JA audio assets`,
+      );
+    } else {
+      const normalizedSite = path.resolve(siteDir);
+      const resolvedAssets = new Map();
       for (const [assetKey, assetPath] of Object.entries(appConfig.assets)) {
-        resolveLocalAsset(
+        const resolved = resolveLocalAsset(
           siteDir,
           assetPath,
           `#nsh-app.assets.${assetKey}`,
           errors,
         );
+        if (resolved) {
+          resolvedAssets.set(assetKey, {
+            raw: String(assetPath).trim(),
+            resolved,
+          });
+        }
+      }
+
+      for (const req of REQUIRED_JA_ASSET_ENTRIES) {
+        if (!Object.prototype.hasOwnProperty.call(appConfig.assets, req.assetKey)) {
+          errors.push(
+            `index.html #nsh-app.assets is missing required JA audio mapping "${req.assetKey}"`,
+          );
+          continue;
+        }
+        const entry = resolvedAssets.get(req.assetKey);
+        if (!entry) {
+          continue;
+        }
+        if (/[?#]/.test(entry.raw)) {
+          errors.push(
+            `index.html #nsh-app.assets.${req.assetKey} must not include query or hash fragments: ${entry.raw}`,
+          );
+          continue;
+        }
+        let lstat;
+        try {
+          lstat = fs.lstatSync(entry.resolved);
+        } catch (err) {
+          errors.push(
+            `index.html #nsh-app.assets.${req.assetKey} could not stat target: ${err?.message ?? err}`,
+          );
+          continue;
+        }
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          errors.push(
+            `index.html #nsh-app.assets.${req.assetKey} must target a regular file (not a symlink): ${entry.raw}`,
+          );
+          continue;
+        }
+        if (lstat.size <= 0) {
+          errors.push(
+            `index.html #nsh-app.assets.${req.assetKey} target file must be non-empty: ${entry.raw}`,
+          );
+          continue;
+        }
+        const urlPath = `/${toSiteRelativePosix(normalizedSite, entry.resolved)}`;
+        if (!req.hashedUrlPattern.test(urlPath)) {
+          errors.push(
+            `index.html #nsh-app.assets.${req.assetKey} must map to a hashed JA .m4a path under /assets/assets/ja/${req.group}/ (got "${urlPath}")`,
+          );
+          continue;
+        }
+        requiredJaAssetUrlPaths.push(urlPath);
       }
     }
     if (appConfig.data && typeof appConfig.data === "object") {
@@ -1656,6 +1773,7 @@ export function validateIndexHtml(html, siteDir) {
     errors,
     appConfig,
     reachableModules: [...reachableModules],
+    requiredJaAssetUrlPaths,
   };
 }
 
@@ -1744,6 +1862,7 @@ export function verifyWebDir(siteDir) {
 
   let appConfig = null;
   let reachableModuleCount = 0;
+  let requiredJaAssetUrlPaths = [];
   if (fs.existsSync(indexPath)) {
     const htmlBuf = fs.readFileSync(indexPath);
     const htmlText = htmlBuf.toString("utf8");
@@ -1751,6 +1870,7 @@ export function verifyWebDir(siteDir) {
     errors.push(...htmlResult.errors);
     appConfig = htmlResult.appConfig;
     reachableModuleCount = htmlResult.reachableModules.length;
+    requiredJaAssetUrlPaths = htmlResult.requiredJaAssetUrlPaths;
 
     // Require precompressed index.html.gz and index.html.br to exist and stay byte-identical.
     const gzPath = `${indexPath}.gz`;
@@ -1787,11 +1907,14 @@ export function verifyWebDir(siteDir) {
 
   const { actualHashedPaths, actualUnhashedPaths } =
     collectActualSiteAssetPaths(resolvedDir);
+  const allHashedPaths = [
+    ...new Set([...actualHashedPaths, ...requiredJaAssetUrlPaths]),
+  ];
 
   if (fs.existsSync(headersPath)) {
     const headersText = fs.readFileSync(headersPath, "utf8");
     const headersResult = validateHeaders(headersText, {
-      actualHashedPaths,
+      actualHashedPaths: allHashedPaths,
       actualUnhashedPaths,
     });
     errors.push(...headersResult.errors);
