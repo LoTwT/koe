@@ -1,5 +1,13 @@
 import { expect, open, test } from "nsh/test";
 import type { SyncResponse } from "./src/core/sync-types.ts";
+import {
+  EN_DEFAULT_CDN_BASE_URL,
+  EN_PRODUCTION_MANIFEST_PATH,
+  EN_SEED_PACK_SCHEMA_VERSION,
+  EN_SEED_SCRIPTS,
+  tokenizeWords,
+  type EnSeedPackManifest,
+} from "./src/en/index.ts";
 
 const FORBIDDEN_ANXIETY_TERMS = [
   "打卡",
@@ -229,7 +237,16 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and JA/EN slots 
   expect(app.texts().join(" ")).toContain(
     "同步节点仅允许 https://koe-api.eruoo.dev",
   );
-  expect(app.requests()).toHaveLength(0);
+  // R8: ZERO POST /sync or authenticated requests may ever be sent to CDN.
+  const postRequests = app.requests().filter((r) => r.method === "POST");
+  expect(postRequests).toHaveLength(0);
+  for (const req of app.requests()) {
+    const headerKeys = Object.keys(req.headers).map((k) => k.toLowerCase());
+    expect(headerKeys.includes("authorization")).toBe(false);
+    expect(req.url).toBe(
+      `${EN_DEFAULT_CDN_BASE_URL}/${EN_PRODUCTION_MANIFEST_PATH}`,
+    );
+  }
 });
 
 test("EN desktop shell slots: renders isolated EN sidebar progress/queue and syncs selection with workspace", async () => {
@@ -395,4 +412,118 @@ test("JA bundled audio integration: tapping kana on real App plays bundled .m4a 
   expect(opens[1].src.endsWith(".m4a")).toBe(true);
   expect(opens[1].src).not.toBe(opens[0].src);
   expect(closes.length).toBeGreaterThanOrEqual(1);
+});
+
+function buildProductionTestManifest(): EnSeedPackManifest {
+  const subset = EN_SEED_SCRIPTS.slice(0, 3);
+  return {
+    version: EN_SEED_PACK_SCHEMA_VERSION,
+    generatedAt: "2026-12-19T00:00:00.000Z",
+    totalSegments: subset.length,
+    segments: subset.map((seg, idx) => ({
+      id: seg.id,
+      order: idx + 1,
+      tier: seg.tier,
+      title: seg.title,
+      topic: seg.topic,
+      durationSec: seg.estimatedDurationSec,
+      sentenceCount: seg.sentences.length,
+      wordCount: seg.sentences.reduce(
+        (sum, s) => sum + tokenizeWords(s).length,
+        0,
+      ),
+      audioPath: `en/prod0${idx + 1}/audio.m4a`,
+      timingsPath: `en/prod0${idx + 1}/word_timings.json`,
+      breakdownPath: `en/prod0${idx + 1}/breakdown.json`,
+      waveformPath: `en/prod0${idx + 1}/waveform.json`,
+    })),
+    hashAlgorithm: "hmac-sha256",
+  };
+}
+
+test("PR-C4 E2E: real App.tsx auto-fetches production EN CDN manifest on EN switch and plays koe-cdn.eruoo.dev audio", async () => {
+  const prodManifestUrl = `${EN_DEFAULT_CDN_BASE_URL}/${EN_PRODUCTION_MANIFEST_PATH}`;
+  const prodManifest = buildProductionTestManifest();
+  let manifestFetches = 0;
+
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    network: {
+      [`GET ${prodManifestUrl}`]: (req) => {
+        manifestFetches += 1;
+        const headerKeys = Object.keys(req.headers).map((k) => k.toLowerCase());
+        expect(headerKeys.includes("authorization")).toBe(false);
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: prodManifest,
+        };
+      },
+    },
+  });
+
+  // Initially on JA -> no EN CDN manifest fetch yet
+  expect(app.shows("id:ja-workspace")).toBe(true);
+  expect(manifestFetches).toBe(0);
+
+  // Switch to EN channel -> automatically fetches production manifest from koe-cdn.eruoo.dev
+  await app.press("id:channel-tab-en");
+  await app.waitFor("id:en-home-view");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("音频就绪 · 0.85x / 1.0x 原调")),
+  );
+  expect(manifestFetches).toBe(1);
+  expect(app.texts().join(" ")).toContain("/ 3 段已盲听");
+  expect(app.texts().join(" ")).toContain(EN_SEED_SCRIPTS[0].title);
+
+  // Resize mobile -> desktop shares store -> still strictly 1 manifest request
+  await app.setViewport(1024, 768);
+  expect(app.shows("id:en-sidebar-extra")).toBe(true);
+  await app.wait(20);
+  expect(manifestFetches).toBe(1);
+
+  // Enter blind view and press Play -> opens koe-cdn.eruoo.dev audio URL
+  await app.press("id:en-start-blind-btn");
+  await app.waitFor("id:en-blind-view");
+  expect(app.shows("id:en-silent-notice")).toBe(false);
+
+  await app.press("id:en-play-pause-btn");
+  await app.waitUntil(() =>
+    app.audio().some((cmd) => cmd.command === "open"),
+  );
+  const audioOpens = app.audio().filter((cmd) => cmd.command === "open");
+  expect(audioOpens).toHaveLength(1);
+  expect(audioOpens[0].src).toBe("https://koe-cdn.eruoo.dev/en/prod01/audio.m4a");
+});
+
+test("PR-C4 E2E offline: real App.tsx degrades smoothly to 36 built-in EN scripts with zero errors or anxiety copy when CDN fails", async () => {
+  const prodManifestUrl = `${EN_DEFAULT_CDN_BASE_URL}/${EN_PRODUCTION_MANIFEST_PATH}`;
+  let failedCalls = 0;
+
+  const app = await open("./App.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    network: {
+      [`GET ${prodManifestUrl}`]: () => {
+        failedCalls += 1;
+        return { status: 503, body: { error: "offline" } };
+      },
+    },
+  });
+
+  await app.press("id:channel-tab-en");
+  await app.waitFor("id:en-home-view");
+  await app.waitUntil(() => failedCalls >= 1);
+
+  const homeText = app.texts().join(" ");
+  expect(homeText).toContain("内置种子包 · 静音可练");
+  expect(homeText).toContain("当前显示 36 段");
+  expect(homeText).toContain("开始一段 30 秒盲听");
+  expect(app.shows("id:en-quota-notice")).toBe(false);
+  for (const forbidden of FORBIDDEN_ANXIETY_TERMS) {
+    expect(homeText).not.toContain(forbidden);
+  }
 });

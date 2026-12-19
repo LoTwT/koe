@@ -16,6 +16,7 @@ import {
 } from "../core/sync-types.ts";
 import {
   createKoeStorage,
+  createNetworkClient,
   createVoicePlayer,
   type AudioPlayerLike,
   type StorageBackend,
@@ -25,6 +26,7 @@ import {
   createCachedAssetEnvelope,
   createEnSeedLoader,
   createEnStore,
+  EN_PRODUCTION_MANIFEST_PATH,
   EN_SEED_PACK_SCHEMA_VERSION,
   EN_SEED_SCRIPTS,
   EN_SEED_STORAGE_KEYS,
@@ -1321,4 +1323,134 @@ test("Regression R4: backend.keys() failure on cold start never rejects ensureHy
   await app.waitFor("id:en-vault-item-en:vocab:slices");
   expect(app.shows("id:en-vault-load-error")).toBe(false);
   expect(app.texts().join(" ")).toContain("已收藏 1 词 · 可随时回听");
+});
+
+test("PR-C4 Fix R3: background manifest sync during playVocabContext word_timings loading defers cleanly instead of cancelling vault playback", async () => {
+  const seg0 = EN_SEED_SCRIPTS[0]!;
+  const makeVaultManifest = (
+    version: string,
+    hashPrefix: string,
+  ): EnSeedPackManifest => {
+    const subset = EN_SEED_SCRIPTS.slice(0, 2);
+    return {
+      version,
+      generatedAt: "2026-12-19T00:00:00.000Z",
+      totalSegments: subset.length,
+      segments: subset.map((s, idx) => ({
+        id: s.id,
+        order: idx + 1,
+        tier: s.tier,
+        title: s.title,
+        topic: s.topic,
+        durationSec: s.estimatedDurationSec,
+        sentenceCount: s.sentences.length,
+        wordCount: s.sentences.reduce(
+          (sum, sentence) => sum + tokenizeWords(sentence).length,
+          0,
+        ),
+        audioPath: `en/${hashPrefix}0${idx + 1}/audio.m4a`,
+        timingsPath: `en/${hashPrefix}0${idx + 1}/word_timings.json`,
+        breakdownPath: `en/${hashPrefix}0${idx + 1}/breakdown.json`,
+        waveformPath: `en/${hashPrefix}0${idx + 1}/waveform.json`,
+      })),
+      hashAlgorithm: "hmac-sha256",
+    };
+  };
+  const manifestV1 = makeVaultManifest("1.0.0", "vault");
+  const manifestV2 = makeVaultManifest("2.0.0", "v2vault");
+  const v1Timings = buildAlignedTimingsForSegment(0);
+
+  let timingsStartedResolve!: () => void;
+  const timingsStarted = new Promise<void>((res) => {
+    timingsStartedResolve = res;
+  });
+  let timingsGateResolve!: () => void;
+  const timingsGate = new Promise<void>((res) => {
+    timingsGateResolve = res;
+  });
+
+  const net = createNetworkClient({
+    isOnline: () => true,
+    fetchFn: async (input) => {
+      if (input.endsWith("word_timings.json")) {
+        timingsStartedResolve();
+        await timingsGate;
+        return new Response(JSON.stringify(v1Timings), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(manifestV2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const backend = createMemoryBackend({
+    [EN_SEED_STORAGE_KEYS.MANIFEST]: JSON.stringify(manifestV1),
+  });
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const { factory, records } = createMockAudioFactory();
+  const voicePlayer = createVoicePlayer({ createPlayer: factory });
+
+  const store = createEnStore({
+    storage,
+    voicePlayer,
+    syncClient,
+    networkClient: net,
+    manifestPath: EN_PRODUCTION_MANIFEST_PATH,
+  });
+
+  await store.hydrate();
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+
+  await store.collectVocab({
+    word: "slices",
+    lemma: "slices",
+    clipId: seg0.id,
+    gloss: "切分、拆成小块",
+    context: seg0.sentences[0]!,
+  });
+
+  store.openVault();
+
+  // 1. User triggers vault sentence playback -> pauses while fetching word_timings.json (before voicePlayer.play)
+  const playPromise = store.playVocabContext("en:vocab:slices");
+  await timingsStarted;
+  expect(records).toHaveLength(0);
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:slices");
+  expect(store.getState().playbackState).toBe("loading");
+
+  // 2. Background manifest sync fetches v2 while vault play is still preparing -> MUST defer, NOT cancel!
+  expect(await store.ensureRemoteSeedPackSynced()).toBe(true);
+  expect(store.getState().vaultPlaybackEntityId).toBe("en:vocab:slices");
+  expect(store.getState().playbackState).toBe("loading");
+  expect(store.getState().manifestVersion).toBe("1.0.0");
+  expect(
+    JSON.parse(backend.data.get(EN_SEED_STORAGE_KEYS.MANIFEST)!).version,
+  ).toBe("2.0.0");
+
+  // 3. word_timings resolves -> vault playback completes cleanly with v1 aligned audio!
+  timingsGateResolve();
+  const playResult = await playPromise;
+  expect(playResult.ok).toBe(true);
+  if (playResult.ok && !playResult.stopped) {
+    expect(playResult.source).toBe("aligned");
+    expect(playResult.src).toBe("https://koe-cdn.eruoo.dev/en/vault01/audio.m4a");
+  }
+  expect(records).toHaveLength(1);
+  expect(records[0]!.disposed).toBe(false);
+  expect(store.getState().playbackState).toBe("playing");
+
+  // 4. Stopping vault playback (or leaving vault) safely consumes deferred v2 catalog
+  store.stopVaultPlayback();
+  expect(store.getState().manifestVersion).toBe("2.0.0");
+  expect(store.getState().segments[0]!.audioUrl).toBe(
+    "https://koe-cdn.eruoo.dev/en/v2vault01/audio.m4a",
+  );
+
+  store.dispose();
+  voicePlayer.dispose();
 });

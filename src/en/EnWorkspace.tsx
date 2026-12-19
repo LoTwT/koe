@@ -190,8 +190,17 @@ export function EnWorkspace(props: EnWorkspaceProps) {
       selectedId.set(next.selectedSegmentId);
     }
   });
-  // R2 / R4: Hydrate once on cold start without ever emitting unhandled rejections.
-  void store.ensureHydrated().catch(() => undefined);
+  // R2 / R4 / PR-C4: Hydrate once on cold start, then silently sync configured
+  // remote CDN manifest in background without ever emitting unhandled rejections.
+  void store
+    .ensureHydrated()
+    .then(() => {
+      if (store.hasConfiguredRemoteManifest()) {
+        return store.ensureRemoteSeedPackSynced();
+      }
+      return false;
+    })
+    .catch(() => undefined);
 
   // Desktop-EN keyboard shortcuts strictly scoped to active desktop EN workspace.
   // Automatically unbound when settings drawer is open, viewport < 900px,

@@ -25,6 +25,8 @@ import {
 import { EN_SEED_SCRIPTS } from "./seed-scripts.ts";
 
 export const EN_DEFAULT_CDN_BASE_URL = "https://koe-cdn.eruoo.dev" as const;
+export const EN_PRODUCTION_MANIFEST_PATH =
+  "en/packs/1.0.0/4f576ddff5086f946a5df5ca8083c0cd/manifest.json" as const;
 export const EN_HOT_DATA_BUDGET_BYTES = 1_500_000 as const;
 export const EN_DEFAULT_WAVEFORM_BAR_COUNT = 32 as const;
 export const EN_ASSET_CACHE_SCHEMA_VERSION = 1 as const;
@@ -496,6 +498,12 @@ export class EnSeedLoader {
     this.builtinIndex = buildBuiltinScriptIndex(this.builtinScripts);
   }
 
+  hasConfiguredManifestPath(): boolean {
+    return (
+      this.networkClient !== undefined && isNonEmptyString(this.manifestPath)
+    );
+  }
+
   /**
    * Serializes budget measurement and `writeJsonSafe` per `KoeStorage` instance
    * (R6) so concurrent cache writes cannot race past the strict `< 1.5 MB` cap.
@@ -964,6 +972,7 @@ export class EnSeedLoader {
    */
   async fetchAndCacheManifest(
     overrideManifestPath?: string,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<EnRemoteFetchResult<EnSeedPackManifest>> {
     const targetPath = (overrideManifestPath ?? this.manifestPath ?? "").trim();
     if (!this.networkClient || targetPath.length === 0) {
@@ -971,6 +980,14 @@ export class EnSeedLoader {
         ok: false,
         reason: "unconfigured",
         message: "Remote manifest path or network client is not configured",
+      };
+    }
+
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        reason: "network_error",
+        message: "Manifest fetch aborted",
       };
     }
 
@@ -994,12 +1011,21 @@ export class EnSeedLoader {
         url,
         method: "GET",
         target: "cdn",
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
     } catch (err) {
       return {
         ok: false,
         reason: "network_error",
         message: err instanceof Error ? err.message : "Manifest fetch failed",
+      };
+    }
+
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        reason: "network_error",
+        message: "Manifest fetch aborted",
       };
     }
 
@@ -1015,6 +1041,9 @@ export class EnSeedLoader {
     // R9.1: Check sequence inside `withEnStorageLock` before persisting so an
     // older delayed CDN response can NEVER overwrite a newer committed manifest.
     const guardedWrite = await withEnStorageLock(this.storage, async () => {
+      if (options?.signal?.aborted) {
+        return { aborted: true as const };
+      }
       if (requestSeq < syncState.committedSeq) {
         return { superseded: true as const };
       }
@@ -1028,6 +1057,13 @@ export class EnSeedLoader {
         this.storage.estimateUsage(),
         this.storage.getRaw(key),
       ]);
+      if (options?.signal?.aborted) {
+        return { aborted: true as const };
+      }
+      if (requestSeq < syncState.committedSeq) {
+        return { superseded: true as const };
+      }
+
       const existingBytes =
         existingRaw !== null
           ? estimateUtf8Bytes(key) + estimateUtf8Bytes(existingRaw)
@@ -1061,7 +1097,15 @@ export class EnSeedLoader {
         };
       }
 
-      syncState.committedSeq = requestSeq;
+      // Storage write has already committed: advance committedSeq first inside
+      // the lock so an earlier delayed request can never roll back the persisted
+      // manifest even if this caller was aborted while writeJsonSafe() ran (R5).
+      syncState.committedSeq = Math.max(syncState.committedSeq, requestSeq);
+
+      if (options?.signal?.aborted) {
+        return { aborted: true as const };
+      }
+
       return {
         superseded: false as const,
         cacheWrite: {
@@ -1070,6 +1114,14 @@ export class EnSeedLoader {
         },
       };
     });
+
+    if ("aborted" in guardedWrite && guardedWrite.aborted) {
+      return {
+        ok: false,
+        reason: "network_error",
+        message: "Manifest fetch aborted",
+      };
+    }
 
     if (guardedWrite.superseded) {
       return {
