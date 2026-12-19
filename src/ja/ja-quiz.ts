@@ -186,6 +186,8 @@ export function isGroupAllLit(
 
 /**
  * Derives the set of rows whose constituent kana are all `"lit"` in `stateById`.
+ * Intended strictly for one-time legacy/cross-device baseline hydration when no
+ * persisted `ja:row_progress` record exists yet — never for active quiz clear checks.
  */
 export function deriveClearedRowsFromState(
   stateById: ReadonlyMap<string, JaKanaState>,

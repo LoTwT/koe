@@ -115,25 +115,34 @@ interface ParsedRowProgress {
   readonly selectedRowGroup: JaKanaGroup | null;
 }
 
-function parsePersistedRowProgress(raw: string | null): ParsedRowProgress | null {
-  if (raw === null || raw.trim().length === 0) {
-    return null;
+type RowProgressReadResult =
+  | { readonly status: "found"; readonly value: ParsedRowProgress }
+  | { readonly status: "missing" }
+  | { readonly status: "corrupt" }
+  | { readonly status: "io_error"; readonly error: unknown };
+
+function parsePersistedRowProgress(raw: string | null): RowProgressReadResult {
+  if (raw === null) {
+    return { status: "missing" };
+  }
+  if (raw.trim().length === 0) {
+    return { status: "corrupt" };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return { status: "corrupt" };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return null;
+    return { status: "corrupt" };
   }
   const rec = parsed as Record<string, unknown>;
   if (
     rec.schemaVersion !== undefined &&
     rec.schemaVersion !== JA_ROW_PROGRESS_SCHEMA_VERSION
   ) {
-    return null;
+    return { status: "corrupt" };
   }
 
   const seen = new Set<JaKanaGroup>();
@@ -158,9 +167,12 @@ function parsePersistedRowProgress(raw: string | null): ParsedRowProgress | null
     : null;
 
   return {
-    clearedRows,
-    preferredMode,
-    selectedRowGroup,
+    status: "found",
+    value: {
+      clearedRows,
+      preferredMode,
+      selectedRowGroup,
+    },
   };
 }
 
@@ -332,6 +344,13 @@ export class JaStore {
   private hintUsedForCurrentQuestion = false;
   private sawSyncing = false;
   private rowProgressHydrated = false;
+  private rowProgressReadUncertain = true;
+  private hasConfirmedPersistedRowProgress = false;
+  private hasLocalQuizActivity = false;
+  private preferredModeDirty = false;
+  private preferredModeMutationSeq = 0;
+  private selectedReviewRowDirty = false;
+  private selectedReviewRowMutationSeq = 0;
   private lastObservedSyncKey: string;
   private disposed = false;
 
@@ -437,13 +456,12 @@ export class JaStore {
       return this.kanaStateById().get(entry.id) ?? createInitialJaKanaState();
     });
 
-    this.clearedRows = computed<ReadonlySet<JaKanaGroup>>(() => {
-      const merged = new Set<JaKanaGroup>(this.persistedClearedRows());
-      for (const group of deriveClearedRowsFromState(this.kanaStateById())) {
-        merged.add(group);
-      }
-      return merged;
-    });
+    // R1: active quiz row-clearing is driven strictly by zero-wrong full-row clears
+    // (plus one-time legacy/cross-device baseline hydration when `ja:row_progress` is missing).
+    // Never auto-derive cleared rows from live Leitner `lit` states during active practice.
+    this.clearedRows = computed<ReadonlySet<JaKanaGroup>>(() =>
+      this.persistedClearedRows(),
+    );
 
     this.clearedRowCount = computed(() => this.clearedRows().size);
 
@@ -561,12 +579,12 @@ export class JaStore {
     }
   }
 
-  private async readPersistedRowProgressSafe(): Promise<ParsedRowProgress | null> {
+  private async readPersistedRowProgressSafe(): Promise<RowProgressReadResult> {
     try {
       const raw = await this.storage.getRaw(JA_ROW_PROGRESS_STORAGE_KEY);
       return parsePersistedRowProgress(raw);
-    } catch {
-      return null;
+    } catch (error) {
+      return { status: "io_error", error };
     }
   }
 
@@ -574,6 +592,44 @@ export class JaStore {
     if (this.disposed) {
       return;
     }
+
+    // R2: If historical row progress has not been safely read yet (e.g. initial EIO),
+    // re-read and merge before writing; abort if read still fails to prevent clobbering disk history.
+    if (this.rowProgressReadUncertain) {
+      const retryRead = await this.readPersistedRowProgressSafe();
+      if (this.disposed) {
+        return;
+      }
+      if (retryRead.status === "io_error") {
+        return;
+      }
+      this.rowProgressReadUncertain = false;
+      if (retryRead.status === "found") {
+        this.hasConfirmedPersistedRowProgress = true;
+        const merged = new Set<JaKanaGroup>(this.persistedClearedRows());
+        for (const group of retryRead.value.clearedRows) {
+          merged.add(group);
+        }
+        batch(() => {
+          this.persistedClearedRows.set(merged);
+          if (
+            !this.preferredModeDirty &&
+            retryRead.value.preferredMode !== null
+          ) {
+            this.preferredQuizMode.set(retryRead.value.preferredMode);
+          }
+          if (
+            !this.selectedReviewRowDirty &&
+            retryRead.value.selectedRowGroup !== null
+          ) {
+            this.selectedReviewRow.set(retryRead.value.selectedRowGroup);
+          }
+        });
+      }
+    }
+
+    const modeSeqAtWrite = this.preferredModeMutationSeq;
+    const rowSeqAtWrite = this.selectedReviewRowMutationSeq;
     const clearedList = JA_KANA_GROUPS.filter((group) =>
       this.clearedRows().has(group),
     );
@@ -586,9 +642,22 @@ export class JaStore {
         : {}),
     };
     try {
-      await this.storage.writeJsonSafe(JA_ROW_PROGRESS_STORAGE_KEY, payload);
+      const writeRes = await this.storage.writeJsonSafe(
+        JA_ROW_PROGRESS_STORAGE_KEY,
+        payload,
+      );
+      if (writeRes.ok) {
+        this.hasConfirmedPersistedRowProgress = true;
+        if (this.preferredModeMutationSeq === modeSeqAtWrite) {
+          this.preferredModeDirty = false;
+        }
+        if (this.selectedReviewRowMutationSeq === rowSeqAtWrite) {
+          this.selectedReviewRowDirty = false;
+        }
+      }
     } catch {
-      // Never crash JA quiz or chart flow on row-progress storage I/O failure.
+      // Never crash JA quiz or chart flow on row-progress storage I/O failure;
+      // dirty flags stay true so reload/sync never rolls back in-memory choices (R4).
     }
   }
 
@@ -618,7 +687,7 @@ export class JaStore {
         return { snapshots: jaSnapshots, outbox: rawOutbox };
       },
     );
-    const parsedRowProgress = await this.readPersistedRowProgressSafe();
+    const rowProgressRead = await this.readPersistedRowProgressSafe();
     if (this.disposed) {
       return;
     }
@@ -631,39 +700,70 @@ export class JaStore {
     }
     const nextPending = filterJaOutboxEvents(outbox);
 
-    const projected = projectJaKanaStates(nextSnaps, nextPending);
-    const derivedFromState = deriveClearedRowsFromState(projected);
     const mergedPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
-    if (parsedRowProgress) {
-      for (const group of parsedRowProgress.clearedRows) {
+    let diskPreferredMode: JaQuizMode | null = null;
+    let diskSelectedRowGroup: JaKanaGroup | null = null;
+
+    if (rowProgressRead.status === "io_error") {
+      // R2: Mark disk progress uncertain so future writes re-read/merge or abort instead of clobbering.
+      this.rowProgressReadUncertain = true;
+    } else if (rowProgressRead.status === "found") {
+      this.rowProgressReadUncertain = false;
+      this.hasConfirmedPersistedRowProgress = true;
+      for (const group of rowProgressRead.value.clearedRows) {
         mergedPersisted.add(group);
       }
+      diskPreferredMode = rowProgressRead.value.preferredMode;
+      diskSelectedRowGroup = rowProgressRead.value.selectedRowGroup;
+    } else if (rowProgressRead.status === "missing") {
+      this.rowProgressReadUncertain = false;
+      // R1: One-time legacy/cross-device compatibility baseline ONLY when `ja:row_progress`
+      // does not exist yet and no local quiz practice has occurred in this session.
+      // Derives strictly from authoritative synced snapshots (never local outbox events).
+      if (
+        !this.hasLocalQuizActivity &&
+        !this.hasConfirmedPersistedRowProgress
+      ) {
+        const authoritativeStates = projectJaKanaStates(nextSnaps, []);
+        for (const group of deriveClearedRowsFromState(authoritativeStates)) {
+          mergedPersisted.add(group);
+        }
+      }
+    } else {
+      // status === "corrupt": degrade cleanly without throwing.
+      this.rowProgressReadUncertain = false;
     }
-    const effectiveClearedAfterMerge = new Set<JaKanaGroup>(mergedPersisted);
-    for (const group of derivedFromState) {
-      effectiveClearedAfterMerge.add(group);
-    }
-    const allClearedAfterMerge = isAllRowsCleared(effectiveClearedAfterMerge);
+
+    const allClearedAfterMerge = isAllRowsCleared(mergedPersisted);
 
     batch(() => {
       this.authoritativeSnapshotsById.set(nextSnaps);
       this.pendingOutboxEvents.set(nextPending);
       this.persistedClearedRows.set(mergedPersisted);
+
       if (!this.rowProgressHydrated) {
         this.rowProgressHydrated = true;
-        if (parsedRowProgress?.selectedRowGroup) {
-          this.selectedReviewRow.set(parsedRowProgress.selectedRowGroup);
+        if (!this.selectedReviewRowDirty && diskSelectedRowGroup !== null) {
+          this.selectedReviewRow.set(diskSelectedRowGroup);
         }
-        if (parsedRowProgress?.preferredMode) {
-          this.preferredQuizMode.set(parsedRowProgress.preferredMode);
-        } else if (allClearedAfterMerge) {
-          this.preferredQuizMode.set("random");
+        if (!this.preferredModeDirty) {
+          if (diskPreferredMode !== null) {
+            this.preferredQuizMode.set(diskPreferredMode);
+          } else if (
+            rowProgressRead.status !== "io_error" &&
+            allClearedAfterMerge
+          ) {
+            this.preferredQuizMode.set("random");
+          }
         }
-      } else if (
-        allClearedAfterMerge &&
-        parsedRowProgress?.preferredMode === "random"
-      ) {
-        this.preferredQuizMode.set("random");
+      } else {
+        // R4: Never roll back unpersisted in-memory user preferences on reload/sync refresh.
+        if (!this.selectedReviewRowDirty && diskSelectedRowGroup !== null) {
+          this.selectedReviewRow.set(diskSelectedRowGroup);
+        }
+        if (!this.preferredModeDirty && diskPreferredMode !== null) {
+          this.preferredQuizMode.set(diskPreferredMode);
+        }
       }
     });
   }
@@ -722,6 +822,8 @@ export class JaStore {
     if (mode === "random" && !this.allRowsCleared()) {
       return false;
     }
+    this.preferredModeMutationSeq += 1;
+    this.preferredModeDirty = true;
     this.preferredQuizMode.set(mode);
     void this.persistRowProgressQueued();
 
@@ -746,10 +848,24 @@ export class JaStore {
       readonly autoPlay?: boolean;
     } = {},
   ): void {
-    this.selectedReviewRow.set(rowGroup);
-    if (this.allRowsCleared()) {
-      this.preferredQuizMode.set("row");
-    }
+    this.selectedReviewRowMutationSeq += 1;
+    this.selectedReviewRowDirty = true;
+    batch(() => {
+      this.selectedReviewRow.set(rowGroup);
+      if (this.allRowsCleared()) {
+        this.preferredModeMutationSeq += 1;
+        this.preferredModeDirty = true;
+        this.preferredQuizMode.set("row");
+      }
+      // R3: When selecting a row from chart (without starting immediately), clear any
+      // stale unfinished/other-row session so activeRowGroup & focusGroupLabel stay 100% consistent.
+      if (!options.startRound) {
+        const existing = this.quizSession();
+        if (existing && (existing.phase === "question" || existing.rowGroup !== rowGroup)) {
+          this.quizSession.set(null);
+        }
+      }
+    });
     void this.persistRowProgressQueued();
 
     if (options.startRound) {
@@ -863,6 +979,8 @@ export class JaStore {
       this.roundLastSaveErrorCode.set(null);
       if (options.mode !== undefined && unlockedRandom) {
         if (this.preferredQuizMode() !== effectiveMode) {
+          this.preferredModeMutationSeq += 1;
+          this.preferredModeDirty = true;
           this.preferredQuizMode.set(effectiveMode);
           modePreferenceChanged = true;
         }
@@ -873,6 +991,8 @@ export class JaStore {
         options.rowGroup !== undefined
       ) {
         if (this.selectedReviewRow() !== effectiveRowGroup) {
+          this.selectedReviewRowMutationSeq += 1;
+          this.selectedReviewRowDirty = true;
           this.selectedReviewRow.set(effectiveRowGroup);
           modePreferenceChanged = true;
         }
@@ -1006,6 +1126,7 @@ export class JaStore {
 
     const answerRoundId = currentSession.roundId;
     const answerQuestionId = currentQuestion.id;
+    this.hasLocalQuizActivity = true;
     this.quizSession.set(nextSession);
 
     const res = await this.enqueueJaEvent(
@@ -1092,17 +1213,27 @@ export class JaStore {
       );
 
       const summary = completedSession.summary;
-      const shouldPersistRowProgress = Boolean(
+      const shouldRecordRowClear = Boolean(
         summary && summary.rowNewlyCleared && summary.rowGroup !== null,
       );
+      const shouldPersistRowProgress =
+        shouldRecordRowClear ||
+        Boolean(
+          summary &&
+            summary.mode === "row" &&
+            !summary.perfectRound &&
+            !this.hasConfirmedPersistedRowProgress,
+        );
 
       this.hintUsedForCurrentQuestion = this.hintMode();
       batch(() => {
-        if (shouldPersistRowProgress && summary && summary.rowGroup !== null) {
+        if (shouldRecordRowClear && summary && summary.rowGroup !== null) {
           const nextPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
           nextPersisted.add(summary.rowGroup);
           this.persistedClearedRows.set(nextPersisted);
           if (summary.allRowsClearedAfter) {
+            this.preferredModeMutationSeq += 1;
+            this.preferredModeDirty = true;
             this.preferredQuizMode.set("random");
           }
         }
@@ -1136,7 +1267,15 @@ export class JaStore {
     this.navigationEpoch += 1;
     this.activeSettlingEpoch = null;
     this.stopAudio();
-    this.mobileView.set("chart");
+    const session = this.quizSession();
+    batch(() => {
+      // R3: Abandoning an unfinished quiz or returning to chart after all rows are cleared
+      // clears the transient session so chart row selection & focus label never drift from startQuizRound().
+      if (session && (session.phase === "question" || this.allRowsCleared())) {
+        this.quizSession.set(null);
+      }
+      this.mobileView.set("chart");
+    });
   }
 
   stopAudio(): void {

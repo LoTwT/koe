@@ -1485,7 +1485,10 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
   expect(r1Complete).toContain("本局有 1 音待巩固，全对刷完一次即可进入下一行");
   expect(r1Complete).toContain("再刷 あ行");
   expect(r1Complete).not.toContain("あ行 全对通关");
-  expect(app.storage()[JA_ROW_PROGRESS_STORAGE_KEY]).toBeUndefined();
+  const rawAfterMiss = app.storage()[JA_ROW_PROGRESS_STORAGE_KEY];
+  if (rawAfterMiss !== undefined) {
+    expect(JSON.parse(rawAfterMiss).clearedRows).toEqual([]);
+  }
 
   // Round 2: pressing 再刷 あ行 stays on あ行; answering all 5 right clears あ行!
   let round2 = createQuizRound(emptyState, {
@@ -1704,12 +1707,35 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
   }
 });
 
-test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced rows, recovers corrupt JSON, and never crashes on storage quota/IO failure", async () => {
-  // 1. Perfect row clear persists across relaunch + merges synced all-lit row snapshots
+test("PR-C5 persistence: cold-start all-lit baseline, clearedRows restart survival, corrupt JSON recovery, and quota/IO failure safety", async () => {
+  // 1a. Cold-start legacy/cross-device baseline: when ja:row_progress is missing and no local quiz
+  // activity occurred, authoritative all-lit snapshots (か行) hydrate as initial cleared baseline.
+  const legacyBackend = createMemoryBackend();
+  const legacyStorage = createKoeStorage({ backend: legacyBackend });
+  const legacySync = createSyncClient({ storage: legacyStorage });
+  const vp = createVoicePlayer();
+
+  const kaKana = JA_SEION_KANA.filter((entry) => entry.group === "ka");
+  await legacyStorage.putSnapshots(
+    kaKana.map((entry, idx) => makeJaSnapshot(entry.id, 3, 20 + idx)),
+  );
+  const legacyStore = createJaStore({
+    storage: legacyStorage,
+    syncClient: legacySync,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await legacyStore.hydrate();
+  expect(legacyStore.isRowCleared("ka")).toBe(true);
+  expect(legacyStore.clearedRowCount()).toBe(1);
+  expect(legacyStore.nextUnclearedRow()).toBe("a");
+  legacyStore.dispose();
+
+  // 1b. Perfect row clear persists across relaunch, and once ja:row_progress exists,
+  // external lit snapshots do not silently bypass row-clear tracking.
   const backend = createMemoryBackend();
   const storage = createKoeStorage({ backend });
   const syncClient = createSyncClient({ storage });
-  const vp = createVoicePlayer();
 
   const store1 = createJaStore({
     storage,
@@ -1730,12 +1756,6 @@ test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced row
   expect(store1.isRowCleared("ya")).toBe(true);
   expect(store1.clearedRowCount()).toBe(1);
 
-  // Also seed all 5 kana of か行 as authoritative "lit" snapshots (simulating sync from another device)
-  const kaKana = JA_SEION_KANA.filter((entry) => entry.group === "ka");
-  await storage.putSnapshots(
-    kaKana.map((entry, idx) => makeJaSnapshot(entry.id, 3, 20 + idx)),
-  );
-
   // Relaunch a brand-new JaStore on the same storage
   const store2 = createJaStore({
     storage,
@@ -1745,15 +1765,13 @@ test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced row
   });
   await store2.hydrate();
   expect(store2.isRowCleared("ya")).toBe(true);
-  expect(store2.isRowCleared("ka")).toBe(true);
-  expect(store2.clearedRowCount()).toBe(2);
-  // First uncleared row is still あ行
+  expect(store2.clearedRowCount()).toBe(1);
   expect(store2.nextUnclearedRow()).toBe("a");
 
   store1.dispose();
   store2.dispose();
 
-  // 2. Corrupt JSON in ja:row_progress degrades safely
+  // 2. Corrupt JSON in ja:row_progress degrades safely to empty without crashing
   await backend.setItem(JA_ROW_PROGRESS_STORAGE_KEY, "{not-valid-json");
   const corruptStore = createJaStore({
     storage,
@@ -1763,8 +1781,7 @@ test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced row
   });
   await corruptStore.hydrate();
   expect(corruptStore.hydrated()).toBe(true);
-  // Still keeps synced all-lit か行 even though ja:row_progress was corrupt
-  expect(corruptStore.isRowCleared("ka")).toBe(true);
+  expect(corruptStore.clearedRowCount()).toBe(0);
   corruptStore.dispose();
 
   // 3. Quota error AND non-quota I/O error on ja:row_progress never crash hydrate/advance/setQuizMode
@@ -1834,5 +1851,365 @@ test("PR-C5 persistence: clearedRows survives restart, merges all-lit synced row
   expect(hostileStore.isRowCleared("wa")).toBe(true);
 
   hostileStore.dispose();
+  vp.dispose();
+});
+
+test("PR-C5 R1 regression: 3 consecutive missed a-row rounds light up all 5 kana yet never clear a-row or advance to ka-row", async () => {
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await store.hydrate();
+  expect(store.hintMode()).toBe(false);
+
+  // Astra's exact R1 repro: 3 consecutive a-row rounds, each missing exactly 1 kana
+  // (round 1 miss あ, round 2 miss い, round 3 miss あ) while getting all other items + retries right.
+  const missedTargetsByRound = ["ja:kana:a", "ja:kana:i", "ja:kana:a"] as const;
+  for (const missId of missedTargetsByRound) {
+    const round = store.startQuizRound({ autoPlay: false });
+    expect(round.mode).toBe("row");
+    expect(round.rowGroup).toBe("a");
+
+    let missedOnce = false;
+    while (store.quizSession()?.phase === "question") {
+      const session = store.quizSession()!;
+      const q = session.questions[session.currentIndex];
+      const shouldMiss = !missedOnce && !q.isRetry && q.target.id === missId;
+      const optionIdx = shouldMiss
+        ? q.options.findIndex((o) => o.id !== q.target.id)
+        : q.options.findIndex((o) => o.id === q.target.id);
+      if (shouldMiss) {
+        missedOnce = true;
+      }
+      await store.answerQuizOption(optionIdx);
+      await store.advanceQuiz({ autoPlay: false });
+    }
+
+    expect(missedOnce).toBe(true);
+    const completed = store.quizSession();
+    expect(completed?.phase).toBe("complete");
+    expect(completed?.summary?.wrongCountInRound).toBe(1);
+    expect(completed?.summary?.perfectRound).toBe(false);
+    expect(completed?.summary?.rowNewlyCleared).toBe(false);
+    expect(store.isRowCleared("a")).toBe(false);
+  }
+
+  // Even when all 5 kana in あ行 have accumulated Leitner box >= 3 ("lit"),
+  // あ行 MUST NOT be cleared because no round finished with wrongCountInRound === 0!
+  const aRowKana = JA_SEION_KANA.filter((k) => k.group === "a");
+  // Confirm at least 3+ kana (and after 1 more missed round on い, all 5) are lit without clearing a-row:
+  const round4 = store.startQuizRound({ autoPlay: false });
+  expect(round4.rowGroup).toBe("a");
+  let missedR4 = false;
+  while (store.quizSession()?.phase === "question") {
+    const session = store.quizSession()!;
+    const q = session.questions[session.currentIndex];
+    const shouldMiss = !missedR4 && !q.isRetry && q.target.id === "ja:kana:u";
+    const idx = shouldMiss
+      ? q.options.findIndex((o) => o.id !== q.target.id)
+      : q.options.findIndex((o) => o.id === q.target.id);
+    if (shouldMiss) missedR4 = true;
+    await store.answerQuizOption(idx);
+    await store.advanceQuiz({ autoPlay: false });
+  }
+  expect(aRowKana.every((k) => store.getKanaState(k.id).status === "lit")).toBe(
+    true,
+  );
+  expect(store.litCount()).toBe(5);
+  expect(store.isRowCleared("a")).toBe(false);
+  expect(store.clearedRowCount()).toBe(0);
+  expect(store.nextUnclearedRow()).toBe("a");
+
+  // Return to chart, reloadFromStorage, simulate synced all-lit snapshots, and relaunch -> STILL あ行!
+  store.returnToChart();
+  await storage.putSnapshots(
+    aRowKana.map((entry, idx) => makeJaSnapshot(entry.id, 3, 50 + idx)),
+  );
+  await store.reloadFromStorage();
+  expect(store.isRowCleared("a")).toBe(false);
+
+  const reopenedRound = store.startQuizRound({ autoPlay: false });
+  expect(reopenedRound.mode).toBe("row");
+  expect(reopenedRound.rowGroup).toBe("a");
+
+  const relaunched = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await relaunched.hydrate();
+  expect(relaunched.litCount()).toBe(5);
+  expect(relaunched.isRowCleared("a")).toBe(false);
+  expect(relaunched.nextUnclearedRow()).toBe("a");
+
+  store.dispose();
+  relaunched.dispose();
+  vp.dispose();
+});
+
+test("PR-C5 R2 regression: initial EIO on ja:row_progress read preserves disk history on recovery and aborts write if EIO persists", async () => {
+  // Part A: Initial EIO -> recovers before write -> perfect a-row merges and keeps ["a","ka","sa"]
+  const mapA = new Map<string, string>([
+    [
+      JA_ROW_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        clearedRows: ["a", "ka", "sa"],
+        preferredMode: "row",
+      }),
+    ],
+  ]);
+  let rowProgressReadCountA = 0;
+  const backendA: StorageBackend = {
+    async getItem(key) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY) {
+        rowProgressReadCountA += 1;
+        if (rowProgressReadCountA === 1) {
+          throw new Error("EIO: transient initial read failure");
+        }
+      }
+      return mapA.has(key) ? mapA.get(key)! : null;
+    },
+    async setItem(key, value) {
+      mapA.set(key, value);
+    },
+    async removeItem(key) {
+      mapA.delete(key);
+    },
+    async keys() {
+      return Array.from(mapA.keys());
+    },
+    async clear() {
+      mapA.clear();
+    },
+  };
+
+  const storageA = createKoeStorage({ backend: backendA });
+  const syncA = createSyncClient({ storage: storageA });
+  const vp = createVoicePlayer();
+  const storeA = createJaStore({
+    storage: storageA,
+    syncClient: syncA,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+
+  await storeA.ensureHydrated();
+  expect(storeA.hydrated()).toBe(true);
+  expect(rowProgressReadCountA).toBe(1);
+
+  // Complete a perfect あ行 round after transient EIO clears -> MUST merge disk ["a","ka","sa"], NOT overwrite with ["a"]!
+  storeA.startQuizRound({ mode: "row", rowGroup: "a", autoPlay: false });
+  while (storeA.quizSession()?.phase === "question") {
+    const session = storeA.quizSession()!;
+    const q = session.questions[session.currentIndex];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await storeA.answerQuizOption(rightIdx);
+    await storeA.advanceQuiz({ autoPlay: false });
+  }
+  await storeA.flushPendingWrites();
+
+  const savedA = JSON.parse(mapA.get(JA_ROW_PROGRESS_STORAGE_KEY) ?? "{}");
+  expect(savedA.clearedRows).toEqual(["a", "ka", "sa"]);
+  expect(storeA.isRowCleared("a")).toBe(true);
+  expect(storeA.isRowCleared("ka")).toBe(true);
+  expect(storeA.isRowCleared("sa")).toBe(true);
+  storeA.dispose();
+
+  // Part B: Persistent EIO on ja:row_progress reads -> write MUST abort without touching disk!
+  const originalPayload = JSON.stringify({
+    schemaVersion: 1,
+    clearedRows: ["a", "ka", "sa"],
+    preferredMode: "row",
+  });
+  const mapB = new Map<string, string>([
+    [JA_ROW_PROGRESS_STORAGE_KEY, originalPayload],
+  ]);
+  let rowProgressWriteAttemptsB = 0;
+  const backendB: StorageBackend = {
+    async getItem(key) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY) {
+        throw new Error("EIO: persistent read failure");
+      }
+      return mapB.has(key) ? mapB.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY) {
+        rowProgressWriteAttemptsB += 1;
+      }
+      mapB.set(key, value);
+    },
+    async removeItem(key) {
+      mapB.delete(key);
+    },
+    async keys() {
+      return Array.from(mapB.keys());
+    },
+    async clear() {
+      mapB.clear();
+    },
+  };
+
+  const storageB = createKoeStorage({ backend: backendB });
+  const syncB = createSyncClient({ storage: storageB });
+  const storeB = createJaStore({
+    storage: storageB,
+    syncClient: syncB,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await storeB.ensureHydrated();
+
+  storeB.startQuizRound({ mode: "row", rowGroup: "ya", autoPlay: false });
+  while (storeB.quizSession()?.phase === "question") {
+    const session = storeB.quizSession()!;
+    const q = session.questions[session.currentIndex];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await storeB.answerQuizOption(rightIdx);
+    await storeB.advanceQuiz({ autoPlay: false });
+  }
+  await storeB.flushPendingWrites();
+
+  // Write was aborted; disk still preserves untouched ["a","ka","sa"] while in-memory session stays usable.
+  expect(rowProgressWriteAttemptsB).toBe(0);
+  expect(mapB.get(JA_ROW_PROGRESS_STORAGE_KEY)).toBe(originalPayload);
+  expect(storeB.isRowCleared("ya")).toBe(true);
+
+  storeB.dispose();
+  vp.dispose();
+});
+
+test("PR-C5 R3 regression: 360x640 mobile exit unfinished row drill -> pick another row keeps chart highlight, copy, and next drill 100% consistent", async () => {
+  const seededStorage: Record<string, string> = {
+    [JA_ROW_PROGRESS_STORAGE_KEY]: JSON.stringify({
+      schemaVersion: 1,
+      clearedRows: JA_KANA_GROUPS,
+      preferredMode: "row",
+      selectedRowGroup: "a",
+    }),
+  };
+
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 360,
+    height: 640,
+    colorScheme: "light",
+    storage: seededStorage,
+  });
+
+  await app.waitUntil(() => app.shows("id:ja-row-selector"));
+  expect(app.texts().join(" ")).toContain("当前选中 あ行");
+
+  // 1. Start あ行 drill and exit via 返回图鉴 without finishing
+  await app.press("id:ja-start-quiz-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts().join(" ")).toContain("按行复习 あ行 · 10/10 行已通关");
+
+  await app.press("id:ja-quiz-back-btn");
+  await app.waitFor("id:ja-row-selector");
+
+  // 2. Tap か行 on the chart row selector
+  await app.press("id:ja-row-pick-ka");
+  await app.waitUntil(() => app.texts().join(" ").includes("当前选中 か行"));
+
+  // 3. Verify highlight, copy, and focus label all agree on か行 (NOT stale あ行)
+  const chartText = app.texts().join(" ");
+  expect(chartText).toContain("按行复习中 · 当前选中 か行");
+  expect(chartText).toContain("本轮聚焦 か行");
+  expect(chartText).not.toContain("当前选中 あ行");
+  expect(app.viewStyle("id:ja-row-pick-ka")?.borderColors?.[0]?.toLowerCase()).toBe(
+    "#66569dff",
+  );
+  expect(app.viewStyle("id:ja-row-pick-a")?.borderColors?.[0]?.toLowerCase()).not.toBe(
+    "#66569dff",
+  );
+
+  // 4. Press start -> enters か行, 100% matching the chart selection
+  await app.press("id:ja-start-quiz-btn");
+  await app.waitFor("id:ja-quiz-view");
+  expect(app.texts().join(" ")).toContain("按行复习 か行 · 10/10 行已通关");
+});
+
+test("PR-C5 R4 regression: EIO on ja:row_progress write prevents reloadFromStorage() from rolling back in-memory quizMode and flushes on next writable save", async () => {
+  const map = new Map<string, string>([
+    [
+      JA_ROW_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        clearedRows: JA_KANA_GROUPS,
+        preferredMode: "random",
+      }),
+    ],
+  ]);
+  let failRowProgressWrite = false;
+  const backend: StorageBackend = {
+    async getItem(key) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    async setItem(key, value) {
+      if (key === JA_ROW_PROGRESS_STORAGE_KEY && failRowProgressWrite) {
+        throw new Error("EIO: simulated row-progress write failure");
+      }
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async keys() {
+      return Array.from(map.keys());
+    },
+    async clear() {
+      map.clear();
+    },
+  };
+
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+
+  await store.hydrate();
+  expect(store.allRowsCleared()).toBe(true);
+  expect(store.quizMode()).toBe("random");
+
+  // Arm write EIO, switch to "row" and start round -> write fails, in-memory mode & session stay "row"
+  failRowProgressWrite = true;
+  expect(store.setQuizMode("row", { startRound: true })).toBe(true);
+  await store.flushPendingWrites();
+  expect(store.quizMode()).toBe("row");
+  expect(store.quizSession()?.mode).toBe("row");
+  // Disk still has stale "random"
+  expect(JSON.parse(map.get(JA_ROW_PROGRESS_STORAGE_KEY)!).preferredMode).toBe(
+    "random",
+  );
+
+  // reloadFromStorage() (e.g. SyncClient refresh) MUST NOT roll back quizMode to "random"!
+  await store.reloadFromStorage();
+  expect(store.quizMode()).toBe("row");
+  expect(store.quizSession()?.mode).toBe("row");
+
+  // Once storage becomes writable again, next row-progress save flushes "row" cleanly to disk
+  failRowProgressWrite = false;
+  store.selectRowForDrill("sa");
+  await store.flushPendingWrites();
+  const persistedAfterRecovery = JSON.parse(
+    map.get(JA_ROW_PROGRESS_STORAGE_KEY)!,
+  );
+  expect(persistedAfterRecovery.preferredMode).toBe("row");
+  expect(persistedAfterRecovery.selectedRowGroup).toBe("sa");
+
+  store.dispose();
   vp.dispose();
 });
