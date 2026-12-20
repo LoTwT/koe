@@ -217,9 +217,9 @@ test("Regression R8 & R9: settings drawer rejects CDN sync node and JA/EN slots 
   expect(app.shows("id:ja-mode-random")).toBe(false);
   const jaText = app.texts().join(" ");
   expect(jaText).toContain("46 平假名清音图鉴");
-  expect(jaText).toContain("あ行 · 0/10 行已通关");
-  expect(jaText).toContain("每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习");
-  expect(jaText).toContain("开始 1 分钟 5 音快刷");
+  expect(jaText).toContain("あ行 · 0/10 行已过关");
+  expect(jaText).toContain("点击左侧行头或顶部段头可切换范围");
+  expect(jaText).toContain("练习あ行");
   expect(jaText).not.toContain("待接入");
 
   // PR-7 EN slot is now wired into AppShell and renders EN-1 queue cleanly without stale placeholders.
@@ -275,22 +275,28 @@ test("EN desktop shell slots: renders isolated EN sidebar progress/queue and syn
   expect(app.texts().join(" ")).toContain("Prompt Caching in Practice");
 });
 
-test("App shell smoke test: desktop JA slot renders isolated sidebar extra, dual-column studio, and blocks shortcuts while settings drawer is open", async () => {
+test("App shell smoke test: desktop JA slot renders single main stage, isolated sidebar extra, and blocks shortcuts while settings drawer is open", async () => {
   const app = await open("./App.tsx", {
     width: 900,
     height: 800,
     colorScheme: "light",
   });
 
-  await app.waitUntil(() => app.shows("id:ja-quiz-view"));
+  await app.waitUntil(() => app.shows("id:ja-desktop-stage"));
   expect(app.shows("id:desktop-sidebar")).toBe(true);
   expect(app.shows("id:ja-sidebar-extra")).toBe(true);
-  expect(app.shows("id:ja-desktop-studio")).toBe(true);
   expect(app.shows("id:ja-kana-grid")).toBe(true);
-  expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
+  expect(app.shows("id:ja-quiz-view")).toBe(false);
+  // Window width < 1040 hides topbar subtitle hint to avoid overlap at 900px breakpoint
+  expect(app.shows("id:ja-topbar-hint")).toBe(false);
+
+  // Enter zero-spoiler quiz stage via single primary CTA
+  await app.press("id:ja-primary-drill-btn");
+  await app.waitUntil(() => app.shows("id:ja-quiz-view"));
+  expect(app.shows("id:ja-kana-grid")).toBe(false);
 
   // R4: Opening settings drawer without focusing an input blocks desktop '1' shortcut
-  await app.press("id:sync-dot-trigger");
+  await app.press("id:settings-open-button");
   expect(app.shows("id:settings-drawer")).toBe(true);
   await app.keyboard.press("1");
   expect(app.shows("id:ja-quiz-feedback")).toBe(false);

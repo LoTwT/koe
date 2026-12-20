@@ -1,6 +1,6 @@
 {
   "generator": "human-native-studio-recordings",
-  "generatedAt": "2026-12-19T11:23:11.647Z",
+  "generatedAt": "2026-12-20T07:50:00.000Z",
   "itemCount": 106,
   "credit": "46 清音：FUN Japanese Learning / arsalan-anwari/kana-sounds (CC BY 4.0)；入门词：Tofugu & WaniKani (CC BY-SA 4.0)、Lingua Libre / Fukujinzuke (CC BY 4.0)",
   "sources": {
@@ -12,14 +12,15 @@
     },
     "words": [
       {
-        "count": 58,
+        "count": 57,
         "name": "Tofugu & WaniKani Japanese Vocabulary Pronunciation Audio",
         "url": "https://github.com/tofugu/japanese-vocabulary-pronunciation-audio",
         "license": "CC BY-SA 4.0"
       },
       {
-        "count": 2,
+        "count": 3,
         "items": [
+          "ja:word:ai",
           "ja:word:ao",
           "ja:word:koko"
         ],

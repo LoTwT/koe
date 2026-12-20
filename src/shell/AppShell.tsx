@@ -1,6 +1,6 @@
 import { cleanup, Text, View } from "nsh";
 import type { Channel } from "../core/sync-types.ts";
-import { LAYOUT } from "../theme/index.ts";
+import { LAYOUT, VectorIcon } from "../theme/index.ts";
 import {
   DefaultEnWorkspace,
   DefaultJaWorkspace,
@@ -62,6 +62,11 @@ export function AppShell(props: AppShellProps = {}) {
     });
   }
 
+  const handleQuickThemeToggle = () => {
+    const next = store.appearance() === "dark" ? "light" : "dark";
+    void store.setThemePreference(next);
+  };
+
   const slotContext = (channel: Channel): ChannelSlotContext => ({
     channel,
     theme: store.theme,
@@ -110,7 +115,7 @@ export function AppShell(props: AppShellProps = {}) {
       <If
         when={store.isDesktop()}
         else={
-          /* Narrow / Mobile Shell: Top Bar + Fluid Main Workspace */
+          /* Narrow / Mobile Shell: 44px Top Bar + Fluid Main Workspace */
           <View testID="mobile-shell" style={{ flex: 1 }}>
             <View
               testID="mobile-top-bar"
@@ -130,7 +135,7 @@ export function AppShell(props: AppShellProps = {}) {
                 style={{
                   flexDirection: "row",
                   alignItems: "baseline",
-                  gap: 6,
+                  gap: store.theme().spacing[2],
                 }}
               >
                 <Text
@@ -229,12 +234,52 @@ export function AppShell(props: AppShellProps = {}) {
                 ))}
               </View>
 
-              {/* Top-Right Quiet 7px Sync Dot */}
-              <SyncDotButton
-                theme={store.theme}
-                syncState={store.syncState}
-                onPress={() => store.toggleDrawer()}
-              />
+              {/* Top-Right Theme Quick Toggle + Quiet 7px Sync Dot */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: store.theme().spacing[1],
+                }}
+              >
+                <View
+                  testID="theme-quick-toggle"
+                  role="button"
+                  accessibilityLabel={
+                    store.appearance() === "dark"
+                      ? "切换到浅色主题"
+                      : "切换到深色主题"
+                  }
+                  hitSlop={4}
+                  onPress={handleQuickThemeToggle}
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: store.theme().radius.md,
+                    borderWidth: 1,
+                    borderColor: store.theme().surface.separator,
+                    backgroundColor: store.theme().surface.surface,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  hoverStyle={{
+                    backgroundColor: store.theme().channel.accentSoft,
+                    borderColor: store.theme().channel.accentBorder,
+                  }}
+                >
+                  <VectorIcon
+                    name={store.appearance() === "dark" ? "sun" : "moon"}
+                    size={14}
+                    color={store.theme().surface.textSecondary}
+                  />
+                </View>
+
+                <SyncDotButton
+                  theme={store.theme}
+                  syncState={store.syncState}
+                  onPress={() => store.toggleDrawer()}
+                />
+              </View>
             </View>
 
             {/* Fluid Main Workspace */}
@@ -273,163 +318,190 @@ export function AppShell(props: AppShellProps = {}) {
               style={{
                 flexDirection: "row",
                 alignItems: "baseline",
-                justifyContent: "space-between",
                 paddingHorizontal: store.theme().spacing[1],
+                gap: store.theme().spacing[2],
               }}
             >
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "baseline",
-                  gap: 6,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 18,
-                    fontWeight: 600,
-                    color: store.theme().surface.text,
-                  }}
-                >
-                  koe
-                </Text>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: store.theme().surface.textMuted,
-                  }}
-                >
-                  こえ
-                </Text>
-              </View>
               <Text
                 style={{
-                  fontSize: 11,
+                  fontSize: 18,
+                  fontWeight: 600,
+                  color: store.theme().surface.text,
+                }}
+              >
+                koe
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: 500,
                   color: store.theme().surface.textMuted,
                 }}
               >
-                {store.theme().appearanceLabel}
+                こえ
               </Text>
             </View>
 
-            {/* Isolated Channel Switch List */}
+            {/* Compact 2-Column Segmented Channel Switch (JA 日语 | EN 英语) */}
             <View
               testID="channel-switch"
               role="tablist"
               accessibilityLabel="语言频道切换"
-              style={{ gap: store.theme().spacing[1] }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                padding: store.theme().spacing[1],
+                gap: store.theme().spacing[1],
+                borderRadius: store.theme().radius.md,
+                backgroundColor: store.theme().surface.fill,
+                borderWidth: 1,
+                borderColor: store.theme().surface.separator,
+              }}
             >
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: store.theme().surface.textMuted,
-                  paddingHorizontal: store.theme().spacing[2],
-                  marginBottom: store.theme().spacing[1],
-                }}
-              >
-                学习频道
-              </Text>
-
-              {CHANNELS.map((item) => (
-                <View
-                  testID={item.testID}
-                  role="tab"
-                  accessibilityState={{
-                    selected: store.activeChannel() === item.id,
-                  }}
-                  onPress={() => void store.setChannel(item.id)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    height: 36,
-                    paddingHorizontal: store.theme().spacing[3],
-                    borderRadius: store.theme().radius.md,
-                    borderWidth: 1,
-                    borderColor:
-                      store.activeChannel() === item.id
-                        ? store.theme().channels[item.id].accentBorder
-                        : "transparent",
-                    backgroundColor:
-                      store.activeChannel() === item.id
-                        ? store.theme().channels[item.id].accentSoft
-                        : "transparent",
-                  }}
-                >
+              {CHANNELS.map((item) => {
+                const selected = () => store.activeChannel() === item.id;
+                return (
                   <View
+                    testID={item.testID}
+                    role="tab"
+                    accessibilityState={{ selected: selected() }}
+                    onPress={() => void store.setChannel(item.id)}
                     style={{
+                      flex: 1,
+                      height: 32,
+                      borderRadius: 4,
                       flexDirection: "row",
                       alignItems: "center",
-                      gap: store.theme().spacing[2],
+                      justifyContent: "center",
+                      gap: store.theme().spacing[1],
+                      backgroundColor: selected()
+                        ? store.theme().surface.surface
+                        : "transparent",
                     }}
                   >
+                    <If when={selected()}>
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: store.theme().radius.full,
+                          backgroundColor:
+                            store.theme().channels[item.id].accent,
+                        }}
+                      />
+                    </If>
                     <Text
                       style={{
-                        fontSize: 11,
-                        fontWeight: 600,
-                        color:
-                          store.activeChannel() === item.id
-                            ? store.theme().channels[item.id].accent
-                            : store.theme().surface.textMuted,
+                        fontSize: 12,
+                        fontWeight: selected() ? 600 : 500,
+                        color: selected()
+                          ? store.theme().channels[item.id].accent
+                          : store.theme().surface.textSecondary,
                       }}
                     >
-                      {item.code}
-                    </Text>
-                    <Text
-                      style={{
-                        fontSize: 14,
-                        fontWeight: 500,
-                        color:
-                          store.activeChannel() === item.id
-                            ? store.theme().channels[item.id].accent
-                            : store.theme().surface.textSecondary,
-                      }}
-                    >
-                      {item.label}
+                      {`${item.code} ${item.label}`}
                     </Text>
                   </View>
-
-                  <If when={store.activeChannel() === item.id}>
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: store.theme().radius.full,
-                        backgroundColor: store.theme().channels[item.id].accent,
-                      }}
-                    />
-                  </If>
-                </View>
-              ))}
+                );
+              })}
             </View>
 
             {/* Channel-Scoped Sidebar Extra Slot */}
-            <View style={{ flex: 1 }}>{() => renderSidebarExtra()}</View>
+            <View style={{ flex: 1, minHeight: 0 }}>
+              {() => renderSidebarExtra()}
+            </View>
 
-            {/* Bottom Quiet Sync Trigger */}
+            {/* Sidebar Footer Utility Bar: Sync Status + Quick Theme Toggle + Settings */}
             <View
+              testID="sidebar-footer"
               style={{
                 borderTopWidth: 1,
                 borderTopColor: store.theme().surface.separator,
-                paddingTop: store.theme().spacing[2],
+                paddingTop: store.theme().spacing[3],
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
+                gap: store.theme().spacing[2],
               }}
             >
               <SyncDotButton
+                testID="sync-dot-trigger"
                 theme={store.theme}
                 syncState={store.syncState}
                 onPress={() => store.toggleDrawer()}
                 showLabel={true}
               />
+
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: store.theme().spacing[1],
+                }}
+              >
+                <View
+                  testID="theme-quick-toggle"
+                  role="button"
+                  accessibilityLabel={
+                    store.appearance() === "dark"
+                      ? "切换到浅色主题"
+                      : "切换到深色主题"
+                  }
+                  onPress={handleQuickThemeToggle}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: store.theme().radius.md,
+                    borderWidth: 1,
+                    borderColor: store.theme().surface.separator,
+                    backgroundColor: store.theme().surface.bg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  hoverStyle={{
+                    backgroundColor: store.theme().channel.accentSoft,
+                    borderColor: store.theme().channel.accentBorder,
+                  }}
+                >
+                  <VectorIcon
+                    name={store.appearance() === "dark" ? "sun" : "moon"}
+                    size={14}
+                    color={store.theme().surface.textSecondary}
+                  />
+                </View>
+
+                <View
+                  testID="settings-open-button"
+                  role="button"
+                  accessibilityLabel="打开同步与偏好设置"
+                  onPress={() => store.toggleDrawer()}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: store.theme().radius.md,
+                    borderWidth: 1,
+                    borderColor: store.theme().surface.separator,
+                    backgroundColor: store.theme().surface.bg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  hoverStyle={{
+                    backgroundColor: store.theme().channel.accentSoft,
+                    borderColor: store.theme().channel.accentBorder,
+                  }}
+                >
+                  <VectorIcon
+                    name="settings"
+                    size={14}
+                    color={store.theme().surface.textSecondary}
+                  />
+                </View>
+              </View>
             </View>
           </View>
 
           {/* Fluid Main Workspace */}
-          <View testID="main-workspace" style={{ flex: 1 }}>
+          <View testID="main-workspace" style={{ flex: 1, minWidth: 0 }}>
             <IosA2hsBanner
               storage={store.storage}
               theme={store.theme}

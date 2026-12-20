@@ -258,9 +258,10 @@ test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s to
   expect(app.shows("id:settings-whisper-toggle")).toBe(true);
 
   const drawerText = app.texts().join(" ");
-  expect(drawerText).toContain("卡片快照（cards）");
-  expect(drawerText).toContain("待同步队列（outbox）");
-  expect(drawerText).toContain("离线缓存 / 其他（other）");
+  expect(drawerText).toContain("热数据占用");
+  expect(drawerText).toContain("学习进度");
+  expect(drawerText).toContain("待同步队列");
+  expect(drawerText).toContain("离线缓存");
   expect(drawerText).toContain("1.50 MB");
   expect(drawerText).toContain("3.50 MiB");
   expect(drawerText).toContain("5.00 MiB");
@@ -269,7 +270,9 @@ test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s to
   expect(drawerText).toContain("CC BY 4.0");
   expect(drawerText).toContain("Tofugu & WaniKani");
   expect(drawerText).toContain("CC BY-SA 4.0");
+  expect(drawerText).toContain("57 词");
   expect(drawerText).toContain("Lingua Libre / Fukujinzuke");
+  expect(drawerText).toContain("あい・あお・ここ");
   expect(drawerText).toContain("attribution.json");
   expect(drawerText).toContain("Kokoro-82M");
   expect(drawerText).toContain("Apache-2.0");
@@ -280,12 +283,73 @@ test("SettingsDrawer: shows storage breakdown, budget thresholds, whisper +3s to
   }
 
   // Toggle whisperPauseEnabled off and verify persistence
-  expect(drawerText).toContain("已开启");
   await app.press("id:settings-whisper-toggle");
   await app.waitUntil(
     () =>
       app.storage().settings !== undefined &&
       JSON.parse(app.storage().settings).whisperPauseEnabled === false,
   );
-  expect(app.texts().join(" ")).toContain("已关闭");
+  // Toggle back on and verify persistence
+  await app.press("id:settings-whisper-toggle");
+  await app.waitUntil(
+    () =>
+      app.storage().settings !== undefined &&
+      JSON.parse(app.storage().settings).whisperPauseEnabled === true,
+  );
+});
+
+test("PR-C6: theme-quick-toggle flips from system appearance immediately and desktop 420px drawer preserves token draft across visibility toggle", async () => {
+  const app = await open("../../App.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  // Cold start: system preference with light OS -> Paper Light (#F8F8F7)
+  expect(app.shows("id:sidebar-footer")).toBe(true);
+  expect(app.shows("id:theme-quick-toggle")).toBe(true);
+  expect(app.shows("id:settings-open-button")).toBe(true);
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#f8f8f7ff");
+
+  // Single click on theme-quick-toggle while on "system" (light) immediately switches to Ink Dark (#131318)
+  await app.press("id:theme-quick-toggle");
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#131318ff");
+  await app.waitUntil(
+    () =>
+      app.storage().settings !== undefined &&
+      JSON.parse(app.storage().settings).themePreference === "dark",
+  );
+
+  // Second click flips back to Paper Light (#F8F8F7)
+  await app.press("id:theme-quick-toggle");
+  expect(
+    app.viewStyle("id:koe-app-root")?.backgroundColor?.toLowerCase(),
+  ).toBe("#f8f8f7ff");
+  await app.waitUntil(
+    () =>
+      app.storage().settings !== undefined &&
+      JSON.parse(app.storage().settings).themePreference === "light",
+  );
+
+  // Open 420px right-docked desktop settings drawer via gear icon
+  await app.press("id:settings-open-button");
+  await app.waitFor("id:settings-drawer");
+  expect(app.layout("id:settings-drawer")?.width).toBe(420);
+
+  // Type draft token, toggle visibility eye button twice, verify draft is intact and saves cleanly
+  await app.type("id:sync-token-input", "koe-draft-secret-999");
+  await app.press("id:sync-token-visibility-toggle");
+  await app.press("id:sync-token-visibility-toggle");
+  await app.press("id:sync-config-save");
+
+  await app.waitUntil(
+    () =>
+      app.storage().settings !== undefined &&
+      JSON.parse(app.storage().settings).syncToken === "koe-draft-secret-999",
+  );
+  expect(app.texts().join(" ")).toContain("同步配置已保存");
 });

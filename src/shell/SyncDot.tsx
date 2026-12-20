@@ -54,21 +54,25 @@ export function SyncDotButton(props: SyncDotButtonProps) {
       role="button"
       accessibilityLabel={`同步与偏好设置：${resolveSyncStatusLabel(props.syncState())}`}
       onPress={props.onPress}
+      hitSlop={props.showLabel ? undefined : 4}
       style={{
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
         gap: props.theme().spacing[2],
-        minWidth: LAYOUT.minTouchTarget,
-        height: LAYOUT.minTouchTarget,
+        minWidth: props.showLabel ? LAYOUT.minTouchTarget : 28,
+        height: props.showLabel ? 32 : 28,
         paddingHorizontal: props.showLabel
-          ? props.theme().spacing[3]
-          : props.theme().spacing[2],
+          ? props.theme().spacing[2]
+          : props.theme().spacing[1],
         borderRadius: props.theme().radius.md,
+        borderWidth: 1,
+        borderColor: "transparent",
         backgroundColor: "transparent",
       }}
       hoverStyle={{
         backgroundColor: props.theme().surface.fill,
+        borderColor: props.theme().surface.separator,
       }}
     >
       <View
@@ -88,7 +92,7 @@ export function SyncDotButton(props: SyncDotButtonProps) {
           style={{
             fontSize: 12,
             fontWeight: 500,
-            color: props.theme().surface.textMuted,
+            color: props.theme().surface.textSecondary,
           }}
         >
           {resolveSyncStatusLabel(props.syncState())}

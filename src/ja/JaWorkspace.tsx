@@ -1,17 +1,30 @@
-import { cleanup, effect, keymap, Scroll, Text, View, type Accessor } from "nsh";
+import {
+  cleanup,
+  effect,
+  keymap,
+  Scroll,
+  Text,
+  View,
+  windowSize,
+  type Accessor,
+} from "nsh";
 import type {
   AppShellSlots,
   ChannelSlotContext,
 } from "../shell/ChannelWorkspaces.tsx";
+import { VectorIcon } from "../theme/index.ts";
 import type {
   JaAudioAssetMap,
   JaAudioAssetResolver,
 } from "./ja-audio.ts";
-import { JA_TOTAL_ROW_COUNT } from "./ja-quiz.ts";
+import {
+  JA_GROUP_LABELS,
+  JA_TOTAL_ROW_COUNT,
+} from "./ja-quiz.ts";
 import { createJaStore, type JaStore } from "./ja-store.ts";
 import { JaChartView } from "./JaChartView.tsx";
 import { JaQuizView } from "./JaQuizView.tsx";
-import { JA_SEION_COUNT } from "./kana-manifest.ts";
+import { JA_KANA_GROUPS, JA_SEION_COUNT } from "./kana-manifest.ts";
 
 export interface JaWorkspaceProps {
   readonly store: JaStore;
@@ -36,15 +49,17 @@ export interface JaAppShellSlotsOptions {
 }
 
 /**
- * Full Japanese channel workspace mounted into `AppShellSlots.renderJaWorkspace`.
+ * Unified Japanese channel workspace mounted into `AppShellSlots.renderJaWorkspace`.
  *
- * - Narrow/Mobile (<900px): switches cleanly between JA-1 (5x10 chart + words + CTA),
- *   JA-2 (5-sound quick quiz), and JA-3 (positive completion summary).
- * - Wide/Desktop (>=900px, Q6 Scheme A): dual-column studio pairing the 5x10 chart
- *   with an embedded live 5-sound quick quiz card + scoped `Space / 1-4 / Enter` shortcuts.
+ * - Both desktop (>=900px) and mobile (<900px) share one live `stageView` signal
+ *   (`"chart" | "quiz" | "complete"`), preserving active quiz/settlement progress
+ *   seamlessly across 900px viewport resizes.
+ * - Desktop cold-starts on the single main stage ("清音图鉴") with peer row/column
+ *   selection, one primary CTA, and zero-spoiler focused quiz/settlement stage.
  */
 export function JaWorkspace(props: JaWorkspaceProps) {
   const { store, ctx } = props;
+  const theme = ctx.theme;
 
   void store.ensureHydrated();
 
@@ -52,68 +67,68 @@ export function JaWorkspace(props: JaWorkspaceProps) {
     store.stopAudio();
   });
 
-  // Wait for persisted snapshots to hydrate before auto-selecting desktop targets
-  // so learning/new kana are prioritized accurately instead of cold-start empty state.
-  effect(() => {
-    if (ctx.isDesktop() && store.hydrated()) {
-      store.ensureDesktopQuizReady();
-    }
-  });
-
-  // Desktop keyboard shortcuts strictly scoped to active desktop JA workspace.
-  // Disabled whenever settings drawer is open (R4), and `when: "notEditing"` protects text inputs.
+  // View-isolated desktop keyboard shortcuts.
+  // Strictly silent whenever settings drawer is open, and `when: "notEditing"` protects text inputs.
   effect(() => {
     if (!ctx.isDesktop() || props.drawerOpen?.()) {
       return;
     }
 
+    const view = store.stageView();
+    let bindings: Record<string, () => void>;
+
+    if (view === "chart") {
+      bindings = {
+        space: () => {
+          void store.playSelectedKana();
+        },
+      };
+    } else if (view === "quiz") {
+      bindings = {
+        space: () => {
+          void store.replayQuizPrompt();
+        },
+        "1": () => {
+          void store.answerQuizOption(0);
+        },
+        "2": () => {
+          void store.answerQuizOption(1);
+        },
+        "3": () => {
+          void store.answerQuizOption(2);
+        },
+        "4": () => {
+          void store.answerQuizOption(3);
+        },
+        enter: () => {
+          const session = store.quizSession();
+          if (
+            session &&
+            session.phase === "question" &&
+            session.currentAnswer !== null
+          ) {
+            void store.advanceQuiz({ autoPlay: true });
+          }
+        },
+      };
+    } else {
+      bindings = {
+        enter: () => {
+          store.startNextRecommendedRound({
+            navigate: true,
+            autoPlay: true,
+          });
+        },
+      };
+    }
+
     let unbind: (() => void) | null = null;
     try {
-      unbind = keymap.bind(
-        {
-          space: () => {
-            const session = store.quizSession();
-            if (session && session.phase === "question") {
-              void store.replayQuizPrompt();
-            } else {
-              void store.playSelectedKana();
-            }
-          },
-          "1": () => {
-            void store.answerQuizOption(0);
-          },
-          "2": () => {
-            void store.answerQuizOption(1);
-          },
-          "3": () => {
-            void store.answerQuizOption(2);
-          },
-          "4": () => {
-            void store.answerQuizOption(3);
-          },
-          enter: () => {
-            const session = store.quizSession();
-            if (
-              session &&
-              session.phase === "question" &&
-              session.currentAnswer !== null
-            ) {
-              void store.advanceQuiz({ autoPlay: true });
-            } else if (!session || session.phase === "complete") {
-              store.startNextRecommendedRound({
-                navigate: false,
-                autoPlay: true,
-              });
-            }
-          },
-        },
-        {
-          when: "notEditing",
-          overFocused: "pointer",
-        },
-      );
+      unbind = keymap.bind(bindings, {
+        when: "notEditing",
+        overFocused: "pointer",
+      });
     } catch {
-      // Ignore if rendered outside a keymap-capable window host.
       unbind = null;
     }
 
@@ -128,6 +143,19 @@ export function JaWorkspace(props: JaWorkspaceProps) {
     };
   });
 
+  const isChart = () => store.stageView() === "chart";
+  const primaryMeta = () => store.primaryDrillTarget();
+  const quizTabPillLabel = () => {
+    if (!isChart()) {
+      const session = store.quizSession();
+      if (session) {
+        return session.mode === "random" ? "随机" : session.focusGroupLabel;
+      }
+    }
+    return primaryMeta().pillLabel;
+  };
+  const showTopbarHint = () => windowSize().width >= 1040;
+
   return (
     <View testID="ja-workspace" style={{ flex: 1 }}>
       <If
@@ -135,15 +163,18 @@ export function JaWorkspace(props: JaWorkspaceProps) {
         else={
           <View testID="ja-mobile-workspace" style={{ flex: 1 }}>
             {() => {
-              const view = store.mobileView();
+              const view = store.stageView();
               if (view === "chart") {
                 return (
                   <JaChartView
                     store={store}
-                    theme={ctx.theme}
+                    theme={theme}
                     desktop={false}
                     onStartQuiz={() =>
-                      store.startQuizRound({ navigate: true, autoPlay: true })
+                      store.startPrimaryDrill({
+                        navigate: true,
+                        autoPlay: true,
+                      })
                     }
                   />
                 );
@@ -151,8 +182,8 @@ export function JaWorkspace(props: JaWorkspaceProps) {
               return (
                 <JaQuizView
                   store={store}
-                  theme={ctx.theme}
-                  embedded={false}
+                  theme={theme}
+                  desktop={false}
                   onReturnToChart={() => store.returnToChart()}
                 />
               );
@@ -160,48 +191,354 @@ export function JaWorkspace(props: JaWorkspaceProps) {
           </View>
         }
       >
-        {/* Desktop-JA Dual-Column Studio (Q6 Scheme A) */}
+        {/* Desktop Single Main Stage */}
         <View
-          testID="ja-desktop-studio"
+          testID="ja-desktop-stage"
           style={{
             flex: 1,
-            flexDirection: "row",
-            padding: ctx.theme().spacing[4],
-            gap: ctx.theme().spacing[4],
+            backgroundColor: theme().surface.bg,
           }}
         >
-          {/* Left Column: 5x10 Hiragana Chart + Unlocked Real Words */}
+          {/* 56px Topbar */}
           <View
-            testID="ja-desktop-chart-pane"
+            testID="ja-desktop-topbar"
             style={{
-              flex: 1.15,
-              minWidth: 0,
+              height: 56,
+              paddingHorizontal: theme().spacing[6],
+              borderBottomWidth: 1,
+              borderBottomColor: theme().surface.separator,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: theme().spacing[4],
             }}
           >
-            <JaChartView store={store} theme={ctx.theme} desktop={true} />
+            {/* Left: Segmented View Tabs + Optional Hint */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: theme().spacing[3],
+                minWidth: 0,
+              }}
+            >
+              <View
+                testID="ja-mode-tabs"
+                role="tablist"
+                accessibilityLabel="日语工作区视图"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  padding: theme().spacing[1],
+                  gap: theme().spacing[1],
+                  borderRadius: theme().radius.md,
+                  backgroundColor: theme().surface.fill,
+                  borderWidth: 1,
+                  borderColor: theme().surface.separator,
+                }}
+              >
+                <View
+                  testID="ja-tab-chart"
+                  role="tab"
+                  accessibilityLabel="清音图鉴"
+                  accessibilityState={{ selected: isChart() }}
+                  onPress={() => {
+                    if (!isChart()) {
+                      store.returnToChart();
+                    }
+                  }}
+                  style={{
+                    height: 32,
+                    paddingHorizontal: theme().spacing[3],
+                    borderRadius: 4,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: isChart()
+                      ? theme().surface.surface
+                      : "transparent",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: isChart() ? 600 : 500,
+                      color: isChart()
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                    }}
+                  >
+                    清音图鉴
+                  </Text>
+                </View>
+
+                <View
+                  testID="ja-tab-quiz"
+                  role="tab"
+                  accessibilityLabel="听音练习"
+                  accessibilityState={{ selected: !isChart() }}
+                  onPress={() => {
+                    if (isChart()) {
+                      store.startPrimaryDrill({
+                        navigate: true,
+                        autoPlay: true,
+                      });
+                    }
+                  }}
+                  style={{
+                    height: 32,
+                    paddingHorizontal: theme().spacing[3],
+                    borderRadius: 4,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: theme().spacing[2],
+                    backgroundColor: !isChart()
+                      ? theme().surface.surface
+                      : "transparent",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: !isChart() ? 600 : 500,
+                      color: !isChart()
+                        ? theme().channels.ja.accent
+                        : theme().surface.textSecondary,
+                    }}
+                  >
+                    听音练习
+                  </Text>
+                  <View
+                    testID="ja-tab-quiz-pill"
+                    style={{
+                      height: 20,
+                      paddingHorizontal: theme().spacing[2],
+                      borderRadius: theme().radius.full,
+                      backgroundColor: theme().channels.ja.accentSoft,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: theme().channels.ja.accent,
+                      }}
+                    >
+                      {quizTabPillLabel()}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
+              <If when={showTopbarHint()}>
+                <View
+                  testID="ja-topbar-hint"
+                  style={{
+                    paddingLeft: theme().spacing[3],
+                    borderLeftWidth: 1,
+                    borderLeftColor: theme().surface.separator,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme().surface.textMuted,
+                    }}
+                  >
+                    图鉴点格查表 · 练习闭卷听辨
+                  </Text>
+                </View>
+              </If>
+            </View>
+
+            {/* Center: Clean 3-State Mastery Legend (Chart Only) */}
+            <If when={isChart()}>
+              <View
+                testID="ja-topbar-legend"
+                accessibilityLabel="假名掌握状态图例"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: theme().spacing[4],
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: theme().spacing[2],
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 3,
+                      backgroundColor: theme().channels.ja.accent,
+                    }}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme().surface.textSecondary,
+                    }}
+                  >
+                    已点亮
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: theme().spacing[2],
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 3,
+                      backgroundColor: theme().semantic.learningSoft,
+                      borderWidth: 1,
+                      borderStyle: "dashed",
+                      borderColor: theme().semantic.learning,
+                    }}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme().surface.textSecondary,
+                    }}
+                  >
+                    熟悉中
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: theme().spacing[2],
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 3,
+                      backgroundColor: theme().surface.bg,
+                      borderWidth: 1,
+                      borderColor: theme().surface.borderStrong,
+                    }}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme().surface.textSecondary,
+                    }}
+                  >
+                    未学
+                  </Text>
+                </View>
+              </View>
+            </If>
+
+            {/* Right: Single Primary CTA (Chart Only) */}
+            <If when={isChart()}>
+              <View
+                testID="ja-primary-drill-btn"
+                role="button"
+                accessibilityLabel={primaryMeta().buttonLabel}
+                onPress={() => {
+                  store.startPrimaryDrill({
+                    navigate: true,
+                    autoPlay: true,
+                  });
+                }}
+                style={{
+                  height: 36,
+                  paddingHorizontal: theme().spacing[4],
+                  borderRadius: theme().radius.md,
+                  backgroundColor: theme().channels.ja.accentFill,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: theme().spacing[2],
+                }}
+                hoverStyle={{
+                  backgroundColor: theme().channels.ja.accentHover,
+                }}
+              >
+                <VectorIcon
+                  name="play"
+                  size={11}
+                  color={theme().channels.ja.accentOn}
+                />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: theme().channels.ja.accentOn,
+                  }}
+                >
+                  {primaryMeta().buttonLabel}
+                </Text>
+              </View>
+            </If>
           </View>
 
-          {/* Right Column: Embedded 5-Sound Quick Quiz (JA-2 / JA-3 in-place) */}
+          {/* Main Stage Body */}
           <View
-            testID="ja-desktop-quiz-pane"
+            testID="ja-desktop-stage-body"
             style={{
-              flex: 0.85,
-              minWidth: 320,
-              backgroundColor: ctx.theme().surface.surface,
-              borderRadius: ctx.theme().radius.lg,
-              borderWidth: 1,
-              borderColor: ctx.theme().channels.ja.accentBorder,
-              padding: ctx.theme().spacing[4],
+              flex: 1,
+              minHeight: 0,
+              paddingHorizontal: theme().spacing[6],
+              paddingVertical: theme().spacing[4],
+              alignItems: "center",
             }}
           >
-            <JaQuizView
-              store={store}
-              theme={ctx.theme}
-              embedded={true}
-              onReturnToChart={() => {
-                store.startQuizRound({ navigate: false, autoPlay: false });
-              }}
-            />
+            {() => {
+              const view = store.stageView();
+              if (view === "chart") {
+                return (
+                  <View
+                    style={{
+                      flex: 1,
+                      minHeight: 0,
+                      width: "100%",
+                      maxWidth: 840,
+                    }}
+                  >
+                    <JaChartView
+                      store={store}
+                      theme={theme}
+                      desktop={true}
+                    />
+                  </View>
+                );
+              }
+              return (
+                <View
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    width: "100%",
+                    maxWidth: 600,
+                  }}
+                >
+                  <JaQuizView
+                    store={store}
+                    theme={theme}
+                    desktop={true}
+                    onReturnToChart={() => store.returnToChart()}
+                  />
+                </View>
+              );
+            }}
           </View>
         </View>
       </If>
@@ -210,7 +547,7 @@ export function JaWorkspace(props: JaWorkspaceProps) {
 }
 
 /**
- * Strictly JA-isolated desktop 248px sidebar summary & quick-start block.
+ * Strictly JA-isolated desktop 248px sidebar summary & full scrollable unlocked words.
  */
 export function JaSidebarExtra(props: JaSidebarExtraProps) {
   const { store, ctx } = props;
@@ -231,14 +568,16 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
       testID="ja-sidebar-extra"
       style={{
         flex: 1,
-        gap: theme().spacing[3],
+        minHeight: 0,
+        gap: theme().spacing[4],
       }}
     >
       {/* Live Positive JA Progress Card */}
       <View
         style={{
-          padding: theme().spacing[3],
-          borderRadius: theme().radius.md,
+          paddingVertical: theme().spacing[3],
+          paddingHorizontal: theme().spacing[4],
+          borderRadius: theme().radius.lg,
           backgroundColor: theme().surface.bg,
           borderWidth: 1,
           borderColor: theme().surface.separator,
@@ -293,79 +632,69 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
         <Text
           testID="ja-sidebar-meta"
           style={{
-            fontSize: 11,
+            fontSize: 12,
             color: theme().surface.textMuted,
           }}
         >
-          {`听辨中 ${store.learningCount()} · 已解锁 ${store.unlockedWords().length} 词`}
+          {`熟悉中 ${store.learningCount()} · 已解锁 ${store.unlockedWords().length} 词`}
         </Text>
         <Text
           testID="ja-sidebar-row-progress"
           style={{
-            fontSize: 11,
+            fontSize: 12,
             color: theme().surface.textMuted,
           }}
         >
           {store.allRowsCleared()
-            ? `已通关 ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行 · ${store.quizMode() === "random" ? "随机练习" : `按行复习 ${store.focusGroupLabel()}`}`
-            : `本轮 ${store.focusGroupLabel()} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
+            ? `${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 全部过关 · 随机模式已解锁`
+            : `按行过关 ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} · 下一行 ${JA_GROUP_LABELS[store.nextUnclearedRow() ?? JA_KANA_GROUPS[0]]}`}
         </Text>
       </View>
 
-      {/* Quick Start 5-Sound Quiz CTA */}
-      <View
-        testID="ja-sidebar-quick-quiz-btn"
-        role="button"
-        accessibilityLabel="开始新一局 5 音快刷"
-        onPress={() => {
-          store.startQuizRound({ navigate: false, autoPlay: true });
-        }}
-        style={{
-          height: 36,
-          borderRadius: theme().radius.md,
-          backgroundColor: theme().channels.ja.accentFill,
-          alignItems: "center",
-          justifyContent: "center",
-          paddingHorizontal: theme().spacing[3],
-        }}
-      >
-        <Text
-          style={{
-            fontSize: 13,
-            fontWeight: 600,
-            color: theme().channels.ja.accentOn,
-          }}
-        >
-          开始新一局 5 音快刷
-        </Text>
-      </View>
-
-      {/* Quick-Play Unlocked Beginner Words */}
+      {/* Full Scrollable Unlocked Beginner Words (Zero Truncation) */}
       <View
         testID="ja-sidebar-words"
         style={{
           flex: 1,
-          gap: theme().spacing[1],
+          minHeight: 0,
+          gap: theme().spacing[2],
         }}
       >
-        <Text
+        <View
           style={{
-            fontSize: 11,
-            fontWeight: 600,
-            color: theme().surface.textMuted,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
             paddingHorizontal: theme().spacing[1],
           }}
         >
-          已解锁真词
-        </Text>
+          <Text
+            testID="ja-sidebar-words-count"
+            style={{
+              fontSize: 12,
+              fontWeight: 600,
+              color: theme().surface.textSecondary,
+            }}
+          >
+            {`已解锁真词 · ${store.unlockedWords().length}`}
+          </Text>
+          <Text
+            style={{
+              fontSize: 12,
+              color: theme().surface.textMuted,
+            }}
+          >
+            点词试听
+          </Text>
+        </View>
 
         <If
           when={store.unlockedWords().length > 0}
           else={
             <Text
               style={{
-                fontSize: 11,
-                lineHeight: 16,
+                fontSize: 12,
+                lineHeight: 18,
                 color: theme().surface.textMuted,
                 paddingHorizontal: theme().spacing[1],
               }}
@@ -374,11 +703,12 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
             </Text>
           }
         >
-          <Scroll style={{ flex: 1 }} contentStyle={{ gap: 4 }}>
-            <Each
-              of={store.unlockedWords().slice(0, 6)}
-              key={(word) => word.id}
-            >
+          <Scroll
+            testID="ja-sidebar-words-scroll"
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{ gap: theme().spacing[1] }}
+          >
+            <Each of={store.unlockedWords()} key={(word) => word.id}>
               {(word) => {
                 const active = () => store.selectedWordId() === word().id;
                 return (
@@ -404,6 +734,11 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
                         ? theme().channels.ja.accentSoft
                         : "transparent",
                     }}
+                    hoverStyle={{
+                      backgroundColor: active()
+                        ? theme().channels.ja.accentSoft
+                        : theme().surface.fill,
+                    }}
                   >
                     <Text
                       style={{
@@ -418,7 +753,7 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
                     </Text>
                     <Text
                       style={{
-                        fontSize: 11,
+                        fontSize: 12,
                         color: active()
                           ? theme().channels.ja.accent
                           : theme().surface.textMuted,
