@@ -1,24 +1,32 @@
 import { Scroll, Text, View, windowSize, type Accessor } from "nsh";
-import type { JaKanaStatus } from "../core/sync-types.ts";
-import type { ResolvedTheme } from "../theme/index.ts";
+import { JA_LEITNER_LIT_BOX } from "../core/ja-leitner.ts";
+import type { JaKanaState, JaKanaStatus } from "../core/sync-types.ts";
+import { VectorIcon, type ResolvedTheme } from "../theme/index.ts";
 import {
+  JA_COLUMN_LABELS,
   JA_GROUP_LABELS,
+  JA_KANA_COLUMNS,
   JA_TOTAL_ROW_COUNT,
+  getJaColumnIndex,
+  getJaColumnKana,
+  getKanaEntriesForGroup,
+  type JaKanaColumn,
 } from "./ja-quiz.ts";
-import type { JaPlaybackState, JaStore } from "./ja-store.ts";
+import type { JaChartAxis, JaPlaybackState, JaStore } from "./ja-store.ts";
 import {
   JA_KANA_GROUPS,
   JA_SEION_COUNT,
   buildJaKanaGrid,
   type JaKanaEntry,
   type JaKanaGridCell,
+  type JaKanaGroup,
 } from "./kana-manifest.ts";
 
 const KANA_GRID: readonly (readonly JaKanaGridCell[])[] = buildJaKanaGrid();
 
 const STATUS_LABELS: Readonly<Record<JaKanaStatus, string>> = {
   lit: "已点亮",
-  learning: "听辨中",
+  learning: "熟悉中",
   new: "未学",
 };
 
@@ -48,17 +56,78 @@ function describeAudioStatus(
   return "点格试听 · 清音图鉴";
 }
 
+function formatMasteryPillLabel(state: JaKanaState): string {
+  if (state.status === "lit") {
+    return "已点亮";
+  }
+  if (state.status === "new") {
+    return "未学";
+  }
+  const remaining = Math.max(1, JA_LEITNER_LIT_BOX - state.box);
+  return `熟悉中 · 再对 ${remaining} 次点亮`;
+}
+
+function isEntryInSelectedAxis(
+  entry: JaKanaEntry,
+  axis: JaChartAxis | null,
+): boolean {
+  if (axis === null) {
+    return true;
+  }
+  if (axis.kind === "row") {
+    return entry.group === axis.group;
+  }
+  return (
+    entry.col === getJaColumnIndex(axis.column) &&
+    entry.id !== "ja:kana:n" &&
+    entry.romaji !== "n"
+  );
+}
+
+function resolvePrimaryCtaLabel(store: JaStore): string {
+  const axis = store.selectedAxis();
+  if (axis !== null) {
+    if (axis.kind === "row") {
+      return `练习${JA_GROUP_LABELS[axis.group]}`;
+    }
+    return `练习 ${JA_COLUMN_LABELS[axis.column]}`;
+  }
+  if (store.allRowsCleared()) {
+    return "随机练习";
+  }
+  const nextRow = store.nextUnclearedRow() ?? JA_KANA_GROUPS[0];
+  return `练习${JA_GROUP_LABELS[nextRow]}`;
+}
+
+function formatChartFootnote(store: JaStore): string {
+  const axis = store.selectedAxis();
+  if (axis !== null) {
+    if (axis.kind === "col") {
+      const count = getJaColumnKana(axis.column).length;
+      const uNote = axis.column === "u" ? "，不含拨音 ん" : "";
+      return `已选 ${JA_COLUMN_LABELS[axis.column]}（共 ${count} 音${uNote}）· 再点一次取消选择`;
+    }
+    const count = getKanaEntriesForGroup(axis.group).length;
+    return `已选 ${JA_GROUP_LABELS[axis.group]}（共 ${count} 音）· 再点一次取消选择`;
+  }
+  if (store.allRowsCleared()) {
+    return "10 行已全部过关 · 默认随机练习，点击行头或段头可专项练习";
+  }
+  return "点击左侧行头或顶部段头可切换范围 · 本行全对解锁下一行，听准达标即点亮";
+}
+
 function kanaCellColors(
   status: JaKanaStatus,
   selected: boolean,
+  inScopeHighlighted: boolean,
   theme: ResolvedTheme,
 ) {
   const ja = theme.channels.ja;
   if (status === "lit") {
     return {
       bg: ja.accentSoft,
-      border: selected ? ja.accent : ja.accentBorder,
-      borderWidth: selected ? 1.5 : 1,
+      border: selected ? theme.surface.text : ja.accentBorder,
+      borderWidth: selected ? 2 : 1,
       borderStyle: "solid" as const,
       charColor: ja.accent,
       romajiColor: ja.accent,
@@ -67,8 +136,8 @@ function kanaCellColors(
   if (status === "learning") {
     return {
       bg: theme.semantic.learningSoft,
-      border: selected ? ja.accent : theme.semantic.learningBorder,
-      borderWidth: selected ? 1.5 : 1,
+      border: selected ? theme.surface.text : theme.semantic.learningBorder,
+      borderWidth: selected ? 2 : 1,
       borderStyle: selected ? ("solid" as const) : ("dashed" as const),
       charColor: theme.semantic.learning,
       romajiColor: theme.semantic.learning,
@@ -76,8 +145,12 @@ function kanaCellColors(
   }
   return {
     bg: theme.surface.bg,
-    border: selected ? ja.accent : theme.surface.separator,
-    borderWidth: selected ? 1.5 : 1,
+    border: selected
+      ? theme.surface.text
+      : inScopeHighlighted
+        ? ja.accentBorder
+        : theme.surface.separator,
+    borderWidth: selected ? 2 : 1,
     borderStyle: "solid" as const,
     charColor: theme.surface.text,
     romajiColor: theme.surface.textMuted,
@@ -87,12 +160,12 @@ function kanaCellColors(
 export function JaChartView(props: JaChartViewProps) {
   const { store, theme } = props;
   const isDesktopLayout = Boolean(props.desktop);
-  // R6: compact mobile geometry for short viewports (e.g. 360x640, 375x667) so all
-  // 10 rows x 5 columns fit completely on screen without clipping row 9.
   const isCompactMobile = () => !isDesktopLayout && windowSize().height < 720;
+  const isDesktopSingleScreen = () =>
+    isDesktopLayout && windowSize().height >= 720;
 
-  const cellHeight = () =>
-    isDesktopLayout ? 46 : isCompactMobile() ? 36 : 39;
+  const mobileCellHeight = () => (isCompactMobile() ? 33 : 38);
+  const axisColWidth = () => (isDesktopLayout ? 56 : isCompactMobile() ? 38 : 42);
 
   const renderCell = (cell: JaKanaGridCell) => {
     if (cell.kind === "empty") {
@@ -101,7 +174,12 @@ export function JaChartView(props: JaChartViewProps) {
           testID={`ja-empty-slot-${cell.slot.row}-${cell.slot.col}`}
           style={{
             flex: 1,
-            height: cellHeight(),
+            height: isDesktopSingleScreen()
+              ? "100%"
+              : isDesktopLayout
+                ? 44
+                : mobileCellHeight(),
+            minHeight: isDesktopLayout ? 40 : undefined,
             backgroundColor: "transparent",
           }}
         />
@@ -111,7 +189,18 @@ export function JaChartView(props: JaChartViewProps) {
     const entry: JaKanaEntry = cell.entry;
     const state = () => store.getKanaState(entry.id);
     const isSelected = () => store.selectedKanaId() === entry.id;
-    const colors = () => kanaCellColors(state().status, isSelected(), theme());
+    const axis = () => store.selectedAxis();
+    const hasAxis = () => axis() !== null;
+    const inScope = () => isEntryInSelectedAxis(entry, axis());
+    const colors = () =>
+      kanaCellColors(
+        state().status,
+        isSelected(),
+        hasAxis() && inScope(),
+        theme(),
+      );
+    const cellOpacity = () =>
+      isSelected() ? 1 : hasAxis() && !inScope() ? 0.36 : 1;
 
     return (
       <View
@@ -124,12 +213,18 @@ export function JaChartView(props: JaChartViewProps) {
         }}
         style={{
           flex: 1,
-          height: cellHeight(),
-          borderRadius: theme().radius.sm,
+          height: isDesktopSingleScreen()
+            ? "100%"
+            : isDesktopLayout
+              ? 44
+              : mobileCellHeight(),
+          minHeight: isDesktopLayout ? 40 : undefined,
+          borderRadius: isDesktopLayout ? theme().radius.md : theme().radius.sm,
           borderWidth: colors().borderWidth,
           borderStyle: colors().borderStyle,
           borderColor: colors().border,
           backgroundColor: colors().bg,
+          opacity: cellOpacity(),
           alignItems: "center",
           justifyContent: "center",
           position: "relative",
@@ -139,8 +234,8 @@ export function JaChartView(props: JaChartViewProps) {
           <View
             style={{
               position: "absolute",
-              top: 3,
-              right: 3,
+              top: isDesktopLayout ? 5 : 3,
+              right: isDesktopLayout ? 5 : 3,
               width: 4,
               height: 4,
               borderRadius: theme().radius.full,
@@ -150,9 +245,9 @@ export function JaChartView(props: JaChartViewProps) {
         </If>
         <Text
           style={{
-            fontSize: isDesktopLayout ? 18 : isCompactMobile() ? 15 : 16,
+            fontSize: isDesktopLayout ? 18 : isCompactMobile() ? 14 : 16,
             fontWeight: 500,
-            lineHeight: isDesktopLayout ? 20 : isCompactMobile() ? 16 : 18,
+            lineHeight: isDesktopLayout ? 20 : isCompactMobile() ? 15 : 18,
             color: colors().charColor,
           }}
         >
@@ -160,8 +255,8 @@ export function JaChartView(props: JaChartViewProps) {
         </Text>
         <Text
           style={{
-            fontSize: isDesktopLayout ? 10 : isCompactMobile() ? 9 : 9.5,
-            lineHeight: isCompactMobile() ? 10 : 11,
+            fontSize: isDesktopLayout ? 12 : isCompactMobile() ? 9 : 10,
+            lineHeight: isDesktopLayout ? 13 : isCompactMobile() ? 10 : 11,
             color: colors().romajiColor,
           }}
         >
@@ -171,127 +266,650 @@ export function JaChartView(props: JaChartViewProps) {
     );
   };
 
-  return (
-    <Scroll
-      testID="ja-chart-scroll"
-      style={{ flex: 1 }}
-      contentStyle={{
-        padding: isDesktopLayout
-          ? 0
-          : isCompactMobile()
-            ? theme().spacing[2]
-            : theme().spacing[3],
-        gap: isCompactMobile() ? 6 : theme().spacing[3],
-      }}
-    >
-      {/* Positive Cumulative Progress Strip (Mobile JA-1) */}
-      <If when={!isDesktopLayout}>
+  const renderFocusCard = () => {
+    const selectedState = () => store.selectedKanaState();
+    const isPlaying = () => store.playbackState() === "playing";
+    return (
+      <View
+        testID="ja-selected-kana-panel"
+        style={{
+          paddingHorizontal: isDesktopLayout
+            ? theme().spacing[4]
+            : isCompactMobile()
+              ? theme().spacing[2]
+              : theme().spacing[3],
+          paddingVertical: isDesktopLayout
+            ? theme().spacing[3]
+            : isCompactMobile()
+              ? 4
+              : theme().spacing[2],
+          borderRadius: isDesktopLayout
+            ? theme().radius.lg
+            : theme().radius.md,
+          backgroundColor: isDesktopLayout
+            ? theme().surface.surface
+            : theme().surface.bg,
+          borderWidth: 1,
+          borderColor: isDesktopLayout
+            ? theme().surface.borderStrong
+            : theme().surface.separator,
+          gap: isCompactMobile() ? 2 : theme().spacing[1],
+        }}
+      >
         <View
-          testID="ja-progress-strip"
           style={{
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            paddingHorizontal: isCompactMobile()
-              ? 10
-              : theme().spacing[3],
-            paddingVertical: isCompactMobile() ? 6 : 10,
-            borderRadius: theme().radius.lg,
-            backgroundColor: theme().surface.surface,
-            borderWidth: 1,
-            borderColor: theme().surface.separator,
+            gap: theme().spacing[2],
           }}
         >
           <View
             style={{
               flexDirection: "row",
-              alignItems: "baseline",
-              gap: 6,
+              alignItems: "center",
+              gap: isDesktopLayout ? theme().spacing[3] : theme().spacing[2],
             }}
           >
-            <Text
+            <If when={isDesktopLayout}>
+              <View
+                testID="ja-viewing-tag"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: theme().spacing[2],
+                  height: 24,
+                  paddingHorizontal: theme().spacing[3],
+                  borderRadius: theme().radius.full,
+                  backgroundColor: theme().surface.fill,
+                }}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: theme().radius.full,
+                    backgroundColor: theme().surface.text,
+                  }}
+                />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 500,
+                    color: theme().surface.textSecondary,
+                  }}
+                >
+                  正在查看
+                </Text>
+              </View>
+            </If>
+
+            <View
               style={{
-                fontSize: isCompactMobile() ? 12 : 13,
-                color: theme().surface.textSecondary,
+                flexDirection: "row",
+                alignItems: "baseline",
+                gap: theme().spacing[2],
               }}
             >
-              已点亮
-            </Text>
-            <Text
-              testID="ja-lit-count"
-              style={{
-                fontSize: isCompactMobile() ? 17 : 20,
-                fontWeight: 600,
-                color: theme().channels.ja.accent,
-              }}
-            >
-              {`${store.litCount()}`}
-            </Text>
-            <Text
-              style={{
-                fontSize: isCompactMobile() ? 11 : 12,
-                color: theme().surface.textMuted,
-              }}
-            >
-              {`/ ${JA_SEION_COUNT} 平假名`}
-            </Text>
+              <Text
+                testID="ja-selected-kana-char"
+                style={{
+                  fontSize: isDesktopLayout ? 26 : isCompactMobile() ? 16 : 20,
+                  fontWeight: 600,
+                  color: theme().channels.ja.accent,
+                }}
+              >
+                {store.selectedKana().kana}
+              </Text>
+              <Text
+                testID="ja-selected-kana-romaji"
+                style={{
+                  fontSize: isDesktopLayout ? 15 : isCompactMobile() ? 12 : 13,
+                  fontWeight: 600,
+                  color: theme().surface.text,
+                }}
+              >
+                {store.selectedKana().romaji}
+              </Text>
+              <Text
+                style={{
+                  fontSize: isDesktopLayout ? 12 : 11,
+                  color: theme().surface.textMuted,
+                }}
+              >
+                {`片假名 ${store.selectedKana().katakanaRef}`}
+              </Text>
+            </View>
           </View>
 
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: isCompactMobile() ? 8 : 10,
+              gap: theme().spacing[2],
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <View
+            <View
+              style={{
+                height: isDesktopLayout ? 28 : 22,
+                paddingHorizontal: isDesktopLayout ? theme().spacing[3] : 8,
+                borderRadius: theme().radius.full,
+                backgroundColor:
+                  selectedState().status === "lit"
+                    ? theme().channels.ja.accentSoft
+                    : selectedState().status === "learning"
+                      ? theme().semantic.learningSoft
+                      : theme().surface.fill,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text
+                testID="ja-selected-kana-status"
                 style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 3,
-                  backgroundColor: theme().channels.ja.accent,
+                  fontSize: isDesktopLayout ? 12 : 11,
+                  fontWeight: 500,
+                  color:
+                    selectedState().status === "lit"
+                      ? theme().channels.ja.accent
+                      : selectedState().status === "learning"
+                        ? theme().semantic.learning
+                        : theme().surface.textMuted,
                 }}
-              />
-              <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-                已点亮
+              >
+                {formatMasteryPillLabel(selectedState())}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <View
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 3,
-                  backgroundColor: theme().semantic.learningSoft,
-                  borderWidth: 1,
-                  borderColor: theme().semantic.learning,
-                }}
+
+            <View
+              testID="ja-focus-listen-btn"
+              role="button"
+              accessibilityLabel={`试听 ${store.selectedKana().kana}`}
+              onPress={() => {
+                void store.playSelectedKana();
+              }}
+              style={{
+                height: isDesktopLayout ? 28 : 24,
+                paddingHorizontal: isDesktopLayout ? theme().spacing[3] : 8,
+                borderRadius: theme().radius.full,
+                borderWidth: 1,
+                borderColor: theme().channels.ja.accentBorder,
+                backgroundColor: isPlaying()
+                  ? theme().channels.ja.accentFill
+                  : theme().channels.ja.accentSoft,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: isDesktopLayout ? theme().spacing[2] : 4,
+              }}
+              hoverStyle={{
+                backgroundColor: theme().channels.ja.accentFill,
+              }}
+            >
+              <VectorIcon
+                name="sound"
+                size={12}
+                color={
+                  isPlaying()
+                    ? theme().channels.ja.accentOn
+                    : theme().channels.ja.accent
+                }
               />
-              <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-                听辨中
-              </Text>
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <View
+              <Text
                 style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 3,
-                  backgroundColor: theme().surface.bg,
-                  borderWidth: 1,
-                  borderColor: theme().surface.borderStrong,
+                  fontSize: isDesktopLayout ? 12 : 11,
+                  fontWeight: 600,
+                  color: isPlaying()
+                    ? theme().channels.ja.accentOn
+                    : theme().channels.ja.accent,
                 }}
-              />
-              <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-                未学
+              >
+                试听
               </Text>
+              <If when={isDesktopLayout}>
+                <View
+                  style={{
+                    paddingHorizontal: theme().spacing[1],
+                    borderRadius: 4,
+                    backgroundColor:
+                      theme().appearance === "light"
+                        ? "rgba(22, 22, 21, 0.10)"
+                        : "rgba(255, 255, 255, 0.16)",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 500,
+                      color: isPlaying()
+                        ? theme().channels.ja.accentOn
+                        : theme().channels.ja.accent,
+                    }}
+                  >
+                    Space
+                  </Text>
+                </View>
+              </If>
             </View>
           </View>
         </View>
-      </If>
 
-      {/* 46-Kana Matrix Card (strict 5 cols x 10 rows, zero horizontal scroll) */}
+        <Text
+          testID="ja-selected-kana-hint"
+          style={{
+            fontSize: isDesktopLayout ? 12 : isCompactMobile() ? 10.5 : 12,
+            lineHeight: isDesktopLayout ? 18 : isCompactMobile() ? 14 : 18,
+            color: theme().surface.textSecondary,
+          }}
+        >
+          {store.selectedKana().mnemonicHint}
+        </Text>
+      </View>
+    );
+  };
+
+  const renderMatrixGrid = () => {
+    const rowGap = isDesktopLayout ? theme().spacing[2] : isCompactMobile() ? 3 : 4;
+    const colGap = isDesktopLayout ? theme().spacing[2] : isCompactMobile() ? 3 : 4;
+
+    return (
+      <View
+        testID="ja-kana-grid"
+        accessibilityLabel="46 平假名清音图鉴"
+        style={{
+          flex: isDesktopSingleScreen() ? 1 : undefined,
+          minHeight: isDesktopSingleScreen() ? 0 : undefined,
+          gap: rowGap,
+        }}
+      >
+        {/* Top Column Header Row (a/i/u/e/o) */}
+        <View
+          testID="ja-grid-col-header"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: colGap,
+            height: isDesktopLayout ? 28 : isCompactMobile() ? 22 : 26,
+          }}
+        >
+          <View
+            style={{
+              width: axisColWidth(),
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: isDesktopLayout ? 12 : 10,
+                color: theme().surface.textMuted,
+                opacity: 0.72,
+              }}
+            >
+              行 / 段
+            </Text>
+          </View>
+
+          {JA_KANA_COLUMNS.map((col: JaKanaColumn) => {
+            const selected = () => {
+              const axis = store.selectedAxis();
+              return axis !== null && axis.kind === "col" && axis.column === col;
+            };
+            return (
+              <View
+                testID={`ja-col-axis-${col}`}
+                role="button"
+                accessibilityLabel={`选择 ${JA_COLUMN_LABELS[col]}`}
+                accessibilityState={{ selected: selected() }}
+                onPress={() => store.toggleAxisColumn(col)}
+                style={{
+                  flex: 1,
+                  height: isDesktopLayout ? 28 : isCompactMobile() ? 22 : 26,
+                  borderRadius: isDesktopLayout
+                    ? theme().radius.md
+                    : theme().radius.sm,
+                  borderWidth: 1,
+                  borderColor: selected()
+                    ? theme().channels.ja.accent
+                    : "transparent",
+                  backgroundColor: selected()
+                    ? theme().channels.ja.accentSoft
+                    : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                hoverStyle={{
+                  backgroundColor: selected()
+                    ? theme().channels.ja.accentSoft
+                    : theme().surface.fill,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: isDesktopLayout ? 13 : isCompactMobile() ? 11 : 12,
+                    fontWeight: selected() ? 600 : 500,
+                    color: selected()
+                      ? theme().channels.ja.accent
+                      : theme().surface.textSecondary,
+                  }}
+                >
+                  {JA_COLUMN_LABELS[col]}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+
+        {/* 10 Rows: Peer Row Header + 5 Kana/Empty Cells */}
+        {KANA_GRID.map((row, rowIndex) => {
+          const group: JaKanaGroup = JA_KANA_GROUPS[rowIndex];
+          const isRowSelected = () => {
+            const axis = store.selectedAxis();
+            return axis !== null && axis.kind === "row" && axis.group === group;
+          };
+          const isCleared = () => store.isRowCleared(group);
+
+          return (
+            <View
+              testID={`ja-grid-row-${rowIndex}`}
+              style={{
+                flex: isDesktopSingleScreen() ? 1 : undefined,
+                minHeight: isDesktopLayout ? 40 : undefined,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: colGap,
+              }}
+            >
+              <View
+                testID={`ja-row-axis-${group}`}
+                role="button"
+                accessibilityLabel={`选择 ${JA_GROUP_LABELS[group]}`}
+                accessibilityState={{ selected: isRowSelected() }}
+                onPress={() => store.toggleAxisRow(group)}
+                style={{
+                  width: axisColWidth(),
+                  height: isDesktopSingleScreen()
+                    ? "100%"
+                    : isDesktopLayout
+                      ? 44
+                      : mobileCellHeight(),
+                  minHeight: isDesktopLayout ? 40 : undefined,
+                  borderRadius: isDesktopLayout
+                    ? theme().radius.md
+                    : theme().radius.sm,
+                  borderWidth: 1,
+                  borderColor: isRowSelected()
+                    ? theme().channels.ja.accent
+                    : "transparent",
+                  backgroundColor: isRowSelected()
+                    ? theme().channels.ja.accentSoft
+                    : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                hoverStyle={{
+                  backgroundColor: isRowSelected()
+                    ? theme().channels.ja.accentSoft
+                    : theme().surface.fill,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: isDesktopLayout ? 14 : isCompactMobile() ? 11 : 12,
+                    fontWeight: 600,
+                    color: isRowSelected()
+                      ? theme().channels.ja.accent
+                      : isCleared()
+                        ? theme().surface.text
+                        : theme().surface.textSecondary,
+                  }}
+                >
+                  {JA_GROUP_LABELS[group]}
+                </Text>
+              </View>
+
+              {row.map((cell) => renderCell(cell))}
+            </View>
+          );
+        })}
+      </View>
+    );
+  };
+
+  const renderStorageNotice = () => (
+    <If when={store.storageNotice() !== null}>
+      <View
+        testID="ja-storage-notice"
+        style={{
+          padding: theme().spacing[3],
+          borderRadius: theme().radius.md,
+          backgroundColor: theme().semantic.learningSoft,
+          borderWidth: 1,
+          borderColor: theme().semantic.learningBorder,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 12,
+            color: theme().semantic.learning,
+          }}
+        >
+          {store.storageNotice() ?? ""}
+        </Text>
+      </View>
+    </If>
+  );
+
+  // Desktop layout: single-screen fit when height >= 720, Scroll fallback when height < 720
+  if (isDesktopLayout) {
+    const desktopRightNote = () => {
+      const pb = store.playbackState();
+      if (pb === "playing") {
+        return "清音播音中 · Space 重播当前假名";
+      }
+      if (pb === "missing_asset") {
+        return "离线音轨待装入 · Space 重播当前假名";
+      }
+      if (pb === "muted" || store.hintMode()) {
+        return "静音模式 · Space 重播当前假名";
+      }
+      return "Space 重播当前假名";
+    };
+
+    const desktopContent = () => (
+      <View
+        style={{
+          flex: isDesktopSingleScreen() ? 1 : undefined,
+          minHeight: isDesktopSingleScreen() ? 0 : undefined,
+          gap: theme().spacing[3],
+        }}
+      >
+        {renderFocusCard()}
+
+        <View
+          testID="ja-matrix-card"
+          style={{
+            flex: isDesktopSingleScreen() ? 1 : undefined,
+            minHeight: isDesktopSingleScreen() ? 0 : undefined,
+            backgroundColor: theme().surface.surface,
+            borderWidth: 1,
+            borderColor: theme().surface.separator,
+            borderRadius: theme().radius.lg,
+            paddingVertical: theme().spacing[3],
+            paddingHorizontal: theme().spacing[4],
+          }}
+        >
+          {renderMatrixGrid()}
+        </View>
+
+        <View
+          testID="ja-chart-footnote"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: theme().spacing[1],
+            gap: theme().spacing[3],
+          }}
+        >
+          <Text
+            testID="ja-chart-footnote-text"
+            style={{
+              fontSize: 12,
+              color: theme().surface.textMuted,
+            }}
+          >
+            {formatChartFootnote(store)}
+          </Text>
+          <Text
+            testID="ja-chart-footnote-shortcut"
+            style={{
+              fontSize: 12,
+              color: theme().surface.textMuted,
+            }}
+          >
+            {desktopRightNote()}
+          </Text>
+        </View>
+
+        {renderStorageNotice()}
+      </View>
+    );
+
+    return (
+      <If
+        when={isDesktopSingleScreen()}
+        else={
+          <Scroll
+            testID="ja-chart-scroll"
+            style={{ flex: 1 }}
+            contentStyle={{ gap: theme().spacing[3] }}
+          >
+            {desktopContent()}
+          </Scroll>
+        }
+      >
+        <View testID="ja-chart-single-screen" style={{ flex: 1, minHeight: 0 }}>
+          {desktopContent()}
+        </View>
+      </If>
+    );
+  }
+
+  // Mobile layout (<900px): 360x640 unclipped 10x5 matrix + peer row/column headers + single CTA
+  return (
+    <Scroll
+      testID="ja-chart-scroll"
+      style={{ flex: 1 }}
+      contentStyle={{
+        padding: isCompactMobile() ? theme().spacing[2] : theme().spacing[3],
+        gap: isCompactMobile() ? 6 : theme().spacing[3],
+      }}
+    >
+      {/* Positive Cumulative Progress Strip (Mobile JA-1) */}
+      <View
+        testID="ja-progress-strip"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isCompactMobile() ? 10 : theme().spacing[3],
+          paddingVertical: isCompactMobile() ? 5 : 10,
+          borderRadius: theme().radius.lg,
+          backgroundColor: theme().surface.surface,
+          borderWidth: 1,
+          borderColor: theme().surface.separator,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "baseline",
+            gap: 6,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: isCompactMobile() ? 12 : 13,
+              color: theme().surface.textSecondary,
+            }}
+          >
+            已点亮
+          </Text>
+          <Text
+            testID="ja-lit-count"
+            style={{
+              fontSize: isCompactMobile() ? 17 : 20,
+              fontWeight: 600,
+              color: theme().channels.ja.accent,
+            }}
+          >
+            {`${store.litCount()}`}
+          </Text>
+          <Text
+            style={{
+              fontSize: isCompactMobile() ? 11 : 12,
+              color: theme().surface.textMuted,
+            }}
+          >
+            {`/ ${JA_SEION_COUNT} 平假名`}
+          </Text>
+        </View>
+
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: isCompactMobile() ? 8 : 10,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 3,
+                backgroundColor: theme().channels.ja.accent,
+              }}
+            />
+            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
+              已点亮
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 3,
+                backgroundColor: theme().semantic.learningSoft,
+                borderWidth: 1,
+                borderColor: theme().semantic.learning,
+              }}
+            />
+            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
+              熟悉中
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 3,
+                backgroundColor: theme().surface.bg,
+                borderWidth: 1,
+                borderColor: theme().surface.borderStrong,
+              }}
+            />
+            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
+              未学
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      {/* 46-Kana Matrix Card */}
       <View
         testID="ja-matrix-card"
         style={{
@@ -299,12 +917,8 @@ export function JaChartView(props: JaChartViewProps) {
           borderWidth: 1,
           borderColor: theme().surface.separator,
           borderRadius: theme().radius.lg,
-          padding: isDesktopLayout
-            ? theme().spacing[4]
-            : isCompactMobile()
-              ? theme().spacing[2]
-              : theme().spacing[3],
-          gap: isCompactMobile() ? 6 : theme().spacing[2],
+          padding: isCompactMobile() ? 6 : theme().spacing[3],
+          gap: isCompactMobile() ? 4 : theme().spacing[2],
         }}
       >
         <View
@@ -317,11 +931,9 @@ export function JaChartView(props: JaChartViewProps) {
         >
           <Text
             style={{
-              fontSize: isDesktopLayout ? 15 : 12,
+              fontSize: 12,
               fontWeight: 600,
-              color: isDesktopLayout
-                ? theme().surface.text
-                : theme().surface.textSecondary,
+              color: theme().surface.textSecondary,
             }}
           >
             46 平假名清音图鉴 · 点格试听
@@ -347,142 +959,25 @@ export function JaChartView(props: JaChartViewProps) {
           </View>
         </View>
 
-        {/* Selected Kana Detail Strip (romaji + mnemonic hint) */}
-        <View
-          testID="ja-selected-kana-panel"
-          style={{
-            paddingHorizontal: isCompactMobile()
-              ? theme().spacing[2]
-              : theme().spacing[3],
-            paddingVertical: isCompactMobile() ? 6 : theme().spacing[2],
-            borderRadius: theme().radius.md,
-            backgroundColor: theme().surface.bg,
-            borderWidth: 1,
-            borderColor: theme().surface.separator,
-            gap: isCompactMobile() ? 2 : 4,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "baseline",
-                gap: theme().spacing[2],
-              }}
-            >
-              <Text
-                testID="ja-selected-kana-char"
-                style={{
-                  fontSize: isCompactMobile() ? 17 : 20,
-                  fontWeight: 600,
-                  color: theme().channels.ja.accent,
-                }}
-              >
-                {store.selectedKana().kana}
-              </Text>
-              <Text
-                testID="ja-selected-kana-romaji"
-                style={{
-                  fontSize: isCompactMobile() ? 12 : 13,
-                  fontWeight: 600,
-                  color: theme().surface.text,
-                }}
-              >
-                {store.selectedKana().romaji}
-              </Text>
-              <Text
-                style={{
-                  fontSize: 11,
-                  color: theme().surface.textMuted,
-                }}
-              >
-                {`片假名 ${store.selectedKana().katakanaRef}`}
-              </Text>
-            </View>
-            <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 2,
-                borderRadius: theme().radius.sm,
-                backgroundColor:
-                  store.selectedKanaState().status === "lit"
-                    ? theme().channels.ja.accentSoft
-                    : store.selectedKanaState().status === "learning"
-                      ? theme().semantic.learningSoft
-                      : theme().surface.fill,
-              }}
-            >
-              <Text
-                testID="ja-selected-kana-status"
-                style={{
-                  fontSize: 11,
-                  fontWeight: 500,
-                  color:
-                    store.selectedKanaState().status === "lit"
-                      ? theme().channels.ja.accent
-                      : store.selectedKanaState().status === "learning"
-                        ? theme().semantic.learning
-                        : theme().surface.textSecondary,
-                }}
-              >
-                {STATUS_LABELS[store.selectedKanaState().status]}
-              </Text>
-            </View>
-          </View>
-          <Text
-            testID="ja-selected-kana-hint"
-            style={{
-              fontSize: isCompactMobile() ? 11 : 12,
-              lineHeight: isCompactMobile() ? 15 : 18,
-              color: theme().surface.textSecondary,
-            }}
-          >
-            {store.selectedKana().mnemonicHint}
-          </Text>
-        </View>
-
-        {/* Strict 5 columns x 10 rows grid */}
-        <View
-          testID="ja-kana-grid"
-          accessibilityLabel="46 平假名清音图鉴"
-          style={{ gap: isDesktopLayout ? 5 : isCompactMobile() ? 3 : 4 }}
-        >
-          {KANA_GRID.map((row, rowIndex) => (
-            <View
-              testID={`ja-grid-row-${rowIndex}`}
-              style={{
-                flexDirection: "row",
-                gap: isDesktopLayout ? 5 : isCompactMobile() ? 3 : 4,
-              }}
-            >
-              {row.map((cell) => renderCell(cell))}
-            </View>
-          ))}
-        </View>
+        {renderFocusCard()}
+        {renderMatrixGrid()}
       </View>
 
-      {/* Row Progression & Mode Control (Mobile JA-1; placed below 10x5 matrix so 360x640 row 9 never clips) */}
-      <If when={!isDesktopLayout}>
-        <View
-          testID="ja-row-progress-card"
-          style={{
-            paddingHorizontal: isCompactMobile()
-              ? theme().spacing[2]
-              : theme().spacing[3],
-            paddingVertical: isCompactMobile() ? 8 : theme().spacing[2],
-            borderRadius: theme().radius.md,
-            backgroundColor: theme().surface.surface,
-            borderWidth: 1,
-            borderColor: theme().surface.separator,
-            gap: isCompactMobile() ? 4 : 6,
-          }}
-        >
+      {/* Row Progression & Mode Control (Mobile JA-1; below 10x5 matrix so 360x640 row 9 never clips) */}
+      <View
+        testID="ja-row-progress-card"
+        style={{
+          paddingHorizontal: isCompactMobile()
+            ? theme().spacing[2]
+            : theme().spacing[3],
+          paddingVertical: isCompactMobile() ? 8 : theme().spacing[2],
+          borderRadius: theme().radius.md,
+          backgroundColor: theme().surface.surface,
+          borderWidth: 1,
+          borderColor: theme().surface.separator,
+          gap: isCompactMobile() ? 4 : 6,
+        }}
+      >
         <View
           style={{
             flexDirection: "row",
@@ -500,10 +995,10 @@ export function JaChartView(props: JaChartViewProps) {
             }}
           >
             {store.allRowsCleared()
-              ? `全部 ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
-              : `${JA_GROUP_LABELS[store.activeRowGroup()]} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
+              ? `全部 ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已过关`
+              : `${JA_GROUP_LABELS[store.activeRowGroup()]} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已过关`}
           </Text>
-          <If when={store.allRowsCleared() && !isDesktopLayout}>
+          <If when={store.allRowsCleared()}>
             <View
               testID="ja-mode-switch"
               style={{
@@ -518,6 +1013,7 @@ export function JaChartView(props: JaChartViewProps) {
                 accessibilityLabel="切换到随机练习模式"
                 accessibilityState={{ selected: store.quizMode() === "random" }}
                 onPress={() => {
+                  store.clearSelectedAxis();
                   store.setQuizMode("random");
                 }}
                 style={{
@@ -600,20 +1096,10 @@ export function JaChartView(props: JaChartViewProps) {
             color: theme().surface.textMuted,
           }}
         >
-          {store.allRowsCleared()
-            ? store.quizMode() === "random"
-              ? "已解锁全表随机 5 音巩固练习，也可随时切回按行复习。"
-              : `按行复习中 · 当前选中 ${JA_GROUP_LABELS[store.activeRowGroup()]}，可点选任意行练习。`
-            : "每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习"}
+          {formatChartFootnote(store)}
         </Text>
 
-        <If
-          when={
-            !isDesktopLayout &&
-            store.allRowsCleared() &&
-            store.quizMode() === "row"
-          }
-        >
+        <If when={store.allRowsCleared() && store.quizMode() === "row"}>
           <Scroll
             testID="ja-row-selector"
             horizontal={true}
@@ -634,6 +1120,7 @@ export function JaChartView(props: JaChartViewProps) {
                   accessibilityState={{ selected: selected() }}
                   onPress={() => {
                     store.selectRowForDrill(group);
+                    store.selectedAxis.set({ kind: "row", group });
                   }}
                   style={{
                     paddingHorizontal: 10,
@@ -666,26 +1153,32 @@ export function JaChartView(props: JaChartViewProps) {
             })}
           </Scroll>
         </If>
-        </View>
-      </If>
+      </View>
 
       {/* Primary Quiz CTA (Mobile JA-1) */}
-      <If when={!isDesktopLayout && props.onStartQuiz !== undefined}>
+      <If when={props.onStartQuiz !== undefined}>
         <View style={{ gap: 4 }}>
           <View
             testID="ja-start-quiz-btn"
             role="button"
-            accessibilityLabel="开始 1 分钟 5 音快刷"
+            accessibilityLabel={resolvePrimaryCtaLabel(store)}
             onPress={() => props.onStartQuiz?.()}
             style={{
               height: isCompactMobile() ? 42 : 46,
               borderRadius: theme().radius.md,
               backgroundColor: theme().channels.ja.accentFill,
+              flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
+              gap: theme().spacing[2],
               paddingHorizontal: theme().spacing[4],
             }}
           >
+            <VectorIcon
+              name="play"
+              size={11}
+              color={theme().channels.ja.accentOn}
+            />
             <Text
               style={{
                 fontSize: 15,
@@ -693,7 +1186,7 @@ export function JaChartView(props: JaChartViewProps) {
                 color: theme().channels.ja.accentOn,
               }}
             >
-              开始 1 分钟 5 音快刷
+              {resolvePrimaryCtaLabel(store)}
             </Text>
           </View>
           <Text
@@ -703,14 +1196,12 @@ export function JaChartView(props: JaChartViewProps) {
               color: theme().surface.textMuted,
             }}
           >
-            {store.allRowsCleared() && store.quizMode() === "random"
-              ? "全表随机 5 音 · 静音环境下也可看提示完成"
-              : `本轮聚焦 ${store.focusGroupLabel()} · 静音环境下也可看提示完成`}
+            静音环境下也可看提示完成
           </Text>
         </View>
       </If>
 
-      {/* Unlocked Beginner Real Words Strip */}
+      {/* Unlocked Beginner Real Words Strip (Mobile Only) */}
       <View
         testID="ja-unlocked-words-section"
         style={{ gap: theme().spacing[2] }}
@@ -833,28 +1324,7 @@ export function JaChartView(props: JaChartViewProps) {
         </If>
       </View>
 
-      {/* Non-blocking storage notice if quota cap is ever hit */}
-      <If when={store.storageNotice() !== null}>
-        <View
-          testID="ja-storage-notice"
-          style={{
-            padding: theme().spacing[3],
-            borderRadius: theme().radius.md,
-            backgroundColor: theme().semantic.learningSoft,
-            borderWidth: 1,
-            borderColor: theme().semantic.learningBorder,
-          }}
-        >
-          <Text
-            style={{
-              fontSize: 12,
-              color: theme().semantic.learning,
-            }}
-          >
-            {store.storageNotice() ?? ""}
-          </Text>
-        </View>
-      </If>
+      {renderStorageNotice()}
     </Scroll>
   );
 }

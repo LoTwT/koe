@@ -4,6 +4,7 @@ import {
   JA_BEGINNER_WORDS,
   JA_KANA_GROUPS,
   JA_SEION_KANA,
+  buildJaKanaGrid,
   getUnlockedWords,
   type JaBeginnerWord,
   type JaKanaEntry,
@@ -14,7 +15,26 @@ export const JA_QUIZ_ROUND_SIZE = 5 as const;
 export const JA_QUIZ_OPTION_COUNT = 4 as const;
 export const JA_TOTAL_ROW_COUNT = JA_KANA_GROUPS.length;
 
-export type JaQuizMode = "row" | "random";
+export type JaKanaColumn = "a" | "i" | "u" | "e" | "o";
+
+export const JA_KANA_COLUMNS: readonly JaKanaColumn[] = [
+  "a",
+  "i",
+  "u",
+  "e",
+  "o",
+] as const;
+
+export const JA_COLUMN_LABELS: Readonly<Record<JaKanaColumn, string>> = {
+  a: "a 段",
+  i: "i 段",
+  u: "u 段",
+  e: "e 段",
+  o: "o 段",
+};
+
+export type JaPreferredQuizMode = "row" | "random";
+export type JaQuizMode = "row" | "col" | "random";
 
 export const JA_GROUP_LABELS: Readonly<Record<JaKanaGroup, string>> = {
   a: "あ行",
@@ -41,6 +61,30 @@ const JA_KANA_BY_GROUP_MAP: ReadonlyMap<JaKanaGroup, readonly JaKanaEntry[]> =
     return grouped;
   })();
 
+const JA_KANA_BY_COLUMN_MAP: ReadonlyMap<
+  JaKanaColumn,
+  readonly JaKanaEntry[]
+> = (() => {
+  const grid = buildJaKanaGrid();
+  const grouped = new Map<JaKanaColumn, JaKanaEntry[]>();
+  JA_KANA_COLUMNS.forEach((col, colIndex) => {
+    const entries: JaKanaEntry[] = [];
+    for (const row of grid) {
+      const cell = row[colIndex];
+      if (
+        cell &&
+        cell.kind === "kana" &&
+        cell.entry.id !== "ja:kana:n" &&
+        cell.entry.romaji !== "n"
+      ) {
+        entries.push(cell.entry);
+      }
+    }
+    grouped.set(col, entries);
+  });
+  return grouped;
+})();
+
 export interface JaQuizQuestion {
   readonly id: string;
   readonly target: JaKanaEntry;
@@ -60,9 +104,11 @@ export interface JaQuizAnswerRecord {
 export interface JaQuizRoundSummary {
   readonly mode: JaQuizMode;
   readonly rowGroup: JaKanaGroup | null;
+  readonly column: JaKanaColumn | null;
   readonly answeredCount: number;
   readonly wrongCountInRound: number;
   readonly missedKanaCount: number;
+  readonly missedEntityIds: readonly string[];
   readonly perfectRound: boolean;
   readonly rowNewlyCleared: boolean;
   readonly nextRowGroup: JaKanaGroup | null;
@@ -78,6 +124,7 @@ export interface JaQuizSessionState {
   readonly roundId: number;
   readonly mode: JaQuizMode;
   readonly rowGroup: JaKanaGroup | null;
+  readonly column: JaKanaColumn | null;
   readonly phase: "question" | "complete";
   readonly targets: readonly JaKanaEntry[];
   readonly focusGroupLabel: string;
@@ -96,10 +143,17 @@ export interface CreateQuizRoundOptions {
   readonly roundId?: number;
   readonly mode?: JaQuizMode;
   readonly rowGroup?: JaKanaGroup | null;
+  readonly column?: JaKanaColumn | null;
   readonly clearedRows?:
     | ReadonlySet<JaKanaGroup>
     | readonly JaKanaGroup[];
   readonly count?: number;
+  readonly rng?: () => number;
+  readonly targets?: readonly JaKanaEntry[];
+}
+
+export interface BuildColumnQuizRoundOptions {
+  readonly roundId?: number;
   readonly rng?: () => number;
   readonly targets?: readonly JaKanaEntry[];
 }
@@ -155,6 +209,33 @@ export function isJaKanaGroup(value: unknown): value is JaKanaGroup {
     typeof value === "string" &&
     (JA_KANA_GROUPS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Type guard verifying a string is one of the 5 canonical gojuon vowel columns.
+ */
+export function isJaKanaColumn(value: unknown): value is JaKanaColumn {
+  return (
+    typeof value === "string" &&
+    (JA_KANA_COLUMNS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Returns the 0-based grid column index (`0..4`) for the given vowel column.
+ */
+export function getJaColumnIndex(col: JaKanaColumn): number {
+  return JA_KANA_COLUMNS.indexOf(col);
+}
+
+/**
+ * Returns all seion kana belonging to the specified vowel column (`a/i/u/e/o`),
+ * extracted from `buildJaKanaGrid()`.
+ * Strictly excludes the independent moraic nasal `ん` (`ja:kana:n`) from `u` column:
+ * final counts are `a`: 10, `i`: 8, `u`: 9, `e`: 8, `o`: 10.
+ */
+export function getJaColumnKana(col: JaKanaColumn): JaKanaEntry[] {
+  return [...(JA_KANA_BY_COLUMN_MAP.get(col) ?? [])];
 }
 
 /**
@@ -501,6 +582,98 @@ export function buildQuizOptions(
 }
 
 /**
+ * Builds 4 unique hiragana options for a vowel-column drill:
+ * prioritizes 2 same-column distractors + 1 cross-column distractor.
+ */
+export function buildColumnQuizOptions(
+  target: JaKanaEntry,
+  columnKana: readonly JaKanaEntry[],
+  rng: () => number = Math.random,
+): JaKanaEntry[] {
+  const sameColIds = new Set(columnKana.map((entry) => entry.id));
+  const sameCol = columnKana.filter((entry) => entry.id !== target.id);
+  const crossCol = JA_SEION_KANA.filter(
+    (entry) => entry.id !== target.id && !sameColIds.has(entry.id),
+  );
+
+  const shuffledSame = shuffleWithRng(sameCol, rng);
+  const shuffledCross = shuffleWithRng(crossCol, rng);
+
+  const distractors: JaKanaEntry[] = [];
+  for (const item of shuffledSame) {
+    if (distractors.length >= 2) {
+      break;
+    }
+    distractors.push(item);
+  }
+  for (const item of shuffledCross) {
+    if (distractors.length >= JA_QUIZ_OPTION_COUNT - 1) {
+      break;
+    }
+    distractors.push(item);
+  }
+  for (const item of shuffledSame) {
+    if (distractors.length >= JA_QUIZ_OPTION_COUNT - 1) {
+      break;
+    }
+    if (!distractors.some((d) => d.id === item.id)) {
+      distractors.push(item);
+    }
+  }
+
+  return shuffleWithRng([target, ...distractors], rng);
+}
+
+/**
+ * Creates a full vowel-column drill round containing all 8-10 kana of `column`
+ * (allowing > 5 questions per round). Strictly excludes `ん` from `u` column.
+ */
+export function buildJaColumnQuizRound(
+  column: JaKanaColumn,
+  kanaStates: ReadonlyMap<string, JaKanaState>,
+  options: BuildColumnQuizRoundOptions = {},
+): JaQuizSessionState {
+  const roundId = options.roundId ?? 1;
+  const rng = options.rng ?? Math.random;
+  const columnKana = getJaColumnKana(column);
+  const targets =
+    options.targets && options.targets.length > 0
+      ? [...options.targets]
+      : shuffleWithRng(columnKana, rng);
+
+  const questions: JaQuizQuestion[] = targets.map((target, index) => ({
+    id: `r${roundId}-q${index}-${target.romaji}`,
+    target,
+    options: buildColumnQuizOptions(target, columnKana, rng),
+    isRetry: false,
+  }));
+
+  const litIdsBefore = collectLitKanaIds(kanaStates);
+  const unlockedWordIdsBefore = getUnlockedWords(litIdsBefore).map(
+    (word) => word.id,
+  );
+
+  return {
+    roundId,
+    mode: "col",
+    rowGroup: null,
+    column,
+    phase: "question",
+    targets,
+    focusGroupLabel: JA_COLUMN_LABELS[column],
+    questions,
+    currentIndex: 0,
+    currentAnswer: null,
+    retriedEntityIds: [],
+    answeredCount: 0,
+    wrongCountInRound: 0,
+    litIdsBefore,
+    unlockedWordIdsBefore,
+    summary: null,
+  };
+}
+
+/**
  * Collects currently lit kana IDs from a state map.
  */
 export function collectLitKanaIds(
@@ -526,6 +699,14 @@ export function createQuizRound(
   const roundId = options.roundId ?? 1;
   const rng = options.rng ?? Math.random;
   const mode: JaQuizMode = options.mode ?? "row";
+
+  if (mode === "col") {
+    return buildJaColumnQuizRound(options.column ?? "a", stateById, {
+      roundId,
+      rng,
+      targets: options.targets,
+    });
+  }
 
   let rowGroup: JaKanaGroup | null = null;
   let targets: JaKanaEntry[];
@@ -576,6 +757,7 @@ export function createQuizRound(
     roundId,
     mode,
     rowGroup,
+    column: null,
     phase: "question",
     targets,
     focusGroupLabel,
@@ -623,13 +805,22 @@ export function submitQuizAnswer(
   const alreadyRetried = session.retriedEntityIds.includes(question.target.id);
   const requeued = !correct && !question.isRetry && !alreadyRetried;
 
+  const retryOptions =
+    session.mode === "col" && session.column !== null
+      ? buildColumnQuizOptions(
+          question.target,
+          getJaColumnKana(session.column),
+          rng,
+        )
+      : buildQuizOptions(question.target, rng);
+
   const nextQuestions: readonly JaQuizQuestion[] = requeued
     ? [
         ...session.questions,
         {
           id: `r${session.roundId}-retry-${question.target.romaji}`,
           target: question.target,
-          options: buildQuizOptions(question.target, rng),
+          options: retryOptions,
           isRetry: true,
         },
       ]
@@ -737,9 +928,11 @@ export function advanceQuizSession(
     summary: {
       mode: session.mode,
       rowGroup: session.rowGroup,
+      column: session.column,
       answeredCount: session.answeredCount,
       wrongCountInRound: session.wrongCountInRound,
       missedKanaCount: session.retriedEntityIds.length,
+      missedEntityIds: session.retriedEntityIds,
       perfectRound,
       rowNewlyCleared,
       nextRowGroup,
@@ -764,6 +957,30 @@ export function getRelatedWordsForKana(
   const matched: JaBeginnerWord[] = [];
   for (const word of JA_BEGINNER_WORDS) {
     if (word.requiredKana.includes(kanaChar)) {
+      matched.push(word);
+      if (matched.length >= limit) {
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+/**
+ * Returns up to `limit` beginner words containing any of the given target kana
+ * for honest contextual preview on JA-3 completion when no new word was unlocked.
+ */
+export function getRelatedWordsForTargets(
+  targets: readonly JaKanaEntry[],
+  limit: number = 3,
+): JaBeginnerWord[] {
+  if (targets.length === 0 || limit <= 0) {
+    return [];
+  }
+  const targetChars = new Set(targets.map((t) => t.kana));
+  const matched: JaBeginnerWord[] = [];
+  for (const word of JA_BEGINNER_WORDS) {
+    if (word.requiredKana.some((ch) => targetChars.has(ch))) {
       matched.push(word);
       if (matched.length >= limit) {
         break;

@@ -38,6 +38,7 @@ import {
 import {
   JA_GROUP_LABELS,
   advanceQuizSession,
+  buildJaColumnQuizRound,
   collectLitKanaIds,
   createQuizRound,
   deriveClearedRowsFromState,
@@ -45,6 +46,8 @@ import {
   isAllRowsCleared,
   isJaKanaGroup,
   submitQuizAnswer,
+  type JaKanaColumn,
+  type JaPreferredQuizMode,
   type JaQuizMode,
   type JaQuizSessionState,
 } from "./ja-quiz.ts";
@@ -61,7 +64,12 @@ import {
 export const JA_ROW_PROGRESS_STORAGE_KEY = "ja:row_progress" as const;
 export const JA_ROW_PROGRESS_SCHEMA_VERSION = 1 as const;
 
-export type JaMobileView = "chart" | "quiz" | "complete";
+export type JaStageView = "chart" | "quiz" | "complete";
+export type JaMobileView = JaStageView;
+
+export type JaChartAxis =
+  | { readonly kind: "row"; readonly group: JaKanaGroup }
+  | { readonly kind: "col"; readonly column: JaKanaColumn };
 
 export type JaPlaybackState =
   | "idle"
@@ -73,7 +81,7 @@ export type JaPlaybackState =
 export interface PersistedJaRowProgress {
   readonly schemaVersion: 1;
   readonly clearedRows: readonly JaKanaGroup[];
-  readonly preferredMode: JaQuizMode;
+  readonly preferredMode: JaPreferredQuizMode;
   readonly selectedRowGroup?: JaKanaGroup;
 }
 
@@ -92,6 +100,7 @@ export interface JaStoreOptions {
 export interface StartQuizRoundOptions {
   readonly mode?: JaQuizMode;
   readonly rowGroup?: JaKanaGroup;
+  readonly column?: JaKanaColumn;
   readonly navigate?: boolean;
   readonly autoPlay?: boolean;
   readonly targets?: readonly JaKanaEntry[];
@@ -111,7 +120,7 @@ export interface RecordJaEventResult {
 
 interface ParsedRowProgress {
   readonly clearedRows: readonly JaKanaGroup[];
-  readonly preferredMode: JaQuizMode | null;
+  readonly preferredMode: JaPreferredQuizMode | null;
   readonly selectedRowGroup: JaKanaGroup | null;
 }
 
@@ -155,7 +164,7 @@ function parsePersistedRowProgress(raw: string | null): RowProgressReadResult {
   }
   const clearedRows = JA_KANA_GROUPS.filter((group) => seen.has(group));
 
-  const preferredMode: JaQuizMode | null =
+  const preferredMode: JaPreferredQuizMode | null =
     rec.preferredMode === "random" || rec.preferredMode === "row"
       ? rec.preferredMode
       : null;
@@ -290,11 +299,13 @@ export class JaStore {
   >;
   readonly pendingOutboxEvents: Signal<readonly JaKanaEvent[]>;
   readonly persistedClearedRows: Signal<ReadonlySet<JaKanaGroup>>;
-  readonly preferredQuizMode: Signal<JaQuizMode>;
+  readonly preferredQuizMode: Signal<JaPreferredQuizMode>;
   readonly selectedReviewRow: Signal<JaKanaGroup | null>;
+  readonly selectedAxis: Signal<JaChartAxis | null>;
   readonly selectedKanaId: Signal<string>;
   readonly selectedWordId: Signal<string | null>;
   readonly hintMode: Signal<boolean>;
+  readonly stageView: Signal<JaStageView>;
   readonly mobileView: Signal<JaMobileView>;
   readonly quizSession: Signal<JaQuizSessionState | null>;
   readonly lastAudioResult: Signal<JaAudioPlayResult | null>;
@@ -321,7 +332,7 @@ export class JaStore {
   readonly clearedRowCount: Accessor<number>;
   readonly allRowsCleared: Accessor<boolean>;
   readonly nextUnclearedRow: Accessor<JaKanaGroup | null>;
-  readonly quizMode: Accessor<JaQuizMode>;
+  readonly quizMode: Accessor<JaPreferredQuizMode>;
   readonly activeRowGroup: Accessor<JaKanaGroup>;
   readonly focusGroupLabel: Accessor<string>;
 
@@ -374,12 +385,14 @@ export class JaStore {
     >(new Map());
     this.pendingOutboxEvents = signal<readonly JaKanaEvent[]>([]);
     this.persistedClearedRows = signal<ReadonlySet<JaKanaGroup>>(new Set());
-    this.preferredQuizMode = signal<JaQuizMode>("row");
+    this.preferredQuizMode = signal<JaPreferredQuizMode>("row");
     this.selectedReviewRow = signal<JaKanaGroup | null>(null);
+    this.selectedAxis = signal<JaChartAxis | null>(null);
     this.selectedKanaId = signal<string>(JA_SEION_KANA[0].id);
     this.selectedWordId = signal<string | null>(null);
     this.hintMode = signal<boolean>(false);
-    this.mobileView = signal<JaMobileView>("chart");
+    this.stageView = signal<JaStageView>("chart");
+    this.mobileView = this.stageView;
     this.quizSession = signal<JaQuizSessionState | null>(null);
     this.lastAudioResult = signal<JaAudioPlayResult | null>(null);
     this.playbackState = signal<JaPlaybackState>("idle");
@@ -474,7 +487,7 @@ export class JaStore {
       getFirstUnclearedRow(this.clearedRows()),
     );
 
-    this.quizMode = computed<JaQuizMode>(() =>
+    this.quizMode = computed<JaPreferredQuizMode>(() =>
       this.allRowsCleared() ? this.preferredQuizMode() : "row",
     );
 
@@ -764,7 +777,7 @@ export class JaStore {
     const nextPending = filterJaOutboxEvents(outbox);
 
     const mergedPersisted = new Set<JaKanaGroup>(this.persistedClearedRows());
-    let diskPreferredMode: JaQuizMode | null = null;
+    let diskPreferredMode: JaPreferredQuizMode | null = null;
     let diskSelectedRowGroup: JaKanaGroup | null = null;
 
     if (rowProgressRead.status === "io_error") {
@@ -895,7 +908,10 @@ export class JaStore {
     this.setHintMode(!this.hintMode());
   }
 
-  setQuizMode(mode: JaQuizMode, options: SetQuizModeOptions = {}): boolean {
+  setQuizMode(
+    mode: JaPreferredQuizMode,
+    options: SetQuizModeOptions = {},
+  ): boolean {
     if (mode === "random" && !this.allRowsCleared()) {
       return false;
     }
@@ -1015,17 +1031,124 @@ export class JaStore {
     });
   }
 
+  toggleAxisRow(group: JaKanaGroup): void {
+    const current = this.selectedAxis();
+    if (current !== null && current.kind === "row" && current.group === group) {
+      this.selectedAxis.set(null);
+      return;
+    }
+    this.selectedAxis.set({ kind: "row", group });
+  }
+
+  toggleAxisColumn(column: JaKanaColumn): void {
+    const current = this.selectedAxis();
+    if (
+      current !== null &&
+      current.kind === "col" &&
+      current.column === column
+    ) {
+      this.selectedAxis.set(null);
+      return;
+    }
+    this.selectedAxis.set({ kind: "col", column });
+  }
+
+  clearSelectedAxis(): void {
+    this.selectedAxis.set(null);
+  }
+
+  /**
+   * Starts the primary drill based on peer row/column selection or default recommendation:
+   * - Selected row -> that row drill
+   * - Selected column -> full vowel-column drill (8-10 kana, excluding ん)
+   * - Unselected (`null`) -> random 5-sound drill when all 10 rows cleared, else next uncleared row
+   */
+  startPrimaryDrill(
+    options: { readonly navigate?: boolean; readonly autoPlay?: boolean } = {},
+  ): JaQuizSessionState {
+    const axis = this.selectedAxis();
+    const navigate = options.navigate ?? true;
+    const autoPlay = options.autoPlay ?? true;
+
+    if (axis !== null) {
+      if (axis.kind === "row") {
+        return this.startQuizRound({
+          mode: "row",
+          rowGroup: axis.group,
+          navigate,
+          autoPlay,
+        });
+      }
+      return this.startQuizRound({
+        mode: "col",
+        column: axis.column,
+        navigate,
+        autoPlay,
+      });
+    }
+
+    if (this.allRowsCleared()) {
+      return this.startQuizRound({
+        mode: "random",
+        navigate,
+        autoPlay,
+      });
+    }
+
+    return this.startQuizRound({
+      mode: "row",
+      rowGroup: this.nextUnclearedRow() ?? JA_KANA_GROUPS[0],
+      navigate,
+      autoPlay,
+    });
+  }
+
   startQuizRound(options: StartQuizRoundOptions = {}): JaQuizSessionState {
     const prevSession = this.quizSession();
     const roundId = ++this.roundCounter;
     this.navigationEpoch += 1;
     this.activeSettlingEpoch = null;
 
+    if (options.mode === "col" || options.column !== undefined) {
+      const effectiveColumn: JaKanaColumn = options.column ?? "a";
+      batch(() => {
+        this.failedAnswerKeys.set(new Set());
+        this.roundSaveFailureCount.set(0);
+        this.roundLastSaveErrorCode.set(null);
+      });
+      const session = buildJaColumnQuizRound(
+        effectiveColumn,
+        this.kanaStateById(),
+        {
+          roundId,
+          rng: this.rngFn,
+          targets: options.targets,
+        },
+      );
+      this.hintUsedForCurrentQuestion = this.hintMode();
+      this.quizSession.set(session);
+      if (options.navigate !== false) {
+        this.stageView.set("quiz");
+      }
+      if (options.autoPlay !== false) {
+        const firstQuestion = session.questions[0];
+        if (firstQuestion) {
+          void this.playKanaAudioOnly(firstQuestion.target.id);
+        }
+      }
+      return session;
+    }
+
     const unlockedRandom = this.allRowsCleared();
-    const requestedMode: JaQuizMode =
-      options.mode ??
-      (options.rowGroup !== undefined ? "row" : this.quizMode());
-    const effectiveMode: JaQuizMode =
+    const requestedMode: JaPreferredQuizMode =
+      options.mode === "random"
+        ? "random"
+        : options.mode === "row"
+          ? "row"
+          : options.rowGroup !== undefined
+            ? "row"
+            : this.quizMode();
+    const effectiveMode: JaPreferredQuizMode =
       requestedMode === "random" && unlockedRandom ? "random" : "row";
 
     let effectiveRowGroup: JaKanaGroup | null = null;
@@ -1091,7 +1214,7 @@ export class JaStore {
     this.hintUsedForCurrentQuestion = this.hintMode();
     this.quizSession.set(session);
     if (options.navigate !== false) {
-      this.mobileView.set("quiz");
+      this.stageView.set("quiz");
     }
 
     if (options.autoPlay !== false) {
@@ -1106,8 +1229,8 @@ export class JaStore {
 
   /**
    * Starts the contextually recommended next round from a completed summary
-   * (retry missed row, advance to next uncleared row, enter newly unlocked random mode,
-   * or continue random 5-sound practice).
+   * (retry missed row, repeat column drill, advance to next uncleared row, enter
+   * newly unlocked random mode, or continue random 5-sound practice).
    */
   startNextRecommendedRound(
     options: { readonly navigate?: boolean; readonly autoPlay?: boolean } = {},
@@ -1115,6 +1238,14 @@ export class JaStore {
     const session = this.quizSession();
     const summary = session?.phase === "complete" ? session.summary : null;
     if (summary) {
+      if (summary.mode === "col" && summary.column !== null) {
+        return this.startQuizRound({
+          mode: "col",
+          column: summary.column,
+          navigate: options.navigate,
+          autoPlay: options.autoPlay,
+        });
+      }
       if (summary.mode === "row") {
         if (!summary.perfectRound && summary.rowGroup !== null) {
           return this.startQuizRound({
@@ -1150,16 +1281,10 @@ export class JaStore {
       }
     }
 
-    return this.startQuizRound({
+    return this.startPrimaryDrill({
       navigate: options.navigate,
       autoPlay: options.autoPlay,
     });
-  }
-
-  ensureDesktopQuizReady(): void {
-    if (this.quizSession() === null) {
-      this.startQuizRound({ navigate: false, autoPlay: false });
-    }
   }
 
   async replayQuizPrompt(): Promise<JaAudioPlayResult | null> {

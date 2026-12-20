@@ -1,10 +1,12 @@
 import { Scroll, Text, View, type Accessor } from "nsh";
 import type { JaKanaStatus } from "../core/sync-types.ts";
-import type { ResolvedTheme } from "../theme/index.ts";
+import { VectorIcon, type ResolvedTheme } from "../theme/index.ts";
 import {
+  JA_COLUMN_LABELS,
   JA_GROUP_LABELS,
   JA_TOTAL_ROW_COUNT,
   getRelatedWordsForKana,
+  getRelatedWordsForTargets,
   type JaQuizAnswerRecord,
   type JaQuizQuestion,
   type JaQuizSessionState,
@@ -14,13 +16,15 @@ import { JA_KANA_GROUPS, JA_SEION_COUNT } from "./kana-manifest.ts";
 
 const STATUS_LABELS: Readonly<Record<JaKanaStatus, string>> = {
   lit: "已点亮",
-  learning: "听辨中",
+  learning: "熟悉中",
   new: "未学",
 };
 
 export interface JaQuizViewProps {
   readonly store: JaStore;
   readonly theme: Accessor<ResolvedTheme>;
+  readonly desktop?: boolean;
+  /** Legacy alias kept for compatibility with external callers. */
   readonly embedded?: boolean;
   readonly onReturnToChart?: () => void;
 }
@@ -28,6 +32,7 @@ export interface JaQuizViewProps {
 function describeQuizAudioNote(
   playbackState: JaPlaybackState,
   hintMode: boolean,
+  session: JaQuizSessionState,
 ): string {
   if (hintMode || playbackState === "muted") {
     return "静音看提示模式 · 根据下方读音与记忆提示选出假名";
@@ -35,7 +40,10 @@ function describeQuizAudioNote(
   if (playbackState === "missing_asset") {
     return "当前离线音轨待装入 · 可点右上角「静音 / 看提示」照常完成本局";
   }
-  return "点击上方按钮可随时重播 · 清音四选一";
+  if (session.mode === "random") {
+    return "正在播报全表随机真人清音 · 请直接盲听四选一";
+  }
+  return `正在播报「${session.focusGroupLabel}」真人清音 · 请直接盲听四选一`;
 }
 
 function renderOptionStyle(
@@ -47,7 +55,7 @@ function renderOptionStyle(
   const ja = theme.channels.ja;
   if (!answer) {
     return {
-      bg: theme.surface.surface,
+      bg: theme.surface.bg,
       border: theme.surface.separator,
       borderWidth: 1,
       glyphColor: theme.surface.text,
@@ -92,7 +100,7 @@ function renderOptionStyle(
   }
 
   return {
-    bg: theme.surface.surface,
+    bg: theme.surface.bg,
     border: theme.surface.separator,
     borderWidth: 1,
     glyphColor: theme.surface.textSecondary,
@@ -104,49 +112,85 @@ function renderOptionStyle(
   };
 }
 
+function chunkIntoRows<T>(items: readonly T[], size: number): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    rows.push(items.slice(i, i + size));
+  }
+  return rows;
+}
+
 export function JaQuizView(props: JaQuizViewProps) {
   const { store, theme } = props;
-  const isEmbedded = Boolean(props.embedded);
+  const isDesktop = Boolean(props.desktop ?? props.embedded);
 
-  const renderModeAndRowControls = (session: JaQuizSessionState) => {
-    const activeRow = session.rowGroup ?? store.activeRowGroup();
-    return (
-      <View
-        testID="ja-quiz-mode-header"
+  const handleReturnToChart = () => {
+    if (props.onReturnToChart) {
+      props.onReturnToChart();
+    } else {
+      store.returnToChart();
+    }
+  };
+
+  const renderKbdCap = (label: string, color: string) => (
+    <View
+      style={{
+        paddingHorizontal: theme().spacing[1],
+        borderRadius: 4,
+        backgroundColor:
+          theme().appearance === "light"
+            ? "rgba(22, 22, 21, 0.10)"
+            : "rgba(255, 255, 255, 0.16)",
+      }}
+    >
+      <Text
         style={{
-          gap: 6,
+          fontSize: 12,
+          fontWeight: 500,
+          color,
         }}
       >
+        {label}
+      </Text>
+    </View>
+  );
+
+  const renderModeAndRowControls = (session: JaQuizSessionState) => {
+    if (session.mode === "col") {
+      return <View />;
+    }
+    const activeRow = session.rowGroup ?? store.activeRowGroup();
+    return (
+      <If when={store.allRowsCleared()}>
         <View
+          testID="ja-quiz-mode-header"
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
+            paddingVertical: theme().spacing[2],
+            paddingHorizontal: theme().spacing[3],
+            borderRadius: theme().radius.md,
+            backgroundColor: theme().surface.bg,
+            borderWidth: 1,
+            borderColor: theme().surface.separator,
             gap: theme().spacing[2],
           }}
         >
-          <Text
-            testID="ja-quiz-row-progress"
+          <View
             style={{
-              fontSize: 12,
-              fontWeight: 600,
-              color: theme().channels.ja.accent,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: theme().spacing[2],
             }}
           >
-            {store.allRowsCleared()
-              ? session.mode === "random"
-                ? `随机练习 · ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
-                : `按行复习 ${JA_GROUP_LABELS[activeRow]} · ${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行已通关`
-              : `${JA_GROUP_LABELS[activeRow]} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`}
-          </Text>
-
-          <If when={store.allRowsCleared()}>
             <View
               testID="ja-mode-switch"
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 4,
+                padding: theme().spacing[1],
+                borderRadius: theme().radius.md,
+                backgroundColor: theme().surface.fill,
+                gap: theme().spacing[1],
               }}
             >
               <View
@@ -157,30 +201,25 @@ export function JaQuizView(props: JaQuizViewProps) {
                 onPress={() => {
                   store.setQuizMode("random", {
                     startRound: true,
-                    navigate: false,
-                    autoPlay: !isEmbedded,
+                    navigate: true,
+                    autoPlay: true,
                   });
                 }}
                 style={{
-                  paddingHorizontal: 10,
+                  paddingHorizontal: theme().spacing[3],
                   height: 26,
-                  borderRadius: theme().radius.full,
-                  borderWidth: 1,
-                  borderColor:
-                    store.quizMode() === "random"
-                      ? theme().channels.ja.accent
-                      : theme().surface.separator,
+                  borderRadius: 4,
                   backgroundColor:
                     store.quizMode() === "random"
-                      ? theme().channels.ja.accentSoft
-                      : theme().surface.bg,
+                      ? theme().surface.surface
+                      : "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
                 <Text
                   style={{
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: store.quizMode() === "random" ? 600 : 500,
                     color:
                       store.quizMode() === "random"
@@ -199,30 +238,25 @@ export function JaQuizView(props: JaQuizViewProps) {
                 onPress={() => {
                   store.setQuizMode("row", {
                     startRound: true,
-                    navigate: false,
-                    autoPlay: !isEmbedded,
+                    navigate: true,
+                    autoPlay: true,
                   });
                 }}
                 style={{
-                  paddingHorizontal: 10,
+                  paddingHorizontal: theme().spacing[3],
                   height: 26,
-                  borderRadius: theme().radius.full,
-                  borderWidth: 1,
-                  borderColor:
-                    store.quizMode() === "row"
-                      ? theme().channels.ja.accent
-                      : theme().surface.separator,
+                  borderRadius: 4,
                   backgroundColor:
                     store.quizMode() === "row"
-                      ? theme().channels.ja.accentSoft
-                      : theme().surface.bg,
+                      ? theme().surface.surface
+                      : "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
                 <Text
                   style={{
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: store.quizMode() === "row" ? 600 : 500,
                     color:
                       store.quizMode() === "row"
@@ -234,79 +268,79 @@ export function JaQuizView(props: JaQuizViewProps) {
                 </Text>
               </View>
             </View>
-          </If>
-        </View>
 
-        <If when={!store.allRowsCleared()}>
-          <Text
-            style={{
-              fontSize: 11,
-              lineHeight: 16,
-              color: theme().surface.textMuted,
-            }}
-          >
-            每行全对刷完 1 次进下一行，全 10 行通关解锁随机练习
-          </Text>
-        </If>
+            <Text
+              testID="ja-quiz-row-progress"
+              style={{
+                fontSize: 12,
+                color: theme().surface.textMuted,
+              }}
+            >
+              {session.mode === "random"
+                ? "每局 5 题跨至少 3 行 · 零剧透"
+                : `定向复习 ${JA_GROUP_LABELS[activeRow]}`}
+            </Text>
+          </View>
 
-        <If when={store.allRowsCleared() && store.quizMode() === "row"}>
-          <Scroll
-            testID="ja-row-selector"
-            horizontal={true}
-            scrollbar={false}
-            contentStyle={{
-              flexDirection: "row",
-              gap: 6,
-              paddingVertical: 2,
-            }}
-          >
-            {JA_KANA_GROUPS.map((group) => {
-              const selected = () => activeRow === group;
-              return (
-                <View
-                  testID={`ja-row-pick-${group}`}
-                  role="button"
-                  accessibilityLabel={`按行复习 ${JA_GROUP_LABELS[group]}`}
-                  accessibilityState={{ selected: selected() }}
-                  onPress={() => {
-                    store.selectRowForDrill(group, {
-                      startRound: true,
-                      navigate: false,
-                      autoPlay: !isEmbedded,
-                    });
-                  }}
-                  style={{
-                    paddingHorizontal: 10,
-                    height: 26,
-                    borderRadius: theme().radius.sm,
-                    borderWidth: 1,
-                    borderColor: selected()
-                      ? theme().channels.ja.accent
-                      : theme().surface.separator,
-                    backgroundColor: selected()
-                      ? theme().channels.ja.accentSoft
-                      : theme().surface.bg,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
+          <If when={store.quizMode() === "row"}>
+            <Scroll
+              testID="ja-row-selector"
+              horizontal={true}
+              scrollbar={false}
+              contentStyle={{
+                flexDirection: "row",
+                gap: theme().spacing[1],
+                paddingVertical: 2,
+              }}
+            >
+              {JA_KANA_GROUPS.map((group) => {
+                const selected = () => activeRow === group;
+                return (
+                  <View
+                    testID={`ja-row-pick-${group}`}
+                    role="button"
+                    accessibilityLabel={`按行复习 ${JA_GROUP_LABELS[group]}`}
+                    accessibilityState={{ selected: selected() }}
+                    onPress={() => {
+                      store.selectRowForDrill(group, {
+                        startRound: true,
+                        navigate: true,
+                        autoPlay: true,
+                      });
+                    }}
                     style={{
-                      fontSize: 11,
-                      fontWeight: selected() ? 600 : 500,
-                      color: selected()
+                      paddingHorizontal: theme().spacing[2],
+                      height: 26,
+                      borderRadius: theme().radius.sm,
+                      borderWidth: 1,
+                      borderColor: selected()
                         ? theme().channels.ja.accent
-                        : theme().surface.textSecondary,
+                        : theme().surface.separator,
+                      backgroundColor: selected()
+                        ? theme().channels.ja.accentSoft
+                        : theme().surface.surface,
+                      alignItems: "center",
+                      justifyContent: "center",
                     }}
                   >
-                    {JA_GROUP_LABELS[group]}
-                  </Text>
-                </View>
-              );
-            })}
-          </Scroll>
-        </If>
-      </View>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: selected() ? 600 : 500,
+                        color: selected()
+                          ? theme().channels.ja.accent
+                          : theme().surface.textSecondary,
+                      }}
+                    >
+                      {JA_GROUP_LABELS[group]}
+                    </Text>
+                  </View>
+                );
+              })}
+            </Scroll>
+          </If>
+        </View>
+      </If>
     );
   };
 
@@ -317,9 +351,16 @@ export function JaQuizView(props: JaQuizViewProps) {
     }
 
     const newlyLitSet = new Set(summary.newlyLitKana.map((k) => k.id));
+    const missedSet = new Set(summary.missedEntityIds);
+    const total = summary.targets.length;
+    const okCount = Math.max(0, total - summary.missedKanaCount);
     const rowLabel =
       summary.rowGroup !== null
         ? JA_GROUP_LABELS[summary.rowGroup]
+        : session.focusGroupLabel;
+    const colLabel =
+      summary.column !== null
+        ? JA_COLUMN_LABELS[summary.column]
         : session.focusGroupLabel;
     const nextRowLabel =
       summary.nextRowGroup !== null
@@ -330,52 +371,107 @@ export function JaQuizView(props: JaQuizViewProps) {
         ? `又点亮 ${summary.newlyLitKana.length} 个平假名。`
         : "";
 
+    const isPositiveBanner = summary.perfectRound;
     let badgeLabel: string;
     let heading: string;
     let subtext: string;
+    let primaryIcon: "play" | "replay";
     let primaryCtaLabel: string;
+    let showRetrySameRow = false;
 
     if (summary.mode === "random") {
-      badgeLabel = "随机练习完成";
-      heading = "完成本局 5 音随机练习";
-      subtext = `${newlyLitNote}平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。节奏刚刚好，现在收工也算完整一局。`;
-      primaryCtaLabel = "再来 5 音随机";
+      badgeLabel = summary.perfectRound ? "保持手感" : "继续巩固";
+      heading = summary.perfectRound
+        ? "随机练习 · 全部听准"
+        : `随机练习 · 本轮答对 ${okCount} / ${total}`;
+      subtext = `${newlyLitNote}平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。随时可回图鉴任选单行或单段专项复习。`;
+      primaryIcon = "play";
+      primaryCtaLabel = "再来一轮随机";
+    } else if (summary.mode === "col") {
+      badgeLabel = `整段 ${total} 音完成`;
+      heading = summary.perfectRound
+        ? `${colLabel} · 全部听准`
+        : `${colLabel} · 本轮答对 ${okCount} / ${total}`;
+      subtext = `${newlyLitNote}已完成「${colLabel}」全部 ${total} 个清音对比听辨，答对假名已累积点亮进度（图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}）。`;
+      primaryIcon = "replay";
+      primaryCtaLabel = `再练 ${colLabel}`;
     } else if (!summary.perfectRound) {
-      const missedCount = Math.max(1, summary.missedKanaCount);
-      badgeLabel = `${rowLabel} · ${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`;
+      const diff = Math.max(1, total - okCount);
+      badgeLabel = `差 ${diff} 音全对过关`;
       heading =
         summary.newlyLitKana.length > 0
-          ? `又点亮 ${summary.newlyLitKana.length} 个平假名`
-          : `${rowLabel} 听辨完成`;
-      subtext = `本局有 ${missedCount} 音待巩固，全对刷完一次即可进入下一行。平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。`;
-      primaryCtaLabel = `再刷 ${rowLabel}`;
+          ? `${rowLabel} · 又点亮 ${summary.newlyLitKana.length} 个平假名`
+          : `${rowLabel} · 本轮答对 ${okCount} / ${total}`;
+      subtext = `本行需全部答对才能解锁下一行，再练一轮把失误的假名听稳即可过关。平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。`;
+      primaryIcon = "replay";
+      primaryCtaLabel = `再练${rowLabel}`;
     } else if (summary.allRowsClearedAfter) {
-      badgeLabel = `${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 行全通关`;
+      badgeLabel = `${JA_TOTAL_ROW_COUNT}/${JA_TOTAL_ROW_COUNT} 全部过关 · 随机已解锁`;
       heading = summary.rowNewlyCleared
-        ? "全部 10 行清音已通关！已解锁随机练习"
-        : `${rowLabel} 全对通关`;
-      subtext = `${newlyLitNote}现在可以在「随机练习」与「按行复习」之间自由切换。`;
-      primaryCtaLabel = "开始随机 5 音";
+        ? `${rowLabel} 全对过关`
+        : `${rowLabel} 全对过关`;
+      subtext = `${newlyLitNote}全部 10 行清音已过关，已解锁「随机练习」模式！`;
+      primaryIcon = "play";
+      primaryCtaLabel = "开始随机练习";
     } else {
-      badgeLabel = `${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已通关`;
-      heading = `${rowLabel} 全对通关`;
-      subtext = `${newlyLitNote}平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。节奏刚刚好，现在收工也算完整一局。`;
+      badgeLabel =
+        nextRowLabel !== null
+          ? `已解锁 ${nextRowLabel}`
+          : `${store.clearedRowCount()}/${JA_TOTAL_ROW_COUNT} 行已过关`;
+      heading = `${rowLabel} 全对过关`;
+      subtext = `${newlyLitNote}本行 0 失误过关${nextRowLabel !== null ? `，已自动推进到 ${nextRowLabel}` : ""}。平假名图鉴已点亮 ${summary.litCountAfter} / ${JA_SEION_COUNT}。`;
+      primaryIcon = "play";
       primaryCtaLabel =
-        nextRowLabel !== null ? `进入 ${nextRowLabel}` : "再来一局";
+        nextRowLabel !== null ? `练习${nextRowLabel}` : "再来一轮";
+      showRetrySameRow = summary.rowGroup !== null && nextRowLabel !== null;
     }
+
+    const recapRows = chunkIntoRows(summary.targets, 5);
+    const hasNewWords = summary.newlyUnlockedWords.length > 0;
+    const previewWords = hasNewWords
+      ? summary.newlyUnlockedWords
+      : getRelatedWordsForTargets(summary.targets, 3);
 
     return (
       <View
         testID="ja-complete-view"
         style={{
-          gap: theme().spacing[3],
+          gap: theme().spacing[4],
         }}
       >
-        <If when={store.allRowsCleared()}>
+        {/* Top Kicker */}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: 600,
+              color: theme().surface.textSecondary,
+            }}
+          >
+            本轮结算
+          </Text>
+          <Text
+            testID="ja-complete-answered-count"
+            style={{
+              fontSize: 12,
+              color: theme().surface.textMuted,
+            }}
+          >
+            {`本局练习 ${summary.answeredCount} 题`}
+          </Text>
+        </View>
+
+        <If when={store.allRowsCleared() && summary.mode !== "col"}>
           {renderModeAndRowControls(session)}
         </If>
 
-        {/* Storage failure banner (R3): clearly surface unsaved progress */}
+        {/* Storage failure banner (R3) */}
         <If when={store.storageNotice() !== null}>
           <View
             testID="ja-quiz-storage-notice"
@@ -399,15 +495,20 @@ export function JaQuizView(props: JaQuizViewProps) {
           </View>
         </If>
 
-        {/* Positive Summary Hero (zero streaks, zero countdown, zero error-rate penalty) */}
+        {/* Complete Banner */}
         <View
           style={{
-            padding: theme().spacing[4],
+            paddingVertical: theme().spacing[4],
+            paddingHorizontal: theme().spacing[5],
             borderRadius: theme().radius.lg,
-            backgroundColor: theme().surface.surface,
+            backgroundColor: isPositiveBanner
+              ? theme().channels.ja.accentSoft
+              : theme().semantic.learningSoft,
             borderWidth: 1,
-            borderColor: theme().surface.separator,
-            gap: theme().spacing[3],
+            borderColor: isPositiveBanner
+              ? theme().channels.ja.accentBorder
+              : theme().semantic.learningBorder,
+            gap: theme().spacing[2],
           }}
         >
           <View
@@ -415,17 +516,27 @@ export function JaQuizView(props: JaQuizViewProps) {
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: theme().spacing[3],
             }}
           >
+            <Text
+              testID="ja-complete-heading"
+              style={{
+                fontSize: 18,
+                fontWeight: 700,
+                color: theme().surface.text,
+              }}
+            >
+              {heading}
+            </Text>
             <View
               style={{
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: theme().radius.sm,
-                backgroundColor:
-                  summary.mode === "row" && !summary.perfectRound
-                    ? theme().semantic.learningSoft
-                    : theme().channels.ja.accentSoft,
+                paddingHorizontal: theme().spacing[3],
+                paddingVertical: theme().spacing[1],
+                borderRadius: theme().radius.full,
+                backgroundColor: isPositiveBanner
+                  ? theme().channels.ja.accentFill
+                  : theme().semantic.learningBorder,
               }}
             >
               <Text
@@ -433,173 +544,157 @@ export function JaQuizView(props: JaQuizViewProps) {
                 style={{
                   fontSize: 12,
                   fontWeight: 600,
-                  color:
-                    summary.mode === "row" && !summary.perfectRound
-                      ? theme().semantic.learning
-                      : theme().channels.ja.accent,
+                  color: isPositiveBanner
+                    ? theme().channels.ja.accentOn
+                    : theme().semantic.learning,
                 }}
               >
                 {badgeLabel}
               </Text>
             </View>
-            <Text
-              testID="ja-complete-answered-count"
-              style={{
-                fontSize: 12,
-                color: theme().surface.textMuted,
-              }}
-            >
-              {`本局练习 ${summary.answeredCount} 题`}
-            </Text>
           </View>
 
-          <View style={{ gap: 6 }}>
-            <Text
-              testID="ja-complete-heading"
-              style={{
-                fontSize: 20,
-                fontWeight: 600,
-                color: theme().surface.text,
-              }}
-            >
-              {heading}
-            </Text>
-            <Text
-              testID="ja-complete-body"
-              style={{
-                fontSize: 13,
-                lineHeight: 20,
-                color: theme().surface.textSecondary,
-              }}
-            >
-              {subtext}
-            </Text>
-          </View>
-
-          {/* Practiced 5 Targets */}
-          <View
-            testID="ja-complete-targets"
+          <Text
+            testID="ja-complete-body"
             style={{
-              flexDirection: "row",
-              gap: 6,
+              fontSize: 13,
+              lineHeight: 20,
+              color: theme().surface.textSecondary,
             }}
           >
-            {summary.targets.map((entry) => {
-              const isNewlyLit = newlyLitSet.has(entry.id);
-              const status = store.getKanaState(entry.id).status;
-              const tag = isNewlyLit
-                ? "新点亮"
-                : status === "lit"
-                  ? "已点亮"
-                  : "听辨中";
-
-              return (
-                <View
-                  testID={`ja-complete-target-${entry.romaji}`}
-                  style={{
-                    flex: 1,
-                    alignItems: "center",
-                    paddingVertical: 8,
-                    paddingHorizontal: 4,
-                    borderRadius: theme().radius.md,
-                    borderWidth: 1,
-                    borderColor: isNewlyLit
-                      ? theme().channels.ja.accentBorder
-                      : theme().surface.separator,
-                    backgroundColor: isNewlyLit
-                      ? theme().channels.ja.accentSoft
-                      : theme().surface.bg,
-                    gap: 3,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 18,
-                      fontWeight: 500,
-                      color: isNewlyLit
-                        ? theme().channels.ja.accent
-                        : theme().surface.text,
-                    }}
-                  >
-                    {entry.kana}
-                  </Text>
-                  <Text
-                    style={{
-                      fontSize: 10,
-                      fontWeight: isNewlyLit ? 600 : 400,
-                      color: isNewlyLit
-                        ? theme().channels.ja.accent
-                        : status === "learning"
-                          ? theme().semantic.learning
-                          : theme().surface.textMuted,
-                    }}
-                  >
-                    {tag}
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
+            {subtext}
+          </Text>
         </View>
 
-        {/* Newly Unlocked Real Words Micro-Reward */}
+        {/* Practiced Targets Recap Grid (chunks of 5 so 8-10 column drills wrap cleanly) */}
+        <View
+          testID="ja-complete-targets"
+          style={{
+            gap: theme().spacing[2],
+          }}
+        >
+          {recapRows.map((rowItems) => (
+            <View
+              style={{
+                flexDirection: "row",
+                gap: theme().spacing[2],
+              }}
+            >
+              {rowItems.map((entry) => {
+                const isNewlyLit = newlyLitSet.has(entry.id);
+                const wasMissed = missedSet.has(entry.id);
+                const status = store.getKanaState(entry.id).status;
+                const tag = isNewlyLit
+                  ? "新点亮"
+                  : wasMissed
+                    ? "需巩固"
+                    : status === "lit"
+                      ? "已点亮"
+                      : "熟悉中";
+
+                return (
+                  <View
+                    testID={`ja-complete-target-${entry.romaji}`}
+                    style={{
+                      flex: 1,
+                      alignItems: "center",
+                      paddingVertical: theme().spacing[2],
+                      paddingHorizontal: theme().spacing[1],
+                      borderRadius: theme().radius.md,
+                      borderWidth: 1,
+                      borderStyle: wasMissed ? "dashed" : "solid",
+                      borderColor: wasMissed
+                        ? theme().semantic.learningBorder
+                        : theme().channels.ja.accentBorder,
+                      backgroundColor: wasMissed
+                        ? theme().semantic.learningSoft
+                        : theme().channels.ja.accentSoft,
+                      gap: theme().spacing[1],
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 20,
+                        fontWeight: 600,
+                        color: theme().surface.text,
+                      }}
+                    >
+                      {entry.kana}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: isNewlyLit ? 600 : 400,
+                        color: wasMissed
+                          ? theme().semantic.learning
+                          : isNewlyLit
+                            ? theme().channels.ja.accent
+                            : theme().surface.textMuted,
+                      }}
+                    >
+                      {`${entry.romaji} · ${tag}`}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+
+        {/* Real Words Micro-Reward (Newly Unlocked or Honest Related Preview) */}
         <View
           testID="ja-complete-unlocked-words"
-          style={{ gap: theme().spacing[2] }}
+          style={{
+            borderRadius: theme().radius.lg,
+            borderWidth: 1,
+            borderColor: theme().surface.separator,
+            backgroundColor: theme().surface.bg,
+            paddingVertical: theme().spacing[3],
+            paddingHorizontal: theme().spacing[4],
+            gap: theme().spacing[2],
+          }}
         >
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: theme().spacing[2],
             }}
           >
             <Text
               style={{
                 fontSize: 12,
                 fontWeight: 600,
-                color: theme().surface.textSecondary,
+                color: theme().surface.text,
               }}
             >
-              {summary.newlyUnlockedWords.length > 0
-                ? `本局新解锁 ${summary.newlyUnlockedWords.length} 个入门真词`
-                : "入门真词进度"}
+              {hasNewWords
+                ? `本局新解锁 ${summary.newlyUnlockedWords.length} 个入门真词 · 即点即听`
+                : "关联真词预览 · 即点即听"}
             </Text>
-            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-              {summary.newlyUnlockedWords.length > 0
-                ? "点词试听"
-                : `累计解锁 ${summary.totalUnlockedWords.length} 词`}
+            <Text
+              testID="ja-complete-words-subtitle"
+              style={{
+                fontSize: 12,
+                color: theme().surface.textMuted,
+              }}
+            >
+              {hasNewWords
+                ? "已同步到左侧完整真词列表"
+                : "点亮对应假名后自动收入左侧真词列表"}
             </Text>
           </View>
 
-          <If
-            when={summary.newlyUnlockedWords.length > 0}
-            else={
-              <View
-                style={{
-                  padding: theme().spacing[3],
-                  borderRadius: theme().radius.md,
-                  backgroundColor: theme().surface.surface,
-                  borderWidth: 1,
-                  borderColor: theme().surface.separator,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 12,
-                    lineHeight: 18,
-                    color: theme().surface.textSecondary,
-                  }}
-                >
-                  {summary.totalUnlockedWords.length > 0
-                    ? `已累计解锁 ${summary.totalUnlockedWords.length} 个入门真词，回到图鉴即可随时点词试听。`
-                    : "继续轻刷点亮前几个平假名，很快就能拼出第一批「あい」「あお」「いえ」真词。"}
-                </Text>
-              </View>
-            }
-          >
-            <View style={{ gap: theme().spacing[2] }}>
-              {summary.newlyUnlockedWords.map((word) => {
+          <If when={previewWords.length > 0}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: theme().spacing[2],
+              }}
+            >
+              {previewWords.map((word) => {
                 const active = () => store.selectedWordId() === word.id;
                 return (
                   <View
@@ -610,12 +705,11 @@ export function JaQuizView(props: JaQuizViewProps) {
                       void store.playWord(word.id);
                     }}
                     style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
+                      flex: 1,
+                      minWidth: 140,
+                      paddingVertical: theme().spacing[2],
                       paddingHorizontal: theme().spacing[3],
-                      paddingVertical: 12,
-                      borderRadius: theme().radius.lg,
+                      borderRadius: theme().radius.md,
                       borderWidth: 1,
                       borderColor: active()
                         ? theme().channels.ja.accentBorder
@@ -623,71 +717,45 @@ export function JaQuizView(props: JaQuizViewProps) {
                       backgroundColor: active()
                         ? theme().channels.ja.accentSoft
                         : theme().surface.surface,
+                      gap: theme().spacing[1],
                     }}
                   >
-                    <View style={{ gap: 2 }}>
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "baseline",
-                          gap: 8,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 19,
-                            fontWeight: 600,
-                            color: active()
-                              ? theme().channels.ja.accent
-                              : theme().surface.text,
-                          }}
-                        >
-                          {word.kana}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            color: theme().surface.textMuted,
-                          }}
-                        >
-                          {word.romaji}
-                        </Text>
-                      </View>
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: theme().surface.textSecondary,
-                        }}
-                      >
-                        {word.meaningZh}
-                      </Text>
-                    </View>
                     <View
                       style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: theme().radius.sm,
-                        backgroundColor: active()
-                          ? theme().channels.ja.accentFill
-                          : theme().surface.bg,
-                        borderWidth: 1,
-                        borderColor: active()
-                          ? theme().channels.ja.accentFill
-                          : theme().surface.separator,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: theme().spacing[1],
                       }}
                     >
+                      <VectorIcon
+                        name="play"
+                        size={10}
+                        color={
+                          active()
+                            ? theme().channels.ja.accent
+                            : theme().surface.textSecondary
+                        }
+                      />
                       <Text
                         style={{
-                          fontSize: 11,
-                          fontWeight: 500,
+                          fontSize: 16,
+                          fontWeight: 600,
                           color: active()
-                            ? theme().channels.ja.accentOn
-                            : theme().surface.textSecondary,
+                            ? theme().channels.ja.accent
+                            : theme().surface.text,
                         }}
                       >
-                        试听
+                        {word.kana}
                       </Text>
                     </View>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme().surface.textMuted,
+                      }}
+                    >
+                      {`${word.meaningZh} · ${word.romaji}`}
+                    </Text>
                   </View>
                 );
               })}
@@ -695,47 +763,111 @@ export function JaQuizView(props: JaQuizViewProps) {
           </If>
         </View>
 
-        {/* Bottom Actions */}
-        <View style={{ gap: theme().spacing[2] }}>
+        {/* Bottom Actions (No Parentheses, No Dot Separators) */}
+        <View
+          style={{
+            flexDirection: isDesktop ? "row" : "column",
+            alignItems: isDesktop ? "center" : "stretch",
+            justifyContent: "space-between",
+            gap: theme().spacing[2],
+          }}
+        >
           <View
-            testID="ja-complete-again-btn"
-            role="button"
-            accessibilityLabel={primaryCtaLabel}
-            onPress={() => {
-              store.startNextRecommendedRound({
-                navigate: !isEmbedded,
-                autoPlay: true,
-              });
-            }}
             style={{
-              height: 44,
-              borderRadius: theme().radius.md,
-              backgroundColor: theme().channels.ja.accentFill,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 8,
+              flexDirection: isDesktop ? "row" : "column",
+              alignItems: isDesktop ? "center" : "stretch",
+              gap: theme().spacing[2],
             }}
           >
-            <Text
+            <View
+              testID="ja-complete-again-btn"
+              role="button"
+              accessibilityLabel={primaryCtaLabel}
+              onPress={() => {
+                store.startNextRecommendedRound({
+                  navigate: true,
+                  autoPlay: true,
+                });
+              }}
               style={{
-                fontSize: 14,
-                fontWeight: 600,
-                color: theme().channels.ja.accentOn,
+                height: 40,
+                paddingHorizontal: theme().spacing[4],
+                borderRadius: theme().radius.md,
+                backgroundColor: theme().channels.ja.accentFill,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: theme().spacing[2],
+              }}
+              hoverStyle={{
+                backgroundColor: theme().channels.ja.accentHover,
               }}
             >
-              {primaryCtaLabel}
-            </Text>
-            <If when={isEmbedded}>
+              <VectorIcon
+                name={primaryIcon}
+                size={12}
+                color={theme().channels.ja.accentOn}
+              />
               <Text
                 style={{
-                  fontSize: 11,
+                  fontSize: 13,
                   fontWeight: 600,
                   color: theme().channels.ja.accentOn,
                 }}
               >
-                Enter
+                {primaryCtaLabel}
               </Text>
+              <If when={isDesktop}>
+                {renderKbdCap("Enter", theme().channels.ja.accentOn)}
+              </If>
+            </View>
+
+            <If when={showRetrySameRow && summary.rowGroup !== null}>
+              <View
+                testID="ja-complete-retry-same-btn"
+                role="button"
+                accessibilityLabel="再练一次"
+                onPress={() => {
+                  if (summary.rowGroup !== null) {
+                    store.startQuizRound({
+                      mode: "row",
+                      rowGroup: summary.rowGroup,
+                      navigate: true,
+                      autoPlay: true,
+                    });
+                  }
+                }}
+                style={{
+                  height: 40,
+                  paddingHorizontal: theme().spacing[3],
+                  borderRadius: theme().radius.md,
+                  backgroundColor: theme().surface.bg,
+                  borderWidth: 1,
+                  borderColor: theme().surface.separator,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: theme().spacing[2],
+                }}
+                hoverStyle={{
+                  backgroundColor: theme().surface.fill,
+                }}
+              >
+                <VectorIcon
+                  name="replay"
+                  size={12}
+                  color={theme().surface.textSecondary}
+                />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 500,
+                    color: theme().surface.textSecondary,
+                  }}
+                >
+                  再练一次
+                </Text>
+              </View>
             </If>
           </View>
 
@@ -743,28 +875,31 @@ export function JaQuizView(props: JaQuizViewProps) {
             testID="ja-complete-home-btn"
             role="button"
             accessibilityLabel="返回图鉴"
-            onPress={() => {
-              if (props.onReturnToChart) {
-                props.onReturnToChart();
-              } else if (isEmbedded) {
-                store.startQuizRound({ navigate: false, autoPlay: false });
-              } else {
-                store.returnToChart();
-              }
-            }}
+            onPress={handleReturnToChart}
             style={{
               height: 40,
+              paddingHorizontal: theme().spacing[3],
               borderRadius: theme().radius.md,
-              backgroundColor: theme().surface.surface,
+              backgroundColor: theme().surface.bg,
               borderWidth: 1,
               borderColor: theme().surface.separator,
+              flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
+              gap: theme().spacing[2],
+            }}
+            hoverStyle={{
+              backgroundColor: theme().surface.fill,
             }}
           >
+            <VectorIcon
+              name="grid"
+              size={13}
+              color={theme().surface.textSecondary}
+            />
             <Text
               style={{
-                fontSize: 13,
+                fontSize: 12,
                 fontWeight: 500,
                 color: theme().surface.textSecondary,
               }}
@@ -786,6 +921,13 @@ export function JaQuizView(props: JaQuizViewProps) {
     const relatedWords = getRelatedWordsForKana(question.target.kana, 2);
     const targetStatus = store.getKanaState(question.target.id).status;
 
+    const quizKicker =
+      session.mode === "random"
+        ? "全表随机练习"
+        : session.mode === "col"
+          ? `按段专项 · ${session.focusGroupLabel}`
+          : `按行练习 · ${session.focusGroupLabel}`;
+
     const renderOptionCard = (idx: number) => {
       const option = question.options[idx];
       if (!option) {
@@ -803,7 +945,7 @@ export function JaQuizView(props: JaQuizViewProps) {
           }}
           style={{
             flex: 1,
-            height: isEmbedded ? 102 : 96,
+            height: isDesktop ? 96 : 92,
             borderRadius: theme().radius.lg,
             borderWidth: st.borderWidth,
             borderColor: st.border,
@@ -811,22 +953,22 @@ export function JaQuizView(props: JaQuizViewProps) {
             opacity: st.opacity,
             alignItems: "center",
             justifyContent: "center",
-            gap: 4,
+            gap: theme().spacing[1],
             position: "relative",
           }}
         >
           {/* Desktop 1-4 Shortcut Badge */}
-          <If when={isEmbedded}>
+          <If when={isDesktop}>
             <View
               testID={`ja-quiz-kbd-${idx}`}
               style={{
                 position: "absolute",
                 top: 8,
                 left: 8,
-                minWidth: 20,
-                height: 20,
+                minWidth: 22,
+                height: 22,
                 paddingHorizontal: 5,
-                borderRadius: theme().radius.xs,
+                borderRadius: 4,
                 backgroundColor: theme().surface.fill,
                 borderWidth: 1,
                 borderColor: theme().surface.separator,
@@ -836,7 +978,7 @@ export function JaQuizView(props: JaQuizViewProps) {
             >
               <Text
                 style={{
-                  fontSize: 10,
+                  fontSize: 12,
                   fontWeight: 600,
                   color: theme().surface.textSecondary,
                 }}
@@ -853,8 +995,8 @@ export function JaQuizView(props: JaQuizViewProps) {
                 position: "absolute",
                 top: 8,
                 right: 8,
-                paddingHorizontal: 6,
-                height: 20,
+                paddingHorizontal: theme().spacing[2],
+                height: 22,
                 borderRadius: theme().radius.full,
                 backgroundColor: st.badgeBg,
                 alignItems: "center",
@@ -863,7 +1005,7 @@ export function JaQuizView(props: JaQuizViewProps) {
             >
               <Text
                 style={{
-                  fontSize: 10,
+                  fontSize: 12,
                   fontWeight: 600,
                   color: st.badgeColor,
                 }}
@@ -875,9 +1017,9 @@ export function JaQuizView(props: JaQuizViewProps) {
 
           <Text
             style={{
-              fontSize: 34,
+              fontSize: isDesktop ? 28 : 32,
               fontWeight: 500,
-              lineHeight: 38,
+              lineHeight: isDesktop ? 34 : 38,
               color: st.glyphColor,
             }}
           >
@@ -904,10 +1046,13 @@ export function JaQuizView(props: JaQuizViewProps) {
       <View
         testID="ja-quiz-view"
         style={{
-          gap: theme().spacing[3],
+          gap: theme().spacing[4],
         }}
       >
-        {/* Quiz Sub-Header */}
+        {/* Unlocked Mode / Row Switcher (when all 10 rows cleared and not in col drill) */}
+        {renderModeAndRowControls(session)}
+
+        {/* Quiz Header Row */}
         <View
           style={{
             flexDirection: "row",
@@ -921,31 +1066,33 @@ export function JaQuizView(props: JaQuizViewProps) {
               flexDirection: "row",
               alignItems: "center",
               gap: theme().spacing[2],
+              flexWrap: "wrap",
             }}
           >
-            <If when={!isEmbedded}>
+            <If when={!isDesktop}>
               <View
                 testID="ja-quiz-back-btn"
                 role="button"
-                accessibilityLabel="返回平假名图鉴"
-                onPress={() => {
-                  if (props.onReturnToChart) {
-                    props.onReturnToChart();
-                  } else {
-                    store.returnToChart();
-                  }
-                }}
+                accessibilityLabel="返回图鉴"
+                onPress={handleReturnToChart}
                 style={{
                   height: 32,
-                  paddingHorizontal: 10,
+                  paddingHorizontal: theme().spacing[3],
                   borderRadius: theme().radius.sm,
                   backgroundColor: theme().surface.surface,
                   borderWidth: 1,
                   borderColor: theme().surface.separator,
+                  flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
+                  gap: theme().spacing[1],
                 }}
               >
+                <VectorIcon
+                  name="grid"
+                  size={12}
+                  color={theme().surface.textSecondary}
+                />
                 <Text
                   style={{
                     fontSize: 12,
@@ -958,107 +1105,126 @@ export function JaQuizView(props: JaQuizViewProps) {
               </View>
             </If>
 
-            <View style={{ gap: 2 }}>
-              <If when={isEmbedded}>
-                <Text
-                  style={{
-                    fontSize: 15,
-                    fontWeight: 600,
-                    color: theme().surface.text,
-                  }}
-                >
-                  1 分钟 5 音快刷
-                </Text>
-              </If>
+            <Text
+              testID="ja-quiz-kicker"
+              style={{
+                fontSize: 13,
+                fontWeight: 600,
+                color: theme().surface.text,
+              }}
+            >
+              {quizKicker}
+            </Text>
+
+            <If when={isDesktop}>
               <View
+                testID="ja-spoiler-free-chip"
                 style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
+                  paddingHorizontal: theme().spacing[3],
+                  paddingVertical: theme().spacing[1],
+                  borderRadius: theme().radius.full,
+                  backgroundColor: theme().channels.ja.accentSoft,
+                  borderWidth: 1,
+                  borderColor: theme().channels.ja.accentBorder,
                 }}
               >
                 <Text
-                  testID="ja-quiz-progress"
                   style={{
                     fontSize: 12,
-                    fontWeight: 500,
-                    color: theme().surface.textMuted,
+                    color: theme().channels.ja.accent,
                   }}
                 >
-                  {`第 ${session.currentIndex + 1} / ${session.questions.length} 题`}
+                  图鉴已收起 · 零剧透
                 </Text>
-                <If when={question.isRetry}>
-                  <View
-                    testID="ja-quiz-retry-badge"
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: theme().radius.sm,
-                      backgroundColor: theme().semantic.learningSoft,
-                      borderWidth: 1,
-                      borderColor: theme().semantic.learningBorder,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 600,
-                        color: theme().semantic.learning,
-                      }}
-                    >
-                      轻复现
-                    </Text>
-                  </View>
-                </If>
               </View>
-            </View>
+            </If>
+
+            <If when={question.isRetry}>
+              <View
+                testID="ja-quiz-retry-badge"
+                style={{
+                  paddingHorizontal: theme().spacing[2],
+                  paddingVertical: 2,
+                  borderRadius: theme().radius.full,
+                  backgroundColor: theme().semantic.learningSoft,
+                  borderWidth: 1,
+                  borderColor: theme().semantic.learningBorder,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: theme().semantic.learning,
+                  }}
+                >
+                  轻复现
+                </Text>
+              </View>
+            </If>
           </View>
 
-          {/* Silent / Hint Toggle */}
           <View
-            testID="ja-quiz-hint-toggle"
-            role="button"
-            accessibilityLabel="切换静音看提示模式"
-            accessibilityState={{ checked: store.hintMode() }}
-            onPress={() => store.toggleHintMode()}
             style={{
-              height: 32,
-              paddingHorizontal: 10,
-              borderRadius: theme().radius.sm,
-              borderWidth: 1,
-              borderColor: store.hintMode()
-                ? theme().channels.ja.accentBorder
-                : theme().surface.separator,
-              backgroundColor: store.hintMode()
-                ? theme().channels.ja.accentSoft
-                : theme().surface.surface,
+              flexDirection: "row",
               alignItems: "center",
-              justifyContent: "center",
+              gap: theme().spacing[2],
             }}
           >
             <Text
+              testID="ja-quiz-progress"
               style={{
                 fontSize: 12,
                 fontWeight: 500,
-                color: store.hintMode()
-                  ? theme().channels.ja.accent
-                  : theme().surface.textSecondary,
+                color: theme().surface.textMuted,
               }}
             >
-              {store.hintMode() ? "静音看提示：开" : "静音 / 看提示"}
+              {`第 ${session.currentIndex + 1} / ${session.questions.length} 题`}
             </Text>
+
+            {/* Silent / Hint Toggle */}
+            <View
+              testID="ja-quiz-hint-toggle"
+              role="button"
+              accessibilityLabel="切换静音看提示模式"
+              accessibilityState={{ checked: store.hintMode() }}
+              onPress={() => store.toggleHintMode()}
+              style={{
+                height: 30,
+                paddingHorizontal: theme().spacing[2],
+                borderRadius: theme().radius.sm,
+                borderWidth: 1,
+                borderColor: store.hintMode()
+                  ? theme().channels.ja.accentBorder
+                  : theme().surface.separator,
+                backgroundColor: store.hintMode()
+                  ? theme().channels.ja.accentSoft
+                  : theme().surface.bg,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: 500,
+                  color: store.hintMode()
+                    ? theme().channels.ja.accent
+                    : theme().surface.textSecondary,
+                }}
+              >
+                {store.hintMode() ? "静音看提示：开" : "静音 / 看提示"}
+              </Text>
+            </View>
           </View>
         </View>
-
-        {/* Row Progress & Unlocked Mode Switcher */}
-        {renderModeAndRowControls(session)}
 
         {/* Step Progress Dots */}
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
+            gap: theme().spacing[1],
           }}
         >
           {session.questions.map((q, idx) => {
@@ -1090,9 +1256,10 @@ export function JaQuizView(props: JaQuizViewProps) {
         <View
           testID="ja-quiz-stage"
           style={{
-            padding: theme().spacing[4],
+            paddingVertical: theme().spacing[6],
+            paddingHorizontal: theme().spacing[5],
             borderRadius: theme().radius.lg,
-            backgroundColor: theme().surface.surface,
+            backgroundColor: theme().surface.bg,
             borderWidth: 1,
             borderColor: theme().surface.separator,
             alignItems: "center",
@@ -1113,30 +1280,31 @@ export function JaQuizView(props: JaQuizViewProps) {
               gap: theme().spacing[2],
               paddingHorizontal: theme().spacing[5],
               height: 48,
-              borderRadius: theme().radius.lg,
+              borderRadius: theme().radius.full,
               borderWidth: 1.5,
               borderColor: theme().channels.ja.accentBorder,
               backgroundColor: theme().channels.ja.accentSoft,
             }}
+            hoverStyle={{
+              backgroundColor: theme().channels.ja.accentFill,
+            }}
           >
+            <VectorIcon
+              name={store.hintMode() ? "sound" : "play"}
+              size={14}
+              color={theme().channels.ja.accent}
+            />
             <Text
               style={{
-                fontSize: 15,
+                fontSize: 14,
                 fontWeight: 600,
                 color: theme().channels.ja.accent,
               }}
             >
               {store.hintMode() ? "静音中 · 看下方提示" : "重播当前读音"}
             </Text>
-            <If when={isEmbedded}>
-              <Text
-                style={{
-                  fontSize: 11,
-                  color: theme().channels.ja.accent,
-                }}
-              >
-                Space
-              </Text>
+            <If when={isDesktop}>
+              {renderKbdCap("Space", theme().channels.ja.accent)}
             </If>
           </View>
 
@@ -1148,7 +1316,13 @@ export function JaQuizView(props: JaQuizViewProps) {
               color: theme().surface.textMuted,
             }}
           >
-            {describeQuizAudioNote(store.playbackState(), store.hintMode())}
+            {answer !== null
+              ? `正确读音：${question.target.kana} ${question.target.romaji} · 片假名 ${question.target.katakanaRef}`
+              : describeQuizAudioNote(
+                  store.playbackState(),
+                  store.hintMode(),
+                  session,
+                )}
           </Text>
 
           {/* Silent / Hint Cue Box */}
@@ -1159,10 +1333,10 @@ export function JaQuizView(props: JaQuizViewProps) {
                 width: "100%",
                 padding: theme().spacing[3],
                 borderRadius: theme().radius.md,
-                backgroundColor: theme().surface.bg,
+                backgroundColor: theme().surface.surface,
                 borderWidth: 1,
                 borderColor: theme().channels.ja.accentBorder,
-                gap: 4,
+                gap: theme().spacing[1],
               }}
             >
               <Text
@@ -1192,13 +1366,13 @@ export function JaQuizView(props: JaQuizViewProps) {
         <View
           testID="ja-quiz-options"
           accessibilityLabel="平假名四选一"
-          style={{ gap: theme().spacing[2] }}
+          style={{ gap: theme().spacing[3] }}
         >
-          <View style={{ flexDirection: "row", gap: theme().spacing[2] }}>
+          <View style={{ flexDirection: "row", gap: theme().spacing[3] }}>
             {renderOptionCard(0)}
             {renderOptionCard(1)}
           </View>
-          <View style={{ flexDirection: "row", gap: theme().spacing[2] }}>
+          <View style={{ flexDirection: "row", gap: theme().spacing[3] }}>
             {renderOptionCard(2)}
             {renderOptionCard(3)}
           </View>
@@ -1233,16 +1407,17 @@ export function JaQuizView(props: JaQuizViewProps) {
           <View
             testID="ja-quiz-feedback"
             style={{
-              padding: theme().spacing[3],
+              paddingVertical: theme().spacing[3],
+              paddingHorizontal: theme().spacing[4],
               borderRadius: theme().radius.lg,
               backgroundColor: answer?.correct
-                ? theme().surface.surface
+                ? theme().surface.bg
                 : theme().semantic.learningSoft,
               borderWidth: 1,
               borderColor: answer?.correct
                 ? theme().channels.ja.accentBorder
                 : theme().semantic.learningBorder,
-              gap: 6,
+              gap: theme().spacing[2],
             }}
           >
             <View
@@ -1256,7 +1431,7 @@ export function JaQuizView(props: JaQuizViewProps) {
                 style={{
                   flexDirection: "row",
                   alignItems: "baseline",
-                  gap: 8,
+                  gap: theme().spacing[2],
                 }}
               >
                 <Text
@@ -1283,9 +1458,9 @@ export function JaQuizView(props: JaQuizViewProps) {
 
               <View
                 style={{
-                  paddingHorizontal: 8,
+                  paddingHorizontal: theme().spacing[2],
                   paddingVertical: 2,
-                  borderRadius: theme().radius.sm,
+                  borderRadius: theme().radius.full,
                   backgroundColor: answer?.correct
                     ? theme().channels.ja.accentSoft
                     : theme().surface.surface,
@@ -1294,7 +1469,7 @@ export function JaQuizView(props: JaQuizViewProps) {
                 <Text
                   testID="ja-quiz-feedback-pill"
                   style={{
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: 600,
                     color: answer?.correct
                       ? theme().channels.ja.accent
@@ -1328,7 +1503,7 @@ export function JaQuizView(props: JaQuizViewProps) {
             <If when={relatedWords.length > 0}>
               <Text
                 style={{
-                  fontSize: 11,
+                  fontSize: 12,
                   color: theme().surface.textMuted,
                 }}
               >
@@ -1343,7 +1518,7 @@ export function JaQuizView(props: JaQuizViewProps) {
           <View
             testID="ja-quiz-next-btn"
             role="button"
-            accessibilityLabel={isLastQuestion ? "完成本局查看成果" : "下一题"}
+            accessibilityLabel={isLastQuestion ? "查看结算" : "下一题"}
             onPress={() => {
               void store.advanceQuiz({ autoPlay: true });
             }}
@@ -1354,7 +1529,10 @@ export function JaQuizView(props: JaQuizViewProps) {
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
-              gap: 8,
+              gap: theme().spacing[2],
+            }}
+            hoverStyle={{
+              backgroundColor: theme().channels.ja.accentHover,
             }}
           >
             <Text
@@ -1364,47 +1542,144 @@ export function JaQuizView(props: JaQuizViewProps) {
                 color: theme().channels.ja.accentOn,
               }}
             >
-              {isLastQuestion
-                ? "完成本局 · 查看成果"
-                : `下一题（${session.currentIndex + 2} / ${session.questions.length}）`}
+              {isLastQuestion ? "查看结算" : "下一题"}
             </Text>
-            <If when={isEmbedded}>
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: theme().channels.ja.accentOn,
-                }}
-              >
-                Enter
-              </Text>
+            <If when={isDesktop}>
+              {renderKbdCap("Enter", theme().channels.ja.accentOn)}
             </If>
           </View>
         </If>
 
         {/* Desktop Shortcut Footer */}
-        <If when={isEmbedded}>
+        <If when={isDesktop}>
           <View
             testID="ja-desktop-shortcut-bar"
             style={{
-              paddingTop: theme().spacing[2],
+              paddingTop: theme().spacing[3],
               borderTopWidth: 1,
               borderTopColor: theme().surface.separator,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: theme().spacing[3],
             }}
           >
-            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-              Space 重播 · 1–4 选择 · Enter 下一题
+            <Text style={{ fontSize: 12, color: theme().surface.textMuted }}>
+              Space 重播 · 1–4 选答 · Enter 下一题
             </Text>
-            <Text style={{ fontSize: 11, color: theme().surface.textMuted }}>
-              静音也可练
-            </Text>
+            <View
+              testID="ja-quiz-back-btn"
+              role="button"
+              accessibilityLabel="返回图鉴"
+              onPress={handleReturnToChart}
+              style={{
+                height: 32,
+                paddingHorizontal: theme().spacing[3],
+                borderRadius: theme().radius.md,
+                backgroundColor: theme().surface.bg,
+                borderWidth: 1,
+                borderColor: theme().surface.separator,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: theme().spacing[2],
+              }}
+              hoverStyle={{
+                backgroundColor: theme().surface.fill,
+              }}
+            >
+              <VectorIcon
+                name="grid"
+                size={13}
+                color={theme().surface.textSecondary}
+              />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: 500,
+                  color: theme().surface.textSecondary,
+                }}
+              >
+                返回图鉴
+              </Text>
+            </View>
           </View>
         </If>
       </View>
     );
+  };
+
+  const renderStageBody = () => {
+    const session = store.quizSession();
+    if (!session) {
+      return (
+        <View
+          testID="ja-quiz-empty"
+          style={{
+            padding: theme().spacing[5],
+            borderRadius: theme().radius.lg,
+            backgroundColor: theme().surface.bg,
+            borderWidth: 1,
+            borderColor: theme().surface.separator,
+            gap: theme().spacing[3],
+            alignItems: "center",
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 14,
+              fontWeight: 600,
+              color: theme().surface.text,
+            }}
+          >
+            闭卷听音练习
+          </Text>
+          <View
+            testID="ja-quiz-empty-start-btn"
+            role="button"
+            onPress={() =>
+              store.startPrimaryDrill({ navigate: true, autoPlay: true })
+            }
+            style={{
+              height: 40,
+              paddingHorizontal: theme().spacing[4],
+              borderRadius: theme().radius.md,
+              backgroundColor: theme().channels.ja.accentFill,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: theme().spacing[2],
+            }}
+          >
+            <VectorIcon
+              name="play"
+              size={11}
+              color={theme().channels.ja.accentOn}
+            />
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: 600,
+                color: theme().channels.ja.accentOn,
+              }}
+            >
+              开始练习
+            </Text>
+          </View>
+        </View>
+      );
+    }
+
+    if (session.phase === "complete") {
+      return renderCompleteView(session);
+    }
+
+    const currentQuestion = session.questions[session.currentIndex];
+    if (!currentQuestion) {
+      return <View />;
+    }
+
+    return renderQuestionView(session, currentQuestion);
   };
 
   return (
@@ -1412,75 +1687,28 @@ export function JaQuizView(props: JaQuizViewProps) {
       testID="ja-quiz-scroll"
       style={{ flex: 1 }}
       contentStyle={{
-        padding: isEmbedded ? 0 : theme().spacing[3],
+        padding: isDesktop ? 0 : theme().spacing[3],
         gap: theme().spacing[3],
       }}
     >
-      {() => {
-        const session = store.quizSession();
-        if (!session) {
-          return (
-            <View
-              testID="ja-quiz-empty"
-              style={{
-                padding: theme().spacing[4],
-                borderRadius: theme().radius.lg,
-                backgroundColor: theme().surface.surface,
-                borderWidth: 1,
-                borderColor: theme().surface.separator,
-                gap: theme().spacing[3],
-                alignItems: "center",
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 14,
-                  fontWeight: 600,
-                  color: theme().surface.text,
-                }}
-              >
-                1 分钟 5 音听辨快刷
-              </Text>
-              <View
-                testID="ja-quiz-empty-start-btn"
-                role="button"
-                onPress={() =>
-                  store.startQuizRound({ navigate: !isEmbedded, autoPlay: true })
-                }
-                style={{
-                  height: 40,
-                  paddingHorizontal: theme().spacing[4],
-                  borderRadius: theme().radius.md,
-                  backgroundColor: theme().channels.ja.accentFill,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: 600,
-                    color: theme().channels.ja.accentOn,
-                  }}
-                >
-                  开始 5 音快刷
-                </Text>
-              </View>
-            </View>
-          );
-        }
-
-        if (session.phase === "complete") {
-          return renderCompleteView(session);
-        }
-
-        const currentQuestion = session.questions[session.currentIndex];
-        if (!currentQuestion) {
-          return <View />;
-        }
-
-        return renderQuestionView(session, currentQuestion);
-      }}
+      {() =>
+        isDesktop ? (
+          <View
+            testID="ja-desktop-quiz-card"
+            style={{
+              backgroundColor: theme().surface.surface,
+              borderWidth: 1,
+              borderColor: theme().channels.ja.accentBorder,
+              borderRadius: theme().radius.xl,
+              padding: theme().spacing[6],
+            }}
+          >
+            {renderStageBody()}
+          </View>
+        ) : (
+          renderStageBody()
+        )
+      }
     </Scroll>
   );
 }

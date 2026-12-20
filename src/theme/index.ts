@@ -15,3 +15,8 @@ export {
   type SemanticTokens,
   type SurfaceTokens,
 } from "./tokens.ts";
+export {
+  VectorIcon,
+  type VectorIconName,
+  type VectorIconProps,
+} from "./VectorIcon.tsx";

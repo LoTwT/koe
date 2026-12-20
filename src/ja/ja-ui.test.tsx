@@ -23,8 +23,11 @@ import {
   type JaKanaGroup,
 } from "./kana-manifest.ts";
 import {
+  JA_KANA_COLUMNS,
   advanceQuizSession,
+  buildJaColumnQuizRound,
   createQuizRound,
+  getJaColumnKana,
   selectRandomQuizTargets,
   submitQuizAnswer,
 } from "./ja-quiz.ts";
@@ -217,10 +220,10 @@ test("Mobile JA-1: renders strict 5x10 grid with 4 empty slots, plays VoicePlaye
   expect(firstClose).toBeGreaterThan(firstOpen);
   expect(secondOpen).toBeGreaterThan(firstClose);
 
-  // Selected kana panel shows romaji & mnemonic hint for 'い' and projects status '听辨中'
+  // Selected kana panel shows romaji & mnemonic hint for 'い' and projects status '熟悉中'
   const allText = app.texts().join(" ");
   expect(allText).toContain("短促清脆发“衣”");
-  expect(allText).toContain("听辨中");
+  expect(allText).toContain("熟悉中");
 
   // Strict zero anxiety / zero EN leakage check
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
@@ -272,7 +275,7 @@ test("R5 regression: missing audio asset stops prior playing clip and resizing d
   await mobile.waitUntil(() => readPersistedOutbox(mobile.storage()).length === 1);
   expect(mobile.audio()).toEqual([]);
   expect(mobile.texts().join(" ")).toContain("离线音轨待装入");
-  expect(mobile.texts().join(" ")).toContain("听辨中");
+  expect(mobile.texts().join(" ")).toContain("熟悉中");
 
   // Play 'あ' -> open emitted, status shows playing
   await mobile.press("id:ja-kana-cell-a");
@@ -296,14 +299,14 @@ test("R5 regression: missing audio asset stops prior playing clip and resizing d
   expect(mobile.texts().join(" ")).not.toContain("清音播音中");
   expect(mobile.texts().join(" ")).toContain("离线音轨待装入");
 
-  // 2. Desktop: Space plays quiz prompt ('あ'), then shrink to 899px -> stops audio and chart does NOT show '清音播音中'
+  // 2. Desktop: Space replays selected kana ('あ') on chart, then shrink to 899px -> stops audio and chart does NOT show '清音播音中'
   const desktop = await open("./__fixtures__/JaUiHarness.tsx", {
     width: 1180,
     height: 800,
     colorScheme: "light",
   });
 
-  await desktop.waitUntil(() => desktop.shows("id:ja-desktop-studio"));
+  await desktop.waitUntil(() => desktop.shows("id:ja-desktop-stage"));
   await desktop.keyboard.press("space");
   await desktop.waitUntil(() =>
     desktop.audio().some((c) => c.command === "open"),
@@ -441,8 +444,8 @@ test("Mobile JA-2 & JA-3 + R7: 5-sound quiz full loop with Q5 Amber wrong feedba
   const completeText = app.texts().join(" ");
   expect(completeText).toContain("本局练习 6 题");
   expect(completeText).toContain(`又点亮 ${expectedNewlyLit} 个平假名`);
-  expect(completeText).toContain("本局有 1 音待巩固，全对刷完一次即可进入下一行");
-  expect(completeText).toContain("再刷 あ行");
+  expect(completeText).toContain("本行需全部答对才能解锁下一行");
+  expect(completeText).toContain("再练あ行");
   expect(app.shows("id:ja-complete-again-btn")).toBe(true);
   expect(app.shows("id:ja-complete-home-btn")).toBe(true);
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
@@ -504,7 +507,7 @@ test("JA-3 positive completion unlocks new beginner word 'あい' and plays it o
   expect(app.texts()).toContain("第 1 / 5 题");
 });
 
-test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-4/Enter shortcuts, drawer-open blocking (unfocused & editing), close restore, and EN switch cleanup", async () => {
+test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, single main stage, view-isolated Space/1-4/Enter shortcuts, drawer-open blocking, close restore, and EN switch cleanup", async () => {
   const seededSnapshots = [
     makeJaSnapshot("ja:kana:a", 3, 2, 1_700_000_000_001),
     makeJaSnapshot("ja:kana:i", 3, 3, 1_700_000_000_002),
@@ -519,28 +522,46 @@ test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-
   let expectedRound = createQuizRound(mirroredState, { roundId: 1, rng });
 
   const app = await open("./__fixtures__/JaUiHarness.tsx", {
-    width: 900,
+    width: 1120,
     height: 800,
     colorScheme: "light",
     storage: seededStorage,
   });
 
-  await app.waitUntil(() => app.shows("id:ja-desktop-studio"));
+  await app.waitUntil(() => app.shows("id:ja-desktop-stage"));
   expect(app.shows("id:ja-sidebar-extra")).toBe(true);
+  expect(app.shows("id:ja-sidebar-quick-quiz-btn")).toBe(false);
   expect(app.shows("id:ja-kana-grid")).toBe(true);
-  expect(app.shows("id:ja-desktop-quiz-pane")).toBe(true);
-  expect(app.shows("id:ja-quiz-view")).toBe(true);
+  expect(app.shows("id:ja-quiz-view")).toBe(false);
+  expect(app.shows("id:ja-topbar-hint")).toBe(true);
   expect(app.layout("id:desktop-sidebar")?.width).toBe(248);
 
   const desktopText = app.texts().join(" ");
   expect(desktopText).toContain("2 / 46");
-  expect(desktopText).toContain("Space 重播");
+  expect(desktopText).toContain("Space 重播当前假名");
+  expect(desktopText).toContain("练习あ行");
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
     expect(desktopText).not.toContain(forbidden);
   }
 
+  // Chart-mode shortcut isolation: 1-4 and Enter do NOT start or submit quiz; Space replays selected kana
+  await app.keyboard.press("1");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:ja-kana-grid")).toBe(true);
+  expect(app.shows("id:ja-quiz-view")).toBe(false);
+  expect(readPersistedOutbox(app.storage()).length).toBe(0);
+
+  await app.keyboard.press("space");
+  await app.waitUntil(() => app.audio().some((c) => c.command === "open"));
+
+  // Enter spoiler-free quiz via single primary CTA
+  await app.press("id:ja-primary-drill-btn");
+  await app.waitUntil(() => app.shows("id:ja-quiz-view"));
+  expect(app.shows("id:ja-kana-grid")).toBe(false);
+  expect(app.shows("id:ja-spoiler-free-chip")).toBe(true);
+
   // R4 Scenario 1: Open SettingsDrawer WITHOUT focusing any input -> pressing 1/Space/Enter MUST NOT submit background quiz!
-  await app.press("id:sync-dot-trigger");
+  await app.press("id:settings-open-button");
   expect(app.shows("id:settings-drawer")).toBe(true);
   await app.keyboard.press("1");
   await app.keyboard.press("space");
@@ -604,20 +625,19 @@ test("Desktop-JA (>=900px) + R4: 248px isolated sidebar, embedded quiz, Space/1-
   expect(verifiedSpaceReplay).toBe(true);
   await app.waitUntil(() => app.shows("id:ja-complete-view"));
   await app.waitUntil(() => app.texts().includes("3 / 46"));
-  expect(app.shows("id:ja-kana-grid")).toBe(true);
-  expect(app.texts().join(" ")).toContain("あ行 全对通关");
-  expect(app.texts().join(" ")).toContain("进入 か行");
+  expect(app.shows("id:ja-kana-grid")).toBe(false);
+  expect(app.texts().join(" ")).toContain("あ行 全对过关");
+  expect(app.texts().join(" ")).toContain("练习か行");
 
   // Pressing Enter on JA-3 advances to the next row (か行)
   await app.keyboard.press("enter");
   await app.waitUntil(() => app.shows("id:ja-quiz-view"));
   expect(app.texts()).toContain("第 1 / 5 题");
-  expect(app.texts().join(" ")).toContain("か行 · 1/10 行已通关");
+  expect(app.texts().join(" ")).toContain("按行练习 · か行");
 
-  // Sidebar quick-start button also starts a fresh round cleanly in-place
-  await app.press("id:ja-sidebar-quick-quiz-btn");
-  expect(app.shows("id:ja-quiz-view")).toBe(true);
-  expect(app.texts()).toContain("第 1 / 5 题");
+  // Return to chart via desktop shortcut footer button
+  await app.press("id:ja-quiz-back-btn");
+  await app.waitUntil(() => app.shows("id:ja-kana-grid"));
 
   // Scope cleanup: switch to EN channel -> JA shortcuts unbind cleanly
   await app.press("id:channel-tab-en");
@@ -1446,7 +1466,7 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
 
   await app.waitUntil(() => app.shows("id:ja-start-quiz-btn"));
   expect(app.shows("id:ja-mode-random")).toBe(false);
-  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已过关");
 
   // Round 1: あ行 with 1 miss -> must NOT clear あ行
   let round1 = createQuizRound(emptyState, {
@@ -1457,7 +1477,7 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
   });
   await app.press("id:ja-start-quiz-btn");
   await app.waitFor("id:ja-quiz-view");
-  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+  expect(app.texts().join(" ")).toContain("按行练习 · あ行");
 
   // Miss Q1 -> requeued as Q6
   const wrongQ1 = round1.questions[0].options.findIndex(
@@ -1482,15 +1502,15 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
 
   await app.waitFor("id:ja-complete-view");
   const r1Complete = app.texts().join(" ");
-  expect(r1Complete).toContain("本局有 1 音待巩固，全对刷完一次即可进入下一行");
-  expect(r1Complete).toContain("再刷 あ行");
-  expect(r1Complete).not.toContain("あ行 全对通关");
+  expect(r1Complete).toContain("本行需全部答对才能解锁下一行");
+  expect(r1Complete).toContain("再练あ行");
+  expect(r1Complete).not.toContain("あ行 全对过关");
   const rawAfterMiss = app.storage()[JA_ROW_PROGRESS_STORAGE_KEY];
   if (rawAfterMiss !== undefined) {
     expect(JSON.parse(rawAfterMiss).clearedRows).toEqual([]);
   }
 
-  // Round 2: pressing 再刷 あ行 stays on あ行; answering all 5 right clears あ行!
+  // Round 2: pressing 再练あ行 stays on あ行; answering all 5 right clears あ行!
   let round2 = createQuizRound(emptyState, {
     roundId: 2,
     mode: "row",
@@ -1499,7 +1519,7 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
   });
   await app.press("id:ja-complete-again-btn");
   await app.waitFor("id:ja-quiz-view");
-  expect(app.texts().join(" ")).toContain("あ行 · 0/10 行已通关");
+  expect(app.texts().join(" ")).toContain("按行练习 · あ行");
 
   for (let i = 0; i < 5; i += 1) {
     const q = round2.questions[i];
@@ -1513,8 +1533,8 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
 
   await app.waitFor("id:ja-complete-view");
   const r2Complete = app.texts().join(" ");
-  expect(r2Complete).toContain("あ行 全对通关");
-  expect(r2Complete).toContain("进入 か行");
+  expect(r2Complete).toContain("あ行 全对过关");
+  expect(r2Complete).toContain("练习か行");
   for (const forbidden of FORBIDDEN_ANXIETY_AND_EN_TERMS) {
     expect(r2Complete).not.toContain(forbidden);
   }
@@ -1526,10 +1546,10 @@ test("PR-C5 row drill: missed a-row stays on a-row until perfect clear, then adv
     JSON.parse(app.storage()[JA_ROW_PROGRESS_STORAGE_KEY]).clearedRows,
   ).toEqual(["a"]);
 
-  // Round 3: pressing 进入 か行 advances cleanly to か行
+  // Round 3: pressing 练习か行 advances cleanly to か行
   await app.press("id:ja-complete-again-btn");
   await app.waitFor("id:ja-quiz-view");
-  expect(app.texts().join(" ")).toContain("か行 · 1/10 行已通关");
+  expect(app.texts().join(" ")).toContain("按行练习 · か行");
   expect(app.texts()).toContain("第 1 / 5 题");
 });
 
@@ -1617,7 +1637,7 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
     storage: seededStorage,
   });
 
-  await app.waitUntil(() => app.texts().join(" ").includes("わ行 · 9/10 行已通关"));
+  await app.waitUntil(() => app.texts().join(" ").includes("わ行 · 9/10 行已过关"));
   // Random mode toggle MUST stay locked/hidden while only 9/10 rows are cleared
   expect(app.shows("id:ja-mode-random")).toBe(false);
 
@@ -1632,7 +1652,7 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
   await app.press("id:ja-start-quiz-btn");
   await app.waitFor("id:ja-quiz-view");
   expect(app.texts()).toContain("第 1 / 3 题");
-  expect(app.texts().join(" ")).toContain("わ行 · 9/10 行已通关");
+  expect(app.texts().join(" ")).toContain("按行练习 · わ行");
 
   for (let i = 0; i < 3; i += 1) {
     const q = finalRow.questions[i];
@@ -1648,8 +1668,8 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
 
   await app.waitFor("id:ja-complete-view");
   const unlockText = app.texts().join(" ");
-  expect(unlockText).toContain("全部 10 行清音已通关！已解锁随机练习");
-  expect(unlockText).toContain("开始随机 5 音");
+  expect(unlockText).toContain("全部 10 行清音已过关");
+  expect(unlockText).toContain("开始随机练习");
   expect(app.shows("id:ja-mode-random")).toBe(true);
   expect(app.shows("id:ja-mode-row")).toBe(true);
 
@@ -1669,7 +1689,7 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
   await app.press("id:ja-complete-again-btn");
   await app.waitFor("id:ja-quiz-view");
   expect(app.texts()).toContain("第 1 / 5 题");
-  expect(app.texts().join(" ")).toContain("随机练习 · 10/10 行已通关");
+  expect(app.texts().join(" ")).toContain("全表随机练习");
 
   for (let i = 0; i < 5; i += 1) {
     const q = randomRound.questions[i];
@@ -1685,8 +1705,8 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
 
   await app.waitFor("id:ja-complete-view");
   const randomCompleteText = app.texts().join(" ");
-  expect(randomCompleteText).toContain("完成本局 5 音随机练习");
-  expect(randomCompleteText).toContain("再来 5 音随机");
+  expect(randomCompleteText).toContain("随机练习 · 全部听准");
+  expect(randomCompleteText).toContain("再来一轮随机");
 
   // Switch from random to 按行复习, pick さ行, then switch back to 随机练习
   await app.press("id:ja-mode-row");
@@ -1694,11 +1714,11 @@ test("PR-C5 3-sound rows (ya/wa) and random mode lock -> unlock after 10/10 -> f
   expect(app.shows("id:ja-row-pick-sa")).toBe(true);
   await app.press("id:ja-row-pick-sa");
   await app.waitUntil(() =>
-    app.texts().join(" ").includes("按行复习 さ行 · 10/10 行已通关"),
+    app.texts().join(" ").includes("定向复习 さ行"),
   );
   await app.press("id:ja-mode-random");
   await app.waitUntil(() =>
-    app.texts().join(" ").includes("随机练习 · 10/10 行已通关"),
+    app.texts().join(" ").includes("全表随机练习"),
   );
 
   const finalScreenText = app.texts().join(" ");
@@ -2105,25 +2125,26 @@ test("PR-C5 R3 regression: 360x640 mobile exit unfinished row drill -> pick anot
   });
 
   await app.waitUntil(() => app.shows("id:ja-row-selector"));
-  expect(app.texts().join(" ")).toContain("当前选中 あ行");
 
-  // 1. Start あ行 drill and exit via 返回图鉴 without finishing
+  // 1. Pick あ行, start drill, and exit via 返回图鉴 without finishing
+  await app.press("id:ja-row-pick-a");
+  await app.waitUntil(() => app.texts().join(" ").includes("已选 あ行"));
   await app.press("id:ja-start-quiz-btn");
   await app.waitFor("id:ja-quiz-view");
-  expect(app.texts().join(" ")).toContain("按行复习 あ行 · 10/10 行已通关");
+  expect(app.texts().join(" ")).toContain("定向复习 あ行");
 
   await app.press("id:ja-quiz-back-btn");
   await app.waitFor("id:ja-row-selector");
 
   // 2. Tap か行 on the chart row selector
   await app.press("id:ja-row-pick-ka");
-  await app.waitUntil(() => app.texts().join(" ").includes("当前选中 か行"));
+  await app.waitUntil(() => app.texts().join(" ").includes("已选 か行"));
 
-  // 3. Verify highlight, copy, and focus label all agree on か行 (NOT stale あ行)
+  // 3. Verify highlight, copy, and primary button all agree on か行 (NOT stale あ行)
   const chartText = app.texts().join(" ");
-  expect(chartText).toContain("按行复习中 · 当前选中 か行");
-  expect(chartText).toContain("本轮聚焦 か行");
-  expect(chartText).not.toContain("当前选中 あ行");
+  expect(chartText).toContain("已选 か行（共 5 音）");
+  expect(chartText).toContain("练习か行");
+  expect(chartText).not.toContain("已选 あ行");
   expect(app.viewStyle("id:ja-row-pick-ka")?.borderColors?.[0]?.toLowerCase()).toBe(
     "#66569dff",
   );
@@ -2134,7 +2155,7 @@ test("PR-C5 R3 regression: 360x640 mobile exit unfinished row drill -> pick anot
   // 4. Press start -> enters か行, 100% matching the chart selection
   await app.press("id:ja-start-quiz-btn");
   await app.waitFor("id:ja-quiz-view");
-  expect(app.texts().join(" ")).toContain("按行复习 か行 · 10/10 行已通关");
+  expect(app.texts().join(" ")).toContain("定向复习 か行");
 });
 
 test("PR-C5 R4 regression: EIO on ja:row_progress write prevents reloadFromStorage() from rolling back in-memory quizMode and flushes on next writable save", async () => {
@@ -2668,4 +2689,258 @@ test("PR-C5 N5 regression: row-progress EIO recovering only during post-settleme
 
   store.dispose();
   vp.dispose();
+});
+
+test("PR-C6: buildJaColumnQuizRound covers all 5 columns (u excludes ん -> 9, >5 questions) and updates Leitner box without modifying clearedRows", async () => {
+  const emptyState = new Map<string, JaKanaState>();
+  const expectedCounts: Record<(typeof JA_KANA_COLUMNS)[number], number> = {
+    a: 10,
+    i: 8,
+    u: 9,
+    e: 8,
+    o: 10,
+  };
+
+  for (const col of JA_KANA_COLUMNS) {
+    const colKana = getJaColumnKana(col);
+    expect(colKana.length).toBe(expectedCounts[col]);
+    expect(colKana.some((k) => k.id === "ja:kana:n" || k.romaji === "n")).toBe(
+      false,
+    );
+
+    const colIdSet = new Set(colKana.map((k) => k.id));
+    const round = buildJaColumnQuizRound(col, emptyState, {
+      roundId: 1,
+      rng: makeHarnessRng(),
+    });
+    expect(round.mode).toBe("col");
+    expect(round.column).toBe(col);
+    expect(round.rowGroup).toBeNull();
+    expect(round.questions.length).toBe(expectedCounts[col]);
+    expect(round.questions.length).toBeGreaterThan(5);
+
+    for (const q of round.questions) {
+      expect(q.options.length).toBe(4);
+      expect(new Set(q.options.map((o) => o.id)).size).toBe(4);
+      expect(q.options.some((o) => o.id === q.target.id)).toBe(true);
+      const distractors = q.options.filter((o) => o.id !== q.target.id);
+      const sameColDistractors = distractors.filter((d) => colIdSet.has(d.id));
+      const crossColDistractors = distractors.filter((d) => !colIdSet.has(d.id));
+      expect(sameColDistractors.length).toBe(2);
+      expect(crossColDistractors.length).toBe(1);
+    }
+  }
+
+  // Store-level verification: completing an entire u-column drill (9 questions, 100% perfect)
+  // writes ja_kana_quiz outbox events & advances Leitner box, while NEVER modifying clearedRows!
+  const backend = createMemoryBackend();
+  await backend.setItem(
+    JA_ROW_PROGRESS_STORAGE_KEY,
+    JSON.stringify({
+      schemaVersion: 1,
+      clearedRows: ["a"],
+      preferredMode: "row",
+    }),
+  );
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const vp = createVoicePlayer();
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    rng: makeHarnessRng(),
+  });
+  await store.ensureHydrated();
+
+  store.toggleAxisColumn("u");
+  const colSession = store.startPrimaryDrill({ autoPlay: false });
+  expect(colSession.mode).toBe("col");
+  expect(colSession.column).toBe("u");
+  expect(colSession.questions.length).toBe(9);
+
+  while (store.quizSession()?.phase === "question") {
+    const cur = store.quizSession()!;
+    const q = cur.questions[cur.currentIndex];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    const res = await store.answerQuizOption(rightIdx);
+    expect(res?.ok).toBe(true);
+    await store.advanceQuiz({ autoPlay: false });
+  }
+  await store.flushPendingWrites();
+
+  // Leitner boxes advanced for all 9 u-column kana (and NOT for ん)
+  for (const entry of getJaColumnKana("u")) {
+    expect(store.getKanaState(entry.id).box).toBe(1);
+    expect(store.getKanaState(entry.id).status).toBe("learning");
+  }
+  expect(store.getKanaState("ja:kana:n").box).toBe(0);
+
+  // clearedRows remained strictly ["a"]
+  expect(Array.from(store.clearedRows())).toEqual(["a"]);
+  expect(
+    JSON.parse((await backend.getItem(JA_ROW_PROGRESS_STORAGE_KEY))!).clearedRows,
+  ).toEqual(["a"]);
+  expect(store.quizSession()?.summary?.mode).toBe("col");
+  expect(store.quizSession()?.summary?.rowNewlyCleared).toBe(false);
+
+  store.dispose();
+  vp.dispose();
+});
+
+test("PR-C6: peer mutually-exclusive row/column selection, second-click deselect, u-col excludes ん dimming, and default fallback", async () => {
+  // Part A: incomplete progress (0/10 cleared) -> default CTA is 练习あ行
+  const app1 = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await app1.waitUntil(() => app1.shows("id:ja-desktop-stage"));
+  expect(app1.texts().join(" ")).toContain("练习あ行");
+  // Cold start: unselected -> all cells opacity 1
+  expect(app1.viewStyle("id:ja-kana-cell-a")?.opacity ?? 1).toBe(1);
+  expect(app1.viewStyle("id:ja-kana-cell-ta")?.opacity ?? 1).toBe(1);
+
+  // Click た行 -> CTA updates to 练习た行, た行 stays opacity 1, out-of-scope か dims to 0.36
+  await app1.press("id:ja-row-axis-ta");
+  expect(app1.texts().join(" ")).toContain("练习た行");
+  expect(app1.viewStyle("id:ja-kana-cell-ta")?.opacity ?? 1).toBe(1);
+  expect(
+    Math.abs((app1.viewStyle("id:ja-kana-cell-ka")?.opacity ?? 1) - 0.36),
+  ).toBeLessThan(0.01);
+  // Currently viewed cell ('あ') always stays opacity 1 with crisp 2px border
+  expect(app1.viewStyle("id:ja-kana-cell-a")?.opacity ?? 1).toBe(1);
+
+  // Click u 段 -> replaces た行 mutually exclusively, CTA becomes "练习 u 段", ん dims to 0.36 while う stays 1
+  await app1.press("id:ja-col-axis-u");
+  expect(app1.texts().join(" ")).toContain("练习 u 段");
+  expect(app1.texts().join(" ")).toContain("不含拨音 ん");
+  expect(app1.viewStyle("id:ja-kana-cell-u")?.opacity ?? 1).toBe(1);
+  expect(
+    Math.abs((app1.viewStyle("id:ja-kana-cell-n")?.opacity ?? 1) - 0.36),
+  ).toBeLessThan(0.01);
+
+  // Second click on u 段 -> deselects back to null, all cells full opacity, CTA returns to default 练习あ行
+  await app1.press("id:ja-col-axis-u");
+  expect(app1.texts().join(" ")).toContain("练习あ行");
+  expect(app1.viewStyle("id:ja-kana-cell-n")?.opacity ?? 1).toBe(1);
+  expect(app1.viewStyle("id:ja-kana-cell-ka")?.opacity ?? 1).toBe(1);
+
+  // Part B: 10/10 cleared -> default unselected CTA is 随机练习, selecting i 段 switches to 练习 i 段, deselect returns to 随机练习
+  const app2 = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+    storage: {
+      [JA_ROW_PROGRESS_STORAGE_KEY]: JSON.stringify({
+        schemaVersion: 1,
+        clearedRows: JA_KANA_GROUPS,
+        preferredMode: "random",
+      }),
+    },
+  });
+
+  await app2.waitUntil(() => app2.texts().join(" ").includes("随机练习"));
+  await app2.press("id:ja-col-axis-i");
+  expect(app2.texts().join(" ")).toContain("练习 i 段");
+  await app2.press("id:ja-col-axis-i");
+  expect(app2.texts().join(" ")).toContain("随机练习");
+});
+
+test("PR-C6: resizing across 900px preserves active quiz and completion state seamlessly", async () => {
+  const emptyState = new Map<string, JaKanaState>();
+  const rng = makeHarnessRng();
+  let expected = createQuizRound(emptyState, {
+    roundId: 1,
+    mode: "row",
+    rowGroup: "a",
+    rng,
+  });
+
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await app.waitUntil(() => app.shows("id:ja-primary-drill-btn"));
+  await app.press("id:ja-primary-drill-btn");
+  await app.waitFor("id:ja-quiz-view");
+
+  // Answer Q1 on desktop
+  const q1 = expected.questions[0];
+  const right0 = q1.options.findIndex((o) => o.id === q1.target.id);
+  await app.press(`id:ja-quiz-option-${right0}`);
+  await app.waitFor("id:ja-quiz-feedback");
+  expected = submitQuizAnswer(expected, right0, false, rng).session;
+
+  // Shrink desktop (1120) -> mobile (390): stays in quiz Q1 with feedback intact!
+  await app.setViewport(390, 844);
+  await app.waitFor("id:mobile-top-bar");
+  expect(app.shows("id:ja-quiz-view")).toBe(true);
+  expect(app.shows("id:ja-quiz-feedback")).toBe(true);
+  expect(app.texts()).toContain("第 1 / 5 题");
+
+  // Advance to Q2 on mobile, then resize back to desktop (1120): stays on Q2!
+  expected = advanceQuizSession(expected, emptyState);
+  await app.press("id:ja-quiz-next-btn");
+  expect(app.texts()).toContain("第 2 / 5 题");
+
+  await app.setViewport(1120, 800);
+  await app.waitFor("id:ja-desktop-stage");
+  expect(app.shows("id:ja-quiz-view")).toBe(true);
+  expect(app.texts()).toContain("第 2 / 5 题");
+
+  // Finish Q2..Q5 -> complete view survives desktop -> mobile -> desktop resize
+  for (let i = 1; i < 5; i += 1) {
+    const q = expected.questions[i];
+    const rightIdx = q.options.findIndex((o) => o.id === q.target.id);
+    await app.press(`id:ja-quiz-option-${rightIdx}`);
+    await app.waitFor("id:ja-quiz-next-btn");
+    expected = submitQuizAnswer(expected, rightIdx, false, rng).session;
+    expected = advanceQuizSession(expected, emptyState);
+    await app.press("id:ja-quiz-next-btn");
+  }
+
+  await app.waitFor("id:ja-complete-view");
+  await app.setViewport(390, 844);
+  await app.waitFor("id:mobile-top-bar");
+  expect(app.shows("id:ja-complete-view")).toBe(true);
+
+  await app.setViewport(1120, 800);
+  await app.waitFor("id:ja-desktop-stage");
+  expect(app.shows("id:ja-complete-view")).toBe(true);
+});
+
+test("PR-C6: desktop sidebar renders all >6 unlocked words without truncation and displays exact Leitner remaining-count pill", async () => {
+  // Seed all 10 kana of あ行 + か行 at box 3 (lit) -> unlocks 13 beginner words (> 6), plus さ at box 1 (learning -> remaining 2)
+  const litRows = JA_SEION_KANA.filter(
+    (entry) => entry.group === "a" || entry.group === "ka",
+  );
+  const seededStorage = makeSeededStorage([
+    ...litRows.map((entry, idx) => makeJaSnapshot(entry.id, 3, 10 + idx)),
+    makeJaSnapshot("ja:kana:sa", 1, 30),
+  ]);
+
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+    storage: seededStorage,
+  });
+
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("已解锁真词 · 13"),
+  );
+  // 1st word and >6th words (7th = eki, 13th = kuuki) are ALL rendered (zero .slice(0, 6) truncation!)
+  expect(app.shows("id:ja-sidebar-word-ja:word:ai")).toBe(true);
+  expect(app.shows("id:ja-sidebar-word-ja:word:eki")).toBe(true);
+  expect(app.shows("id:ja-sidebar-word-ja:word:kuuki")).toBe(true);
+
+  // Selecting box-1 learning kana 'さ' shows exact Leitner remaining pill: "熟悉中 · 再对 2 次点亮"
+  await app.press("id:ja-kana-cell-sa");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("熟悉中 · 再对 2 次点亮"),
+  );
 });
