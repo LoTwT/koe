@@ -268,7 +268,9 @@ export function JaChartView(props: JaChartViewProps) {
 
   const renderFocusCard = () => {
     const selectedState = () => store.selectedKanaState();
-    const isPlaying = () => store.playbackState() === "playing";
+    const isPlaying = () =>
+      store.playbackState() === "playing" &&
+      store.activeAudioItemId() === store.selectedKana().id;
     return (
       <View
         testID="ja-selected-kana-panel"
@@ -1268,7 +1270,9 @@ export function JaChartView(props: JaChartViewProps) {
           >
             <Each of={store.unlockedWords()} key={(word) => word.id}>
               {(word) => {
-                const active = () => store.selectedWordId() === word().id;
+                const active = () =>
+                  store.playbackState() === "playing" &&
+                  store.activeAudioItemId() === word().id;
                 return (
                   <View
                     testID={`ja-word-pill-${word().id}`}
