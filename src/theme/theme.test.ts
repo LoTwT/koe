@@ -1,5 +1,7 @@
 import { expect, test } from "nsh/test";
 import {
+  ALL_VECTOR_ICON_NAMES,
+  drawVectorIcon,
   INK_DARK_PALETTE,
   LAYOUT,
   PAPER_LIGHT_PALETTE,
@@ -7,6 +9,7 @@ import {
   resolveAppearance,
   resolveTheme,
   SPACING,
+  type VectorIconDrawContext,
 } from "./index.ts";
 
 test("A1 theme tokens match @ayingott/theme Paper & Ink dual-channel specification", () => {
@@ -74,4 +77,79 @@ test("Q1 theme preference resolution and strict channel scope isolation", () => 
   expect(inkEn.appearanceLabel).toBe("Ink");
   expect(inkEn.channel.accentSoft).toBe("#103328");
   expect(inkEn.semantic.sync).toBe("#84DFBD");
+});
+
+test("PR-C6 R3 regression: VectorIcon draws all 11 icons using pure Canvas2D primitives with zero Path2D dependency", () => {
+  expect(ALL_VECTOR_ICON_NAMES.length).toBe(11);
+
+  const g = globalThis as Record<string, unknown>;
+  const prevDescriptor = Object.getOwnPropertyDescriptor(g, "Path2D");
+  let path2DAccessed = false;
+
+  try {
+    Object.defineProperty(g, "Path2D", {
+      configurable: true,
+      get() {
+        path2DAccessed = true;
+        throw new ReferenceError("Path2D is not defined");
+      },
+    });
+
+    for (const name of ALL_VECTOR_ICON_NAMES) {
+      let beginPathCount = 0;
+      let strokeCount = 0;
+      let fillCount = 0;
+      let saveCount = 0;
+      let restoreCount = 0;
+
+      const mockCx: VectorIconDrawContext = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineCap: "butt",
+        lineJoin: "miter",
+        save() {
+          saveCount += 1;
+        },
+        restore() {
+          restoreCount += 1;
+        },
+        scale() {},
+        beginPath() {
+          beginPathCount += 1;
+        },
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        quadraticCurveTo() {},
+        arc() {},
+        fill() {
+          fillCount += 1;
+        },
+        stroke() {
+          strokeCount += 1;
+        },
+      };
+
+      drawVectorIcon(mockCx, name, 14, 14, "#66569D");
+
+      expect(path2DAccessed).toBe(false);
+      expect(saveCount).toBe(1);
+      expect(restoreCount).toBe(1);
+      expect(beginPathCount).toBeGreaterThanOrEqual(1);
+      if (name === "play") {
+        expect(fillCount).toBeGreaterThanOrEqual(1);
+        expect(mockCx.fillStyle).toBe("#66569D");
+      } else {
+        expect(strokeCount).toBeGreaterThanOrEqual(1);
+        expect(mockCx.strokeStyle).toBe("#66569D");
+      }
+    }
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(g, "Path2D", prevDescriptor);
+    } else {
+      delete g.Path2D;
+    }
+  }
 });

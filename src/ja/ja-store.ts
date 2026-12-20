@@ -36,6 +36,7 @@ import {
   type JaClipPlayer,
 } from "./ja-audio.ts";
 import {
+  JA_COLUMN_LABELS,
   JA_GROUP_LABELS,
   advanceQuizSession,
   buildJaColumnQuizRound,
@@ -70,6 +71,84 @@ export type JaMobileView = JaStageView;
 export type JaChartAxis =
   | { readonly kind: "row"; readonly group: JaKanaGroup }
   | { readonly kind: "col"; readonly column: JaKanaColumn };
+
+export type JaPrimaryDrillTarget =
+  | {
+      readonly mode: "row";
+      readonly rowGroup: JaKanaGroup;
+      readonly pillLabel: string;
+      readonly buttonLabel: string;
+    }
+  | {
+      readonly mode: "col";
+      readonly column: JaKanaColumn;
+      readonly pillLabel: string;
+      readonly buttonLabel: string;
+    }
+  | {
+      readonly mode: "random";
+      readonly pillLabel: string;
+      readonly buttonLabel: string;
+    };
+
+/**
+ * Pure single-source-of-truth resolver shared by topbar tab pill, primary CTA
+ * button label, mobile CTA button label, and `JaStore.startPrimaryDrill()`.
+ */
+export function resolveJaPrimaryDrillTarget(params: {
+  readonly selectedAxis: JaChartAxis | null;
+  readonly allRowsCleared: boolean;
+  readonly quizMode: JaPreferredQuizMode;
+  readonly selectedReviewRow: JaKanaGroup | null;
+  readonly nextUnclearedRow: JaKanaGroup | null;
+}): JaPrimaryDrillTarget {
+  const { selectedAxis } = params;
+  if (selectedAxis !== null) {
+    if (selectedAxis.kind === "row") {
+      const label = JA_GROUP_LABELS[selectedAxis.group];
+      return {
+        mode: "row",
+        rowGroup: selectedAxis.group,
+        pillLabel: label,
+        buttonLabel: `练习${label}`,
+      };
+    }
+    const label = JA_COLUMN_LABELS[selectedAxis.column];
+    return {
+      mode: "col",
+      column: selectedAxis.column,
+      pillLabel: label,
+      buttonLabel: `练习 ${label}`,
+    };
+  }
+
+  if (params.allRowsCleared) {
+    if (params.quizMode === "row") {
+      const group = params.selectedReviewRow ?? JA_KANA_GROUPS[0];
+      const label = JA_GROUP_LABELS[group];
+      return {
+        mode: "row",
+        rowGroup: group,
+        pillLabel: label,
+        buttonLabel: `练习${label}`,
+      };
+    }
+    return {
+      mode: "random",
+      pillLabel: "随机",
+      buttonLabel: "随机练习",
+    };
+  }
+
+  const nextRow = params.nextUnclearedRow ?? JA_KANA_GROUPS[0];
+  const label = JA_GROUP_LABELS[nextRow];
+  return {
+    mode: "row",
+    rowGroup: nextRow,
+    pillLabel: label,
+    buttonLabel: `练习${label}`,
+  };
+}
 
 export type JaPlaybackState =
   | "idle"
@@ -335,6 +414,7 @@ export class JaStore {
   readonly quizMode: Accessor<JaPreferredQuizMode>;
   readonly activeRowGroup: Accessor<JaKanaGroup>;
   readonly focusGroupLabel: Accessor<string>;
+  readonly primaryDrillTarget: Accessor<JaPrimaryDrillTarget>;
 
   private readonly nowFn: () => number;
   private readonly rngFn: () => number;
@@ -520,6 +600,16 @@ export class JaStore {
       }
       return JA_GROUP_LABELS[this.activeRowGroup()];
     });
+
+    this.primaryDrillTarget = computed<JaPrimaryDrillTarget>(() =>
+      resolveJaPrimaryDrillTarget({
+        selectedAxis: this.selectedAxis(),
+        allRowsCleared: this.allRowsCleared(),
+        quizMode: this.quizMode(),
+        selectedReviewRow: this.selectedReviewRow(),
+        nextUnclearedRow: this.nextUnclearedRow(),
+      }),
+    );
 
     const initialSync = this.syncClient.getState();
     this.lastObservedSyncKey = syncWatermarkKey(initialSync);
@@ -915,17 +1005,23 @@ export class JaStore {
     if (mode === "random" && !this.allRowsCleared()) {
       return false;
     }
+    const targetRow = this.selectedReviewRow() ?? JA_KANA_GROUPS[0];
     this.preferredModeMutationSeq += 1;
     this.preferredModeDirty = true;
-    this.preferredQuizMode.set(mode);
+    batch(() => {
+      this.preferredQuizMode.set(mode);
+      if (mode === "random") {
+        this.selectedAxis.set(null);
+      } else {
+        this.selectedAxis.set({ kind: "row", group: targetRow });
+      }
+    });
     void this.persistRowProgressQueued();
 
     if (options.startRound) {
       this.startQuizRound({
         mode,
-        ...(mode === "row"
-          ? { rowGroup: this.selectedReviewRow() ?? JA_KANA_GROUPS[0] }
-          : {}),
+        ...(mode === "row" ? { rowGroup: targetRow } : {}),
         navigate: options.navigate ?? false,
         autoPlay: options.autoPlay ?? false,
       });
@@ -945,6 +1041,7 @@ export class JaStore {
     this.selectedReviewRowDirty = true;
     batch(() => {
       this.selectedReviewRow.set(rowGroup);
+      this.selectedAxis.set({ kind: "row", group: rowGroup });
       if (this.allRowsCleared()) {
         this.preferredModeMutationSeq += 1;
         this.preferredModeDirty = true;
@@ -1058,36 +1155,29 @@ export class JaStore {
   }
 
   /**
-   * Starts the primary drill based on peer row/column selection or default recommendation:
+   * Starts the primary drill strictly from the shared `primaryDrillTarget()` resolver:
    * - Selected row -> that row drill
    * - Selected column -> full vowel-column drill (8-10 kana, excluding ん)
-   * - Unselected (`null`) -> random 5-sound drill when all 10 rows cleared, else next uncleared row
+   * - Unselected (`null`) -> follows `preferredQuizMode` when 10/10 cleared (`random` or `selectedReviewRow`),
+   *   otherwise next uncleared row.
    */
   startPrimaryDrill(
     options: { readonly navigate?: boolean; readonly autoPlay?: boolean } = {},
   ): JaQuizSessionState {
-    const axis = this.selectedAxis();
+    const target = this.primaryDrillTarget();
     const navigate = options.navigate ?? true;
     const autoPlay = options.autoPlay ?? true;
 
-    if (axis !== null) {
-      if (axis.kind === "row") {
-        return this.startQuizRound({
-          mode: "row",
-          rowGroup: axis.group,
-          navigate,
-          autoPlay,
-        });
-      }
+    if (target.mode === "col") {
       return this.startQuizRound({
         mode: "col",
-        column: axis.column,
+        column: target.column,
         navigate,
         autoPlay,
       });
     }
 
-    if (this.allRowsCleared()) {
+    if (target.mode === "random") {
       return this.startQuizRound({
         mode: "random",
         navigate,
@@ -1097,7 +1187,7 @@ export class JaStore {
 
     return this.startQuizRound({
       mode: "row",
-      rowGroup: this.nextUnclearedRow() ?? JA_KANA_GROUPS[0],
+      rowGroup: target.rowGroup,
       navigate,
       autoPlay,
     });
@@ -1178,6 +1268,9 @@ export class JaStore {
       this.roundSaveFailureCount.set(0);
       this.roundLastSaveErrorCode.set(null);
       if (options.mode !== undefined && unlockedRandom) {
+        if (effectiveMode === "random") {
+          this.selectedAxis.set(null);
+        }
         if (this.preferredQuizMode() !== effectiveMode) {
           this.preferredModeMutationSeq += 1;
           this.preferredModeDirty = true;
@@ -1449,6 +1542,16 @@ export class JaStore {
             this.preferredModeMutationSeq += 1;
             this.preferredModeDirty = true;
             this.preferredQuizMode.set("random");
+            this.selectedAxis.set(null);
+          } else {
+            const currentAxis = this.selectedAxis();
+            if (
+              currentAxis !== null &&
+              currentAxis.kind === "row" &&
+              currentAxis.group === summary.rowGroup
+            ) {
+              this.selectedAxis.set(null);
+            }
           }
         }
         this.quizSession.set(completedSession);

@@ -1,4 +1,4 @@
-import { Canvas, Path2D } from "nsh";
+import { Canvas, type CanvasRenderingContext2D } from "nsh";
 
 export type VectorIconName =
   | "play"
@@ -13,6 +13,20 @@ export type VectorIconName =
   | "sync"
   | "close";
 
+export const ALL_VECTOR_ICON_NAMES: readonly VectorIconName[] = [
+  "play",
+  "replay",
+  "sound",
+  "grid",
+  "sun",
+  "moon",
+  "settings",
+  "eye",
+  "eyeOff",
+  "sync",
+  "close",
+] as const;
+
 export interface VectorIconProps {
   readonly name: VectorIconName;
   readonly size?: number;
@@ -21,154 +35,310 @@ export interface VectorIconProps {
   readonly testID?: string;
 }
 
-interface VectorIconSpec {
-  readonly viewBox: number;
-  readonly mode: "fill" | "stroke";
-  readonly defaultStrokeWidth: number;
-  readonly paths?: readonly string[];
-  readonly circles?: readonly {
-    readonly cx: number;
-    readonly cy: number;
-    readonly r: number;
-  }[];
-  readonly rects?: readonly {
-    readonly x: number;
-    readonly y: number;
-    readonly w: number;
-    readonly h: number;
-    readonly r: number;
-  }[];
+export interface VectorIconDrawContext {
+  fillStyle: string;
+  strokeStyle: string;
+  lineWidth: number;
+  lineCap: "butt" | "round" | "square";
+  lineJoin: "miter" | "round" | "bevel";
+  save(): void;
+  restore(): void;
+  scale(x: number, y: number): void;
+  beginPath(): void;
+  closePath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  quadraticCurveTo(cpx: number, cpy: number, x: number, y: number): void;
+  arc(
+    x: number,
+    y: number,
+    radius: number,
+    startAngle: number,
+    endAngle: number,
+    counterclockwise?: boolean,
+  ): void;
+  fill(): void;
+  stroke(): void;
 }
 
-const ICON_SPECS: Readonly<Record<VectorIconName, VectorIconSpec>> = {
-  play: {
-    viewBox: 12,
-    mode: "fill",
-    defaultStrokeWidth: 0,
-    paths: [
-      "M3 2.2v7.6a.6.6 0 0 0 .92.51l6.2-3.8a.6.6 0 0 0 0-1.02l-6.2-3.8A.6.6 0 0 0 3 2.2Z",
-    ],
-  },
-  replay: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.6,
-    paths: [
-      "M3.2 7.5A4.8 4.8 0 1 1 4.6 11",
-      "M3 4.2v3.3h3.3",
-    ],
-  },
-  sound: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.6,
-    paths: [
-      "M2.5 6h2.8l3.5-2.8v9.6L5.3 10H2.5V6Z",
-      "M11.3 5.6a3.5 3.5 0 0 1 0 4.8",
-      "M13.2 3.8a6 6 0 0 1 0 8.4",
-    ],
-  },
-  grid: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    rects: [
-      { x: 2.5, y: 2.5, w: 4.2, h: 4.2, r: 1 },
-      { x: 9.3, y: 2.5, w: 4.2, h: 4.2, r: 1 },
-      { x: 2.5, y: 9.3, w: 4.2, h: 4.2, r: 1 },
-      { x: 9.3, y: 9.3, w: 4.2, h: 4.2, r: 1 },
-    ],
-  },
-  sun: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    circles: [{ cx: 8, cy: 8, r: 2.8 }],
-    paths: [
-      "M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1",
-    ],
-  },
-  moon: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    paths: ["M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"],
-  },
-  settings: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    circles: [{ cx: 8, cy: 8, r: 2.2 }],
-    paths: [
-      "M12.9 9.7a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.79-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.79 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73Z",
-    ],
-  },
-  eye: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    paths: ["M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z"],
-    circles: [{ cx: 8, cy: 8, r: 1.8 }],
-  },
-  eyeOff: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.5,
-    paths: [
-      "M6.5 4.2A6.6 6.6 0 0 1 8 4c3.8 0 6.2 4 6.2 4a11 11 0 0 1-2 2.4",
-      "M9.7 11.7A6.4 6.4 0 0 1 8 12c-3.8 0-6.2-4-6.2-4a11.3 11.3 0 0 1 2.4-2.8",
-      "M2.2 2.2l11.6 11.6",
-    ],
-  },
-  sync: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.6,
-    paths: [
-      "M3 8a5 5 0 0 1 8.5-3.5L13 6",
-      "M13 3v3h-3",
-      "M13 8a5 5 0 0 1-8.5 3.5L3 10",
-      "M3 13v-3h3",
-    ],
-  },
-  close: {
-    viewBox: 16,
-    mode: "stroke",
-    defaultStrokeWidth: 1.6,
-    paths: ["M4 4l8 8", "M12 4l-8 8"],
-  },
+const DEFAULT_STROKE_WIDTHS: Readonly<Record<VectorIconName, number>> = {
+  play: 0,
+  replay: 1.6,
+  sound: 1.6,
+  grid: 1.5,
+  sun: 1.5,
+  moon: 1.5,
+  settings: 1.5,
+  eye: 1.5,
+  eyeOff: 1.5,
+  sync: 1.6,
+  close: 1.6,
 };
 
-const PATH_CACHE = new Map<VectorIconName, readonly Path2D[]>();
+const ICON_VIEWBOX: Readonly<Record<VectorIconName, number>> = {
+  play: 12,
+  replay: 16,
+  sound: 16,
+  grid: 16,
+  sun: 16,
+  moon: 16,
+  settings: 16,
+  eye: 16,
+  eyeOff: 16,
+  sync: 16,
+  close: 16,
+};
 
-function getCachedPaths(name: VectorIconName): readonly Path2D[] {
-  const cached = PATH_CACHE.get(name);
-  if (cached !== undefined) {
-    return cached;
+function traceRoundedRect(
+  cx: VectorIconDrawContext,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  cx.beginPath();
+  cx.moveTo(x + r, y);
+  cx.lineTo(x + w - r, y);
+  cx.quadraticCurveTo(x + w, y, x + w, y + r);
+  cx.lineTo(x + w, y + h - r);
+  cx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  cx.lineTo(x + r, y + h);
+  cx.quadraticCurveTo(x, y + h, x, y + h - r);
+  cx.lineTo(x, y + r);
+  cx.quadraticCurveTo(x, y, x + r, y);
+  cx.closePath();
+}
+
+function drawGearOutline(cx: VectorIconDrawContext): void {
+  const centerX = 8;
+  const centerY = 8;
+  const innerR = 4.3;
+  const outerR = 6.1;
+  const teeth = 8;
+  const step = (Math.PI * 2) / teeth;
+
+  cx.beginPath();
+  for (let i = 0; i < teeth; i += 1) {
+    const base = i * step - Math.PI / 2;
+    const a0 = base - step * 0.28;
+    const a1 = base - step * 0.14;
+    const a2 = base + step * 0.14;
+    const a3 = base + step * 0.28;
+
+    const p0x = centerX + Math.cos(a0) * innerR;
+    const p0y = centerY + Math.sin(a0) * innerR;
+    const p1x = centerX + Math.cos(a1) * outerR;
+    const p1y = centerY + Math.sin(a1) * outerR;
+    const p2x = centerX + Math.cos(a2) * outerR;
+    const p2y = centerY + Math.sin(a2) * outerR;
+    const p3x = centerX + Math.cos(a3) * innerR;
+    const p3y = centerY + Math.sin(a3) * innerR;
+
+    if (i === 0) {
+      cx.moveTo(p0x, p0y);
+    } else {
+      cx.lineTo(p0x, p0y);
+    }
+    cx.lineTo(p1x, p1y);
+    cx.lineTo(p2x, p2y);
+    cx.lineTo(p3x, p3y);
   }
-  const spec = ICON_SPECS[name];
-  const built: Path2D[] = [];
-  if (spec.paths) {
-    for (const d of spec.paths) {
-      built.push(new Path2D(d));
+  cx.closePath();
+  cx.stroke();
+}
+
+/**
+ * Draws a monochrome geometric icon using strictly standard Canvas 2D primitives
+ * (zero `Path2D` dependency across macOS CGContext, Android Canvas, and Web).
+ */
+export function drawVectorIcon(
+  cx: VectorIconDrawContext,
+  name: VectorIconName,
+  width: number,
+  height: number,
+  color: string,
+  strokeWidth?: number,
+): void {
+  const viewBox = ICON_VIEWBOX[name];
+  const scale = Math.min(width, height) / viewBox;
+
+  cx.save();
+  cx.scale(scale, scale);
+
+  if (name === "play") {
+    cx.fillStyle = color;
+    cx.beginPath();
+    cx.moveTo(3.1, 2.2);
+    cx.lineTo(9.8, 6);
+    cx.lineTo(3.1, 9.8);
+    cx.closePath();
+    cx.fill();
+    cx.restore();
+    return;
+  }
+
+  cx.strokeStyle = color;
+  cx.lineWidth = strokeWidth ?? DEFAULT_STROKE_WIDTHS[name];
+  cx.lineCap = "round";
+  cx.lineJoin = "round";
+
+  switch (name) {
+    case "replay": {
+      cx.beginPath();
+      cx.arc(8, 8, 4.8, Math.PI * 1.05, Math.PI * 0.72, false);
+      cx.stroke();
+
+      cx.beginPath();
+      cx.moveTo(3, 4.2);
+      cx.lineTo(3, 7.5);
+      cx.lineTo(6.3, 7.5);
+      cx.stroke();
+      break;
+    }
+
+    case "sound": {
+      cx.beginPath();
+      cx.moveTo(2.5, 6);
+      cx.lineTo(5.3, 6);
+      cx.lineTo(8.8, 3.2);
+      cx.lineTo(8.8, 12.8);
+      cx.lineTo(5.3, 10);
+      cx.lineTo(2.5, 10);
+      cx.closePath();
+      cx.stroke();
+
+      cx.beginPath();
+      cx.arc(8.8, 8, 3.2, -Math.PI * 0.28, Math.PI * 0.28, false);
+      cx.stroke();
+
+      cx.beginPath();
+      cx.arc(8.8, 8, 5.5, -Math.PI * 0.3, Math.PI * 0.3, false);
+      cx.stroke();
+      break;
+    }
+
+    case "grid": {
+      traceRoundedRect(cx, 2.5, 2.5, 4.2, 4.2, 1);
+      cx.stroke();
+      traceRoundedRect(cx, 9.3, 2.5, 4.2, 4.2, 1);
+      cx.stroke();
+      traceRoundedRect(cx, 2.5, 9.3, 4.2, 4.2, 1);
+      cx.stroke();
+      traceRoundedRect(cx, 9.3, 9.3, 4.2, 4.2, 1);
+      cx.stroke();
+      break;
+    }
+
+    case "sun": {
+      cx.beginPath();
+      cx.arc(8, 8, 2.8, 0, Math.PI * 2, false);
+      cx.stroke();
+
+      const rays: readonly (readonly [number, number, number, number])[] = [
+        [8, 1.8, 8, 3.2],
+        [8, 12.8, 8, 14.2],
+        [1.8, 8, 3.2, 8],
+        [12.8, 8, 14.2, 8],
+        [3.6, 3.6, 4.6, 4.6],
+        [11.4, 11.4, 12.4, 12.4],
+        [12.4, 3.6, 11.4, 4.6],
+        [4.6, 11.4, 3.6, 12.4],
+      ];
+      cx.beginPath();
+      for (const [x1, y1, x2, y2] of rays) {
+        cx.moveTo(x1, y1);
+        cx.lineTo(x2, y2);
+      }
+      cx.stroke();
+      break;
+    }
+
+    case "moon": {
+      // Exact crescent formed by two intersecting r=5.4 circles at (6.2, 2.8) and (13.2, 9.8).
+      cx.beginPath();
+      cx.arc(8.174, 7.826, 5.4, -1.946, 0.374, true);
+      cx.arc(11.226, 4.774, 5.4, 1.196, 3.516, false);
+      cx.closePath();
+      cx.stroke();
+      break;
+    }
+
+    case "settings": {
+      drawGearOutline(cx);
+      cx.beginPath();
+      cx.arc(8, 8, 2.1, 0, Math.PI * 2, false);
+      cx.stroke();
+      break;
+    }
+
+    case "eye": {
+      cx.beginPath();
+      cx.moveTo(1.8, 8);
+      cx.quadraticCurveTo(8, 2.2, 14.2, 8);
+      cx.quadraticCurveTo(8, 13.8, 1.8, 8);
+      cx.closePath();
+      cx.stroke();
+
+      cx.beginPath();
+      cx.arc(8, 8, 1.8, 0, Math.PI * 2, false);
+      cx.stroke();
+      break;
+    }
+
+    case "eyeOff": {
+      cx.beginPath();
+      cx.moveTo(6.2, 4.3);
+      cx.quadraticCurveTo(10.6, 3.6, 14.2, 8);
+      cx.quadraticCurveTo(12.8, 9.7, 11.3, 10.6);
+      cx.stroke();
+
+      cx.beginPath();
+      cx.moveTo(9.8, 11.7);
+      cx.quadraticCurveTo(5.4, 12.4, 1.8, 8);
+      cx.quadraticCurveTo(3.1, 6.4, 4.6, 5.4);
+      cx.stroke();
+
+      cx.beginPath();
+      cx.moveTo(2.2, 2.2);
+      cx.lineTo(13.8, 13.8);
+      cx.stroke();
+      break;
+    }
+
+    case "sync": {
+      cx.beginPath();
+      cx.arc(8, 8, 5, Math.PI, Math.PI * 1.75, false);
+      cx.stroke();
+      cx.beginPath();
+      cx.moveTo(13, 3);
+      cx.lineTo(13, 6);
+      cx.lineTo(10, 6);
+      cx.stroke();
+
+      cx.beginPath();
+      cx.arc(8, 8, 5, 0, Math.PI * 0.75, false);
+      cx.stroke();
+      cx.beginPath();
+      cx.moveTo(3, 13);
+      cx.lineTo(3, 10);
+      cx.lineTo(6, 10);
+      cx.stroke();
+      break;
+    }
+
+    case "close": {
+      cx.beginPath();
+      cx.moveTo(4, 4);
+      cx.lineTo(12, 12);
+      cx.moveTo(12, 4);
+      cx.lineTo(4, 12);
+      cx.stroke();
+      break;
     }
   }
-  if (spec.circles) {
-    for (const c of spec.circles) {
-      const p = new Path2D();
-      p.arc(c.cx, c.cy, c.r, 0, Math.PI * 2);
-      built.push(p);
-    }
-  }
-  if (spec.rects) {
-    for (const r of spec.rects) {
-      const p = new Path2D();
-      p.roundRect(r.x, r.y, r.w, r.h, r.r);
-      built.push(p);
-    }
-  }
-  PATH_CACHE.set(name, built);
-  return built;
+
+  cx.restore();
 }
 
 export function VectorIcon(props: VectorIconProps) {
@@ -181,33 +351,17 @@ export function VectorIcon(props: VectorIconProps) {
         height: size(),
         pointerEvents: "none",
       }}
-      draw={(cx, canvasSize) => {
-        const iconName = props.name;
-        const spec = ICON_SPECS[iconName];
-        const paths = getCachedPaths(iconName);
+      draw={(cx: CanvasRenderingContext2D, canvasSize) => {
         const w = canvasSize.width || size();
         const h = canvasSize.height || size();
-        const scale = Math.min(w, h) / spec.viewBox;
-
-        cx.save();
-        cx.scale(scale, scale);
-
-        if (spec.mode === "fill") {
-          cx.fillStyle = props.color;
-          for (const path of paths) {
-            cx.fill(path);
-          }
-        } else {
-          cx.strokeStyle = props.color;
-          cx.lineWidth = props.strokeWidth ?? spec.defaultStrokeWidth;
-          cx.lineCap = "round";
-          cx.lineJoin = "round";
-          for (const path of paths) {
-            cx.stroke(path);
-          }
-        }
-
-        cx.restore();
+        drawVectorIcon(
+          cx as unknown as VectorIconDrawContext,
+          props.name,
+          w,
+          h,
+          props.color,
+          props.strokeWidth,
+        );
       }}
     />
   );

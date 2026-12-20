@@ -2944,3 +2944,160 @@ test("PR-C6: desktop sidebar renders all >6 unlocked words without truncation an
     app.texts().join(" ").includes("熟悉中 · 再对 2 次点亮"),
   );
 });
+
+test("PR-C6 R1 regression: all 4 cleared-state review-mode & axis consistency paths stay 100% unified", async () => {
+  const allClearedRandomStorage: Record<string, string> = {
+    [JA_ROW_PROGRESS_STORAGE_KEY]: JSON.stringify({
+      schemaVersion: 1,
+      clearedRows: JA_KANA_GROUPS,
+      preferredMode: "random",
+    }),
+  };
+
+  // Path 1: 10/10 cleared mobile: 随机练习 -> 按行复习 -> 主按钮 enters row drill (NOT random)
+  const mobile1 = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: allClearedRandomStorage,
+  });
+  await mobile1.waitUntil(() => mobile1.shows("id:ja-mode-row"));
+  expect(mobile1.texts().join(" ")).toContain("随机练习");
+
+  await mobile1.press("id:ja-mode-row");
+  await mobile1.waitUntil(() => mobile1.texts().join(" ").includes("练习あ行"));
+  await mobile1.press("id:ja-start-quiz-btn");
+  await mobile1.waitFor("id:ja-quiz-view");
+  expect(mobile1.texts().join(" ")).toContain("按行练习 · あ行");
+  expect(mobile1.texts().join(" ")).not.toContain("全表随机练习");
+
+  // Path 2: 10/10 cleared mobile: 选择 i 段 -> 按行复习 -> 主按钮 enters row drill (1/5), NOT i 段 (1/8)
+  const mobile2 = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    storage: allClearedRandomStorage,
+  });
+  await mobile2.waitUntil(() => mobile2.shows("id:ja-col-axis-i"));
+  await mobile2.press("id:ja-col-axis-i");
+  expect(mobile2.texts().join(" ")).toContain("练习 i 段");
+
+  await mobile2.press("id:ja-mode-row");
+  await mobile2.waitUntil(() => mobile2.texts().join(" ").includes("练习あ行"));
+  expect(mobile2.texts().join(" ")).not.toContain("练习 i 段");
+
+  await mobile2.press("id:ja-start-quiz-btn");
+  await mobile2.waitFor("id:ja-quiz-view");
+  expect(mobile2.texts().join(" ")).toContain("按行练习 · あ行");
+  expect(mobile2.texts()).toContain("第 1 / 5 题");
+  expect(mobile2.texts().join(" ")).not.toContain("按段专项");
+
+  // Path 3 & Path 4: 10/10 cleared desktop
+  const desktop = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+    storage: allClearedRandomStorage,
+  });
+  await desktop.waitUntil(() => desktop.texts().join(" ").includes("随机练习"));
+
+  // Path 3: 选择さ行 -> 开练 -> 局内切か行 -> 返回图鉴 => chart primary CTA & pill update to か行 (NOT stale さ行)
+  await desktop.press("id:ja-row-axis-sa");
+  expect(desktop.texts().join(" ")).toContain("练习さ行");
+  await desktop.press("id:ja-primary-drill-btn");
+  await desktop.waitFor("id:ja-quiz-view");
+  expect(desktop.texts().join(" ")).toContain("按行练习 · さ行");
+
+  await desktop.waitFor("id:ja-row-pick-ka");
+  await desktop.press("id:ja-row-pick-ka");
+  await desktop.waitUntil(() =>
+    desktop.texts().join(" ").includes("按行练习 · か行"),
+  );
+
+  await desktop.press("id:ja-quiz-back-btn");
+  await desktop.waitFor("id:ja-kana-grid");
+  const afterPath3 = desktop.texts().join(" ");
+  expect(afterPath3).toContain("已选 か行（共 5 音）");
+  expect(afterPath3).toContain("练习か行");
+  expect(afterPath3).not.toContain("练习さ行");
+
+  // Path 4: 选择さ行 -> 开练 -> 局内切随机 -> 返回图鉴 => clears axis, primary CTA becomes 随机练习 (NOT 已选 さ行)
+  await desktop.press("id:ja-row-axis-sa");
+  expect(desktop.texts().join(" ")).toContain("练习さ行");
+  await desktop.press("id:ja-primary-drill-btn");
+  await desktop.waitFor("id:ja-quiz-view");
+  expect(desktop.texts().join(" ")).toContain("按行练习 · さ行");
+
+  await desktop.waitFor("id:ja-mode-random");
+  await desktop.press("id:ja-mode-random");
+  await desktop.waitUntil(() =>
+    desktop.texts().join(" ").includes("全表随机练习"),
+  );
+
+  await desktop.press("id:ja-quiz-back-btn");
+  await desktop.waitFor("id:ja-kana-grid");
+  const afterPath4 = desktop.texts().join(" ");
+  expect(afterPath4).toContain("随机练习");
+  expect(afterPath4).not.toContain("已选 さ行");
+  expect(afterPath4).not.toContain("练习さ行");
+  // Clicking primary button now actually launches random drill
+  await desktop.press("id:ja-primary-drill-btn");
+  await desktop.waitFor("id:ja-quiz-view");
+  expect(desktop.texts().join(" ")).toContain("全表随机练习");
+});
+
+test("PR-C6 R2 regression: 900x720 desktop chart never overflows matrix card or overlaps footnote/storage notice", async () => {
+  // Part A: Normal state at 900x720
+  const normal = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 900,
+    height: 720,
+    colorScheme: "light",
+  });
+  await normal.waitFor("id:ja-kana-grid");
+  expect(normal.shows("id:ja-chart-scroll")).toBe(true);
+
+  const normalMatrix = normal.layout("id:ja-matrix-card");
+  const normalWo = normal.layout("id:ja-kana-cell-wo");
+  const normalFootnote = normal.layout("id:ja-chart-footnote");
+  expect(normalMatrix).toBeDefined();
+  expect(normalWo).toBeDefined();
+  expect(normalFootnote).toBeDefined();
+  expect(normalWo!.y + normalWo!.height).toBeLessThanOrEqual(
+    normalMatrix!.y + normalMatrix!.height,
+  );
+  expect(normalMatrix!.y + normalMatrix!.height).toBeLessThanOrEqual(
+    normalFootnote!.y,
+  );
+
+  // Part B: 900x720 with live chartStorageNotice triggered via real KoeStorage hard-limit quota
+  const nearQuotaPad = "x".repeat(5 * 1024 * 1024 - 128);
+  const withNotice = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 900,
+    height: 720,
+    colorScheme: "light",
+    storage: { "test:quota_pad": nearQuotaPad },
+  });
+  await withNotice.waitFor("id:ja-kana-grid");
+  await withNotice.press("id:ja-kana-cell-a");
+  await withNotice.waitFor("id:ja-storage-notice");
+  expect(withNotice.shows("id:ja-chart-scroll")).toBe(true);
+
+  const noticeMatrix = withNotice.layout("id:ja-matrix-card");
+  const noticeWo = withNotice.layout("id:ja-kana-cell-wo");
+  const noticeFootnote = withNotice.layout("id:ja-chart-footnote");
+  const noticeBanner = withNotice.layout("id:ja-storage-notice");
+  expect(noticeMatrix).toBeDefined();
+  expect(noticeWo).toBeDefined();
+  expect(noticeFootnote).toBeDefined();
+  expect(noticeBanner).toBeDefined();
+
+  expect(noticeWo!.y + noticeWo!.height).toBeLessThanOrEqual(
+    noticeMatrix!.y + noticeMatrix!.height,
+  );
+  expect(noticeMatrix!.y + noticeMatrix!.height).toBeLessThanOrEqual(
+    noticeFootnote!.y,
+  );
+  expect(noticeFootnote!.y + noticeFootnote!.height).toBeLessThanOrEqual(
+    noticeBanner!.y,
+  );
+});

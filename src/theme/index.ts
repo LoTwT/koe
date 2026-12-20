@@ -16,7 +16,10 @@ export {
   type SurfaceTokens,
 } from "./tokens.ts";
 export {
+  ALL_VECTOR_ICON_NAMES,
+  drawVectorIcon,
   VectorIcon,
+  type VectorIconDrawContext,
   type VectorIconName,
   type VectorIconProps,
 } from "./VectorIcon.tsx";

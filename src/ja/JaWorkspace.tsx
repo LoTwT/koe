@@ -18,7 +18,6 @@ import type {
   JaAudioAssetResolver,
 } from "./ja-audio.ts";
 import {
-  JA_COLUMN_LABELS,
   JA_GROUP_LABELS,
   JA_TOTAL_ROW_COUNT,
 } from "./ja-quiz.ts";
@@ -47,27 +46,6 @@ export interface JaAppShellSlotsOptions {
     | JaAudioAssetResolver;
   readonly now?: () => number;
   readonly rng?: () => number;
-}
-
-function resolvePrimaryTargetMeta(store: JaStore): {
-  readonly pillLabel: string;
-  readonly buttonLabel: string;
-} {
-  const axis = store.selectedAxis();
-  if (axis !== null) {
-    if (axis.kind === "row") {
-      const label = JA_GROUP_LABELS[axis.group];
-      return { pillLabel: label, buttonLabel: `练习${label}` };
-    }
-    const label = JA_COLUMN_LABELS[axis.column];
-    return { pillLabel: label, buttonLabel: `练习 ${label}` };
-  }
-  if (store.allRowsCleared()) {
-    return { pillLabel: "随机", buttonLabel: "随机练习" };
-  }
-  const nextRow = store.nextUnclearedRow() ?? JA_KANA_GROUPS[0];
-  const label = JA_GROUP_LABELS[nextRow];
-  return { pillLabel: label, buttonLabel: `练习${label}` };
 }
 
 /**
@@ -166,7 +144,7 @@ export function JaWorkspace(props: JaWorkspaceProps) {
   });
 
   const isChart = () => store.stageView() === "chart";
-  const primaryMeta = () => resolvePrimaryTargetMeta(store);
+  const primaryMeta = () => store.primaryDrillTarget();
   const quizTabPillLabel = () => {
     if (!isChart()) {
       const session = store.quizSession();

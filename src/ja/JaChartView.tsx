@@ -24,6 +24,16 @@ import {
 
 const KANA_GRID: readonly (readonly JaKanaGridCell[])[] = buildJaKanaGrid();
 
+/**
+ * Exact minimum viewport height required for the desktop single-screen (no-scroll)
+ * 10x5 chart when no storage notice banner is present:
+ * 56 topbar + 32 stage padding + ~100 focus card + 24 gaps + 534 matrix card
+ * (24 pad + 2 border + 28 col header + 80 row gaps + 400 for 10x40px rows) + 18 footnote = 764px.
+ * Using 780px provides a safe buffer at 900px width (wrapped hints) and cleanly switches
+ * shorter viewports (including 900x720) or any storage-notice state into <Scroll>.
+ */
+export const JA_DESKTOP_SINGLE_SCREEN_MIN_HEIGHT = 780 as const;
+
 const STATUS_LABELS: Readonly<Record<JaKanaStatus, string>> = {
   lit: "已点亮",
   learning: "熟悉中",
@@ -84,21 +94,6 @@ function isEntryInSelectedAxis(
   );
 }
 
-function resolvePrimaryCtaLabel(store: JaStore): string {
-  const axis = store.selectedAxis();
-  if (axis !== null) {
-    if (axis.kind === "row") {
-      return `练习${JA_GROUP_LABELS[axis.group]}`;
-    }
-    return `练习 ${JA_COLUMN_LABELS[axis.column]}`;
-  }
-  if (store.allRowsCleared()) {
-    return "随机练习";
-  }
-  const nextRow = store.nextUnclearedRow() ?? JA_KANA_GROUPS[0];
-  return `练习${JA_GROUP_LABELS[nextRow]}`;
-}
-
 function formatChartFootnote(store: JaStore): string {
   const axis = store.selectedAxis();
   if (axis !== null) {
@@ -111,6 +106,9 @@ function formatChartFootnote(store: JaStore): string {
     return `已选 ${JA_GROUP_LABELS[axis.group]}（共 ${count} 音）· 再点一次取消选择`;
   }
   if (store.allRowsCleared()) {
+    if (store.quizMode() === "row") {
+      return `10 行已全部过关 · 当前按行复习 ${JA_GROUP_LABELS[store.activeRowGroup()]}，点击行头或段头可切换范围`;
+    }
     return "10 行已全部过关 · 默认随机练习，点击行头或段头可专项练习";
   }
   return "点击左侧行头或顶部段头可切换范围 · 本行全对解锁下一行，听准达标即点亮";
@@ -162,7 +160,9 @@ export function JaChartView(props: JaChartViewProps) {
   const isDesktopLayout = Boolean(props.desktop);
   const isCompactMobile = () => !isDesktopLayout && windowSize().height < 720;
   const isDesktopSingleScreen = () =>
-    isDesktopLayout && windowSize().height >= 720;
+    isDesktopLayout &&
+    store.storageNotice() === null &&
+    windowSize().height >= JA_DESKTOP_SINGLE_SCREEN_MIN_HEIGHT;
 
   const mobileCellHeight = () => (isCompactMobile() ? 33 : 38);
   const axisColWidth = () => (isDesktopLayout ? 56 : isCompactMobile() ? 38 : 42);
@@ -1013,7 +1013,6 @@ export function JaChartView(props: JaChartViewProps) {
                 accessibilityLabel="切换到随机练习模式"
                 accessibilityState={{ selected: store.quizMode() === "random" }}
                 onPress={() => {
-                  store.clearSelectedAxis();
                   store.setQuizMode("random");
                 }}
                 style={{
@@ -1120,7 +1119,6 @@ export function JaChartView(props: JaChartViewProps) {
                   accessibilityState={{ selected: selected() }}
                   onPress={() => {
                     store.selectRowForDrill(group);
-                    store.selectedAxis.set({ kind: "row", group });
                   }}
                   style={{
                     paddingHorizontal: 10,
@@ -1161,7 +1159,7 @@ export function JaChartView(props: JaChartViewProps) {
           <View
             testID="ja-start-quiz-btn"
             role="button"
-            accessibilityLabel={resolvePrimaryCtaLabel(store)}
+            accessibilityLabel={store.primaryDrillTarget().buttonLabel}
             onPress={() => props.onStartQuiz?.()}
             style={{
               height: isCompactMobile() ? 42 : 46,
@@ -1186,7 +1184,7 @@ export function JaChartView(props: JaChartViewProps) {
                 color: theme().channels.ja.accentOn,
               }}
             >
-              {resolvePrimaryCtaLabel(store)}
+              {store.primaryDrillTarget().buttonLabel}
             </Text>
           </View>
           <Text
