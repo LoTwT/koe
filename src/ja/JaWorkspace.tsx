@@ -353,139 +353,145 @@ export function JaWorkspace(props: JaWorkspaceProps) {
               </If>
             </View>
 
-            {/* Center: Clean 3-State Mastery Legend (Chart Only) */}
+            {/* Right: 3-State Mastery Legend + Single Primary CTA (Chart Only) */}
             <If when={isChart()}>
               <View
-                testID="ja-topbar-legend"
-                accessibilityLabel="假名掌握状态图例"
+                testID="ja-topbar-right"
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: theme().spacing[4],
+                  gap: theme().spacing[5],
                 }}
               >
                 <View
+                  testID="ja-topbar-legend"
+                  accessibilityLabel="假名掌握状态图例"
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
-                    gap: theme().spacing[2],
+                    gap: theme().spacing[4],
                   }}
                 >
                   <View
                     style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: 3,
-                      backgroundColor: theme().channels.ja.accent,
-                    }}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      color: theme().surface.textSecondary,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: theme().spacing[2],
                     }}
                   >
-                    已点亮
-                  </Text>
+                    <View
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 3,
+                        backgroundColor: theme().channels.ja.accent,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme().surface.textSecondary,
+                      }}
+                    >
+                      已点亮
+                    </Text>
+                  </View>
+
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: theme().spacing[2],
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 3,
+                        backgroundColor: theme().semantic.learningSoft,
+                        borderWidth: 1,
+                        borderStyle: "dashed",
+                        borderColor: theme().semantic.learning,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme().surface.textSecondary,
+                      }}
+                    >
+                      熟悉中
+                    </Text>
+                  </View>
+
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: theme().spacing[2],
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 3,
+                        backgroundColor: theme().surface.bg,
+                        borderWidth: 1,
+                        borderColor: theme().surface.borderStrong,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme().surface.textSecondary,
+                      }}
+                    >
+                      未学
+                    </Text>
+                  </View>
                 </View>
 
                 <View
+                  testID="ja-primary-drill-btn"
+                  role="button"
+                  accessibilityLabel={primaryMeta().buttonLabel}
+                  onPress={() => {
+                    store.startPrimaryDrill({
+                      navigate: true,
+                      autoPlay: true,
+                    });
+                  }}
                   style={{
+                    height: 36,
+                    paddingHorizontal: theme().spacing[4],
+                    borderRadius: theme().radius.md,
+                    backgroundColor: theme().channels.ja.accentFill,
                     flexDirection: "row",
                     alignItems: "center",
+                    justifyContent: "center",
                     gap: theme().spacing[2],
                   }}
+                  hoverStyle={{
+                    backgroundColor: theme().channels.ja.accentHover,
+                  }}
                 >
-                  <View
-                    style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: 3,
-                      backgroundColor: theme().semantic.learningSoft,
-                      borderWidth: 1,
-                      borderStyle: "dashed",
-                      borderColor: theme().semantic.learning,
-                    }}
+                  <VectorIcon
+                    name="play"
+                    size={11}
+                    color={theme().channels.ja.accentOn}
                   />
                   <Text
                     style={{
-                      fontSize: 12,
-                      color: theme().surface.textSecondary,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: theme().channels.ja.accentOn,
                     }}
                   >
-                    熟悉中
+                    {primaryMeta().buttonLabel}
                   </Text>
                 </View>
-
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: theme().spacing[2],
-                  }}
-                >
-                  <View
-                    style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: 3,
-                      backgroundColor: theme().surface.bg,
-                      borderWidth: 1,
-                      borderColor: theme().surface.borderStrong,
-                    }}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      color: theme().surface.textSecondary,
-                    }}
-                  >
-                    未学
-                  </Text>
-                </View>
-              </View>
-            </If>
-
-            {/* Right: Single Primary CTA (Chart Only) */}
-            <If when={isChart()}>
-              <View
-                testID="ja-primary-drill-btn"
-                role="button"
-                accessibilityLabel={primaryMeta().buttonLabel}
-                onPress={() => {
-                  store.startPrimaryDrill({
-                    navigate: true,
-                    autoPlay: true,
-                  });
-                }}
-                style={{
-                  height: 36,
-                  paddingHorizontal: theme().spacing[4],
-                  borderRadius: theme().radius.md,
-                  backgroundColor: theme().channels.ja.accentFill,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: theme().spacing[2],
-                }}
-                hoverStyle={{
-                  backgroundColor: theme().channels.ja.accentHover,
-                }}
-              >
-                <VectorIcon
-                  name="play"
-                  size={11}
-                  color={theme().channels.ja.accentOn}
-                />
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: 600,
-                    color: theme().channels.ja.accentOn,
-                  }}
-                >
-                  {primaryMeta().buttonLabel}
-                </Text>
               </View>
             </If>
           </View>
@@ -710,7 +716,9 @@ export function JaSidebarExtra(props: JaSidebarExtraProps) {
           >
             <Each of={store.unlockedWords()} key={(word) => word.id}>
               {(word) => {
-                const active = () => store.selectedWordId() === word().id;
+                const active = () =>
+                  store.playbackState() === "playing" &&
+                  store.activeAudioItemId() === word().id;
                 return (
                   <View
                     testID={`ja-sidebar-word-${word().id}`}

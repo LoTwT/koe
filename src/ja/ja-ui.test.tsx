@@ -3101,3 +3101,236 @@ test("PR-C6 R2 regression: 900x720 desktop chart never overflows matrix card or 
     noticeBanner!.y,
   );
 });
+
+test("PR-C7 audio highlight isolation: sidebar word playback never highlights focus listen btn, clears on end, and focus listen clears selectedWordId", async () => {
+  const seededStorage = makeSeededStorage([
+    makeJaSnapshot("ja:kana:a", 3, 1, 1_700_000_000_001),
+    makeJaSnapshot("ja:kana:i", 3, 2, 1_700_000_000_002),
+    makeJaSnapshot("ja:kana:e", 3, 3, 1_700_000_000_003),
+  ]);
+
+  const app = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1120,
+    height: 800,
+    colorScheme: "light",
+    storage: seededStorage,
+  });
+
+  await app.waitFor("id:ja-sidebar-word-ja:word:ie");
+  await app.waitFor("id:ja-sidebar-word-ja:word:ai");
+  await app.waitFor("id:ja-focus-listen-btn");
+
+  const focusIdleBg = app
+    .viewStyle("id:ja-focus-listen-btn")
+    ?.backgroundColor?.toLowerCase();
+  const ieIdleBg = app
+    .viewStyle("id:ja-sidebar-word-ja:word:ie")
+    ?.backgroundColor?.toLowerCase();
+  expect(focusIdleBg).toBe("#eee8ffff");
+  expect(ieIdleBg).not.toBe("#eee8ffff");
+
+  // 1. Clicking sidebar real word (いえ) while playing: ONLY いえ highlights;
+  //    focus card ja-focus-listen-btn stays in idle accentSoft (#eee8ff), NOT playing accentFill (#c7b6f5).
+  await app.press("id:ja-sidebar-word-ja:word:ie");
+  await app.waitUntil(
+    () =>
+      app
+        .viewStyle("id:ja-sidebar-word-ja:word:ie")
+        ?.backgroundColor?.toLowerCase() === "#eee8ffff",
+  );
+  expect(
+    app
+      .viewStyle("id:ja-sidebar-word-ja:word:ie")
+      ?.borderColors?.[0]?.toLowerCase(),
+  ).toBe("#ded4ffff");
+  expect(
+    app
+      .viewStyle("id:ja-sidebar-word-ja:word:ai")
+      ?.backgroundColor?.toLowerCase(),
+  ).not.toBe("#eee8ffff");
+  expect(
+    app.viewStyle("id:ja-focus-listen-btn")?.backgroundColor?.toLowerCase(),
+  ).toBe("#eee8ffff");
+
+  // 2. When audio finishes (end event), sidebar word highlight clears automatically.
+  await app.endAudio();
+  await app.waitUntil(
+    () =>
+      app
+        .viewStyle("id:ja-sidebar-word-ja:word:ie")
+        ?.backgroundColor?.toLowerCase() !== "#eee8ffff",
+  );
+  expect(
+    app
+      .viewStyle("id:ja-sidebar-word-ja:word:ie")
+      ?.backgroundColor?.toLowerCase(),
+  ).toBe(ieIdleBg);
+
+  // 3. Clicking ja-focus-listen-btn while playing: ONLY focus button highlights (#c7b6f5ff);
+  //    sidebar words remain unhighlighted.
+  await app.press("id:ja-focus-listen-btn");
+  await app.waitUntil(
+    () =>
+      app.viewStyle("id:ja-focus-listen-btn")?.backgroundColor?.toLowerCase() ===
+      "#c7b6f5ff",
+  );
+  expect(
+    app
+      .viewStyle("id:ja-sidebar-word-ja:word:ie")
+      ?.backgroundColor?.toLowerCase(),
+  ).not.toBe("#eee8ffff");
+  expect(
+    app
+      .viewStyle("id:ja-sidebar-word-ja:word:ai")
+      ?.backgroundColor?.toLowerCase(),
+  ).not.toBe("#eee8ffff");
+
+  // End kana playback -> focus button returns to idle accentSoft.
+  await app.endAudio();
+  await app.waitUntil(
+    () =>
+      app.viewStyle("id:ja-focus-listen-btn")?.backgroundColor?.toLowerCase() ===
+      "#eee8ffff",
+  );
+
+  // 4. Direct store-level check: playWord sets activeAudioItemId/selectedWordId, end clears
+  //    activeAudioItemId, and playSelectedKana clears selectedWordId to null while playing kana.
+  const backend = createMemoryBackend();
+  const storage = createKoeStorage({ backend });
+  const syncClient = createSyncClient({ storage });
+  const endListeners: Array<() => void> = [];
+  const vp = createVoicePlayer({
+    createPlayer: () => {
+      let state: "idle" | "playing" | "ended" | "paused" = "idle";
+      return {
+        on(event, listener) {
+          if (event === "end") {
+            const fn = listener as () => void;
+            endListeners.push(fn);
+            return () => {
+              const idx = endListeners.indexOf(fn);
+              if (idx >= 0) endListeners.splice(idx, 1);
+            };
+          }
+          return () => {};
+        },
+        async play() {
+          state = "playing";
+        },
+        preload() {},
+        pause() {
+          state = "paused";
+        },
+        seek() {},
+        volume: 1,
+        rate: 1,
+        loop: false,
+        get currentTime() {
+          return 0;
+        },
+        get duration() {
+          return 1;
+        },
+        get state() {
+          return state;
+        },
+        dispose() {
+          state = "idle";
+        },
+      };
+    },
+  });
+
+  const store = createJaStore({
+    storage,
+    syncClient,
+    voicePlayer: vp,
+    assets: {
+      "ja/kana/a.m4a": "asset:/ja/kana/a.m4a",
+      "ja/words/ie.m4a": "asset:/ja/words/ie.m4a",
+    },
+    rng: makeHarnessRng(),
+  });
+  await store.hydrate();
+
+  const wordRes = await store.playWord("ja:word:ie");
+  expect(wordRes.ok).toBe(true);
+  expect(store.playbackState()).toBe("playing");
+  expect(store.activeAudioItemId()).toBe("ja:word:ie");
+  expect(store.selectedWordId()).toBe("ja:word:ie");
+  expect(store.activeAudioItemId()).not.toBe(store.selectedKana().id);
+
+  // Simulate audio end -> playbackState returns to idle and activeAudioItemId clears.
+  for (const fn of [...endListeners]) {
+    fn();
+  }
+  expect(store.playbackState()).toBe("idle");
+  expect(store.activeAudioItemId()).toBeNull();
+
+  // Play selected kana -> clears selectedWordId to null and highlights only selectedKana().id.
+  const kanaRes = await store.playSelectedKana();
+  expect(kanaRes.ok).toBe(true);
+  expect(store.playbackState()).toBe("playing");
+  expect(store.activeAudioItemId()).toBe(store.selectedKana().id);
+  expect(store.selectedWordId()).toBeNull();
+
+  store.dispose();
+  vp.dispose();
+});
+
+test("PR-C7 desktop topbar: legend hugs primary CTA on the right with zero overlap at 1440x800 and 900x800", async () => {
+  // 1440x800 wide desktop
+  const wide = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 1440,
+    height: 800,
+    colorScheme: "light",
+  });
+  await wide.waitFor("id:ja-desktop-topbar");
+  await wide.waitFor("id:ja-topbar-legend");
+  await wide.waitFor("id:ja-primary-drill-btn");
+  expect(wide.shows("id:ja-topbar-hint")).toBe(true);
+
+  const wideTopbar = wide.layout("id:ja-desktop-topbar")!;
+  const wideTabs = wide.layout("id:ja-mode-tabs")!;
+  const wideHint = wide.layout("id:ja-topbar-hint")!;
+  const wideLegend = wide.layout("id:ja-topbar-legend")!;
+  const wideBtn = wide.layout("id:ja-primary-drill-btn")!;
+
+  const wideLegendToBtnGap = wideBtn.x - (wideLegend.x + wideLegend.width);
+  const wideLeftToLegendGap = wideLegend.x - (wideHint.x + wideHint.width);
+  expect(wideTabs.x + wideTabs.width).toBeLessThanOrEqual(wideHint.x);
+  expect(wideHint.x + wideHint.width).toBeLessThan(wideLegend.x);
+  expect(wideLegendToBtnGap).toBeGreaterThanOrEqual(19);
+  expect(wideLegendToBtnGap).toBeLessThanOrEqual(21);
+  // Legend is anchored next to primary CTA on the right, not stranded in the middle.
+  expect(wideLeftToLegendGap).toBeGreaterThan(wideLegendToBtnGap * 4);
+  expect(wideBtn.x + wideBtn.width).toBeLessThanOrEqual(
+    wideTopbar.x + wideTopbar.width,
+  );
+
+  // 900x800 minimum desktop breakpoint (<1040 hides subtitle hint)
+  const compact = await open("./__fixtures__/JaUiHarness.tsx", {
+    width: 900,
+    height: 800,
+    colorScheme: "light",
+  });
+  await compact.waitFor("id:ja-desktop-topbar");
+  await compact.waitFor("id:ja-topbar-legend");
+  await compact.waitFor("id:ja-primary-drill-btn");
+  expect(compact.shows("id:ja-topbar-hint")).toBe(false);
+
+  const compactTopbar = compact.layout("id:ja-desktop-topbar")!;
+  const compactTabs = compact.layout("id:ja-mode-tabs")!;
+  const compactLegend = compact.layout("id:ja-topbar-legend")!;
+  const compactBtn = compact.layout("id:ja-primary-drill-btn")!;
+
+  const compactLegendToBtnGap =
+    compactBtn.x - (compactLegend.x + compactLegend.width);
+  expect(compactTabs.x).toBeGreaterThanOrEqual(compactTopbar.x);
+  expect(compactTabs.x + compactTabs.width).toBeLessThanOrEqual(compactLegend.x);
+  expect(compactLegendToBtnGap).toBeGreaterThanOrEqual(19);
+  expect(compactLegendToBtnGap).toBeLessThanOrEqual(21);
+  expect(compactBtn.x + compactBtn.width).toBeLessThanOrEqual(
+    compactTopbar.x + compactTopbar.width,
+  );
+});

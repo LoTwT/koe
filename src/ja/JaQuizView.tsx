@@ -695,7 +695,9 @@ export function JaQuizView(props: JaQuizViewProps) {
               }}
             >
               {previewWords.map((word) => {
-                const active = () => store.selectedWordId() === word.id;
+                const active = () =>
+                  store.playbackState() === "playing" &&
+                  store.activeAudioItemId() === word.id;
                 return (
                   <View
                     testID={`ja-complete-word-${word.id}`}

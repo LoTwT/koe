@@ -1102,6 +1102,7 @@ export class JaStore {
   }
 
   async playSelectedKana(): Promise<JaAudioPlayResult> {
+    this.selectedWordId.set(null);
     return this.playKanaAudioOnly(this.selectedKana().id);
   }
 

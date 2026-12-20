@@ -31,6 +31,7 @@ export function JaUiHarness() {
       "ja/kana/e.m4a": sampleAUrl,
       "ja/kana/o.m4a": sampleAUrl,
       "ja/words/ai.m4a": sampleAUrl,
+      "ja/words/ie.m4a": sampleAUrl,
     },
     rng: makeDeterministicRng(),
   });
